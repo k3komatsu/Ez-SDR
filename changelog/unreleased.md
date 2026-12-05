@@ -1,0 +1,63 @@
+# EzSDR（未リリース．v3.0.28 からの変更）
+
+リリースするときに，このファイルを`v3.0.N.md`に改名し，版数に合わせて書き直します．
+「ブランチ`work/err-uhd`」の節は，まだ`master`に取り込んでいない変更です．実機で確かめてから取り込みます．
+
+## Summary
+
+* `UHD_RFNoC`に，ReplayブロックのDRAMに録ってから読み出す受信（`"rx-streamers"`の`"replay"`）を追加（#9）
+* `UHD_RFNoC`の送信Replayと設定の入口で，黙って失敗する・サーバが落ちる不具合を修正（#10〜#14）
+* `MultiUSRP`で，`"clockref"`，`"timeref"`，`"tx-subdev"`，`"rx-subdev"`が2台目以降のUSRPに効かなかった不具合を修正（#18）
+* サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
+
+## Replayブロックを使った受信（#9）
+
+`"rx-streamers"`の`"type"`に`"replay"`を指定すると，受信要求のたびに，`alignSize`の格子の次の時刻から要求の長さだけ装置のDRAMに録り，PCへ読み出して返します．
+受信信号の先頭は`"default"`と同じく格子に揃いますが，要求と要求の間の信号はつながりません．
+設定と制限は`docs/v3/usrp.md`の「UHD_RFNoC：Replayブロックを使った受信」，設定例は`config_examples/RFNoC_x310_rx_replay.json`を参照してください．
+
+```json
+"rx-streamers": [
+    { "type": "replay", "connect_from": ["0/Replay#0:1"] }
+]
+```
+
+## UHD_RFNoCの不具合の修正（#10〜#14）
+
+* 送信Replayで信号の設定が断られたり失敗したりすると，次の送信開始では何も送信しません．以前は前の信号が送信され続けるか，新旧の信号が混ざって送信されました（#12）．
+* 送信ReplayのDRAMへの書き込みの待ちに，5秒の期限を付けました．以前は終わらずに止まることがありました（#11）．
+* 例外がC++の入口を越えてサーバが落ちる不具合を直しました（#14）．
+* `"default"`のストリーマで，`"srvfmt"`がfc32以外のときにUHDとD側でサンプルの形式が食い違っていたのを直しました（#13）．Replayのストリーマは，`"srvfmt"`はfc32，`"devfmt"`はsc16に限ります（それ以外は起動時に断られます）．
+* 受信の停止時の捨て読みが，2チャネル以上でバッファの外へ書いていたのを直しました．
+
+## MultiUSRPの複数台の設定（#18）
+
+`"clockref"`，`"timeref"`，`"tx-subdev"`，`"rx-subdev"`の配列の`i`番目の値は，`i`台目のUSRP（マザーボード`i`）に設定されます（`docs/v3/usrp.md`の説明どおり）．
+以前は，すべての値が1台目に上書きで設定され，2台目以降は内部クロック・内部時刻・既定のsubdevのままでした．1台で使う場合は変わりません．
+
+## エラーの通知（#15）
+
+サーバで起きたエラー（命令の拒否，送受信のoverflow・underflow，録音の失敗など）を，サーバ内の記録簿（256件の環状バッファ）に記録します．
+Pythonクライアントは，各命令の終わりに記録簿を読み，既定では`EzSDRWarning`の警告として表示します．
+
+```python
+client = ezsdr.EzSDRClient(ip, port)                   # errors="warn"が既定
+client = ezsdr.EzSDRClient(ip, port, errors="raise")   # エラーを例外（EzSDRError）にする
+client = ezsdr.EzSDRClient(ip, port, errors="ignore")  # 従来と同じ通信
+client.fetchErrors()                                   # 記録を読む
+```
+
+* 古いクライアントと古いサーバは，そのまま使えます．接続時の版数`"3.0.11"`は従来どおりで，新しいクライアントは`"3.0.11+err1"`で接続し，古いサーバなら自動で従来の通信に戻ります．
+* TCPの仕様（問い合わせ命令`@server`の`0b00000101`）とPythonの使い方は`docs/v3.md`の「エラーの通知」を参照してください．
+
+`master`に入っているもの：記録簿，問い合わせ命令，Pythonクライアント，コントローラ・ディスパッチャ・TCPでの記録（段階1〜4a）．
+送信信号の設定命令で，信号の本数がチャネル数より少ないときは，命令全体を断るようにしました（`TX_SIGNAL_REJECTED`）．
+
+## ブランチ`work/err-uhd`（未取り込み．実機で未確認）
+
+* `UHD_RFNoC`と`MultiUSRP`のエラーを記録します（受信のoverflow，録音の失敗，C++の例外など）．
+* 受信の開始時刻に間に合わなかったとき（late command），`UHD_RFNoC`の`"default"`受信と`MultiUSRP`の受信は，`alignSize`の格子の先の時刻へ自動で予約し直します．5回で諦め，そのとき抱えていた受信要求は長さ0で返し，`RX_LATE_COMMAND`を記録します（`docs/v3/usrp.md`の「受信の開始に間に合わなかったとき」）．
+* `MultiUSRP`の受信の停止時の捨て読みが，2チャネル以上かfc32より大きい型でバッファの外へ書いていたのを直しました（#17）．
+* `HackRF`と`USRP_TX_LoopDRAM`のエラーを記録します．`USRP_TX_LoopDRAM`の`setParam`・`getParam`・`query`でサーバが落ちなくなりました．設定に失敗した信号は，次の送信開始で再生しません．
+* `UHD_RFNoC`と`MultiUSRP`の`"default"`送信のunderflow・seq error・time errorを記録します（最大10 ms程度遅れて記録されます）．
+* `docs/v3.md`の「まずは使ってみる」のTCPの例が，版数を送らず，長さをbig-endianで書いていたのを直しました．

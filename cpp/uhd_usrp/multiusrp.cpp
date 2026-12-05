@@ -331,27 +331,27 @@ DeviceHandler setupDevice(char const* name, char const* configJSON)
     // Lock mboard clocks
     if(config.contains("clockref")) {
         auto clockrefs = config["clockref"].get<std::vector<std::string>>();
-        for(int i = 0; const auto& s: clockrefs){
-            if(s.size() != 0)
-                usrp->set_clock_source(s, i);
+        for(size_t i = 0; i < clockrefs.size(); ++i) {   // i 番目の値をマザーボード i に設定する
+            if(clockrefs[i].size() != 0)
+                usrp->set_clock_source(clockrefs[i], i);
         }
     }
 
     // Set time source
     if(config.contains("timeref")) {
         auto timerefs = config["timeref"].get<std::vector<std::string>>();
-        for(int i = 0; const auto& s: timerefs){
-            if(s.size() != 0)
-                usrp->set_time_source(s, i);
+        for(size_t i = 0; i < timerefs.size(); ++i) {   // i 番目の値をマザーボード i に設定する
+            if(timerefs[i].size() != 0)
+                usrp->set_time_source(timerefs[i], i);
         }
     }
 
     if(dev->mode == Mode::TX || dev->mode == Mode::TRX) {
         if(config.contains("tx-subdev")) {
             auto subdevs = config["tx-subdev"].get<std::vector<std::string>>();
-            for(int i = 0; const auto& s: subdevs){
-                if(s.size() != 0)
-                    usrp->set_tx_subdev_spec(s, i);
+            for(size_t i = 0; i < subdevs.size(); ++i) {   // i 番目の値をマザーボード i に設定する
+                if(subdevs[i].size() != 0)
+                    usrp->set_tx_subdev_spec(subdevs[i], i);
             }
         }
 
@@ -366,9 +366,9 @@ DeviceHandler setupDevice(char const* name, char const* configJSON)
     if(dev->mode == Mode::RX || dev->mode == Mode::TRX) {
         if(config.contains("rx-subdev")) {
             auto subdevs = config["rx-subdev"].get<std::vector<std::string>>();
-            for(int i = 0; const auto& s: subdevs){
-                if(s.size() != 0)
-                    usrp->set_rx_subdev_spec(s, i);
+            for(size_t i = 0; i < subdevs.size(); ++i) {   // i 番目の値をマザーボード i に設定する
+                if(subdevs[i].size() != 0)
+                    usrp->set_rx_subdev_spec(subdevs[i], i);
             }
         }
 
