@@ -254,6 +254,10 @@ if(isShareable!T)
     size_t length() shared const { return _wpos - _rpos; }
 
 
+    // 積む側が公開した分まで確実に見える長さ（消費する側のスレッドで使う）
+    size_t lengthAcquire() shared const { return _wpos.atomicLoad!(MemoryOrder.acq) - _rpos.atomicLoad!(MemoryOrder.raw); }
+
+
     bool push(T item) shared
     {
         immutable wpos = _wpos.atomicLoad!(MemoryOrder.raw);

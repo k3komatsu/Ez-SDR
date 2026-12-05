@@ -1,0 +1,56 @@
+{
+    "version": 3,
+    "CONSTANTS": {
+        "SAMPLE_RATE": 10000000.0,
+        "FREQUENCY": 2400000000.0,
+        "TX_GAIN": 0,
+        "RX_GAIN": 0
+    },
+    "devices": {
+        "USRP0": {
+            "type": "MultiUSRP",
+            "mode": "RX",
+            "args": "addr0=192.168.10.2,send_frame_size=9000,recv_frame_size=9000",
+            "timeref": [
+                "internal"
+            ],
+            "clockref": [
+                "internal"
+            ],
+            "rx-subdev": [
+                "A:0 B:0"
+            ],
+            "rx-channels": [
+                {
+                    "for-channels": [
+                        0,
+                        1
+                    ],
+                    "rate": "!SAMPLE_RATE",
+                    "freq": "!FREQUENCY",
+                    "gain": "!RX_GAIN",
+                    "ant": "RX2"
+                }
+            ],
+            "rx-streamers": [
+                {
+                    "channels": [
+                        0,
+                        1
+                    ],
+                    "srvfmt": "ComplexFloat64"
+                }
+            ]
+        }
+    },
+    "controllers": {
+        "RX0": {
+            "type": "CyclicRX:ComplexFloat64",
+            "streamers": [
+                "USRP0:RX:0"
+            ],
+            "alignSize": 4096
+        }
+    },
+    "port": 8888
+}

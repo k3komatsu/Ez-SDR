@@ -627,7 +627,7 @@ unittest // 問い合わせ: 応答の形，since，未知のコントローラ
     errlog.resetForTest();
     errlog.report(ErrType.RX_OVERFLOW, "rx0", "overflow");
     errlog.report(ErrType.TX_UNDERFLOW, "tx0", "under");
-    errlog.report(ErrType.RX_OVERFLOW, "rx0", "again");   // まとめられる
+    errlog.report(ErrType.RX_OVERFLOW, "rx0", "overflow");   // 同じ種類・出どころ・メッセージなのでまとめられる
 
     auto body_ = srv.query(0, 0, "");
     auto r = BinaryReader(body_);

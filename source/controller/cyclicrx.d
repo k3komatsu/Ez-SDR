@@ -5,7 +5,7 @@ import core.sync.event;
 import core.lifetime;
 import core.time : Duration, MonoTime, msecs, seconds;
 
-import std.algorithm : min;
+import std.algorithm : min, max;
 import std.exception;
 import std.experimental.allocator;
 import std.format;
@@ -117,6 +117,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             _receiveBuffers = alloc.makeMultidimensionalArray!C((cast(shared) this)._numTotalStream, _alignSize);
         _receiveDoneSamples = alloc.makeArray!size_t((cast(shared) this)._numTotalStream);
         _receiveDoneSamples[] = 0;
+        _firstOk = alloc.makeArray!bool(this.streamers.length);
+        _firstInfo = alloc.makeArray!GridStart(this.streamers.length);
     }
 
 
@@ -134,6 +136,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _receiveBuffers = null;
         alloc.dispose(_receiveDoneSamples);
         _receiveDoneSamples = null;
+        alloc.dispose(_firstOk);
+        alloc.dispose(_firstInfo);
+        _firstOk = null;
+        _firstInfo = null;
     }
 
 
@@ -164,6 +170,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _justStarted = true;    // 格子の切り替えは，最初の読みの前に onRunTick で行う
         _filler = false;
         _receiveDoneSamples[] = 0; // 受信完了サンプル数を初期化
+        _lateRestarts = 0;          // 利用者の start と pause からの再開は，late の回数と「諦めた」状態を消す
+        _lateGaveUp = false;
+        _lateRecorded = false;
+        _firstOk[] = false;
         if(_isStreaming) {
             foreach(StreamerType d; this.streamers) {
                 d.startContinuousReceive(query);
@@ -188,7 +198,27 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             return;
         }
 
+        // 失敗が確定した要求は，データを待たずに失敗として完了キューへ移す（結果を待つ TCP のスレッドを塞がないため）．
+        // 失敗が確定するのは，(a) どれかのスレッドが諦めて，その要求の group に印を付けたとき，(b) このスレッドが諦めて，
+        // 諦めた時点で積まれていた要求（_failPending 個）のとき，(c) 諦めた状態で受信中のとき．
+        // 受信が止まっているとき，または諦めた後に限り，tick の先頭で要求を取り出す（通常の受信では，要求を取り出す時刻を従来のままにする）
+        immutable failing = _failPending > 0 || (_isStreaming && _lateGaveUp);
+        if(!_isStreaming || failing) {
+            this._loadRequest();
+            if(_requestNow.hasRequest && (failing || this._groupFailed())) {
+                this._failCurrent();
+                return;
+            }
+        }
+
         if(_isStreaming) {
+            if(_lateGaveUp) {
+                import core.thread : Thread;
+                import core.time : msecs;
+                Thread.sleep(1.msecs);
+                return;
+            }
+
             // 開始か再開の後の最初の読みの前に，alignSize を揃える．この時点で，それより前のタスクは済み，要求はすべて待機列に入っている．
             // 処理中の要求があればその値，なければ待機列の先頭の要求の値，それも無ければ最後の変更の値（_blockPos = 0 なので捨て読みは入らない）
             if(_justStarted) {
@@ -199,6 +229,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             }
 
             size_t idx;
+            size_t si;
+            bool late = false;
             foreach(StreamerType s; this.streamers){
                 C[][32] _tmpbuffers;
                 size_t[32] dones;
@@ -215,11 +247,30 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                     s.singleReceive(_tmpbuffers[0 .. s.numChannel], null, dones[0 .. s.numChannel]);
                     _receiveDoneSamples[idx .. idx + s.numChannel] += dones[0 .. s.numChannel];
                     foreach(d; dones[0 .. s.numChannel]) if(d != 0) { atomicOp!"+="(_progress, 1); break; }
+
+                    // サンプルが来ている間は late の印を読まない
+                    if(dones[0] == 0 && _grid[si] !is null && _grid[si].takeLate()) {
+                        late = true;
+                        break;      // 残りのストリーマーは読まず，すぐ予約し直す
+                    }
+
+                    // 予約し直した後の最初のサンプル．全ストリーマーで揃うまで保っておく
+                    if(dones[0] > 0 && _lateRestarts > 0 && !_lateRecorded && _grid[si] !is null && !_firstOk[si])
+                        _firstOk[si] = _grid[si].takeFirstSample(_firstInfo[si]);
                 }
 
                 // 次のスレッドへ
                 idx += s.numChannel;
+                ++si;
             }
+
+            // late command：このスレッドの全ストリーマを同じ格子の時刻に予約し直す
+            if(late) {
+                this._regrid();
+                return;
+            }
+
+            if(_lateRestarts > 0 && !_lateRecorded) this._recordLateStart();
 
             // 全バッファーがすべて受信完了したかどうかを確認
             bool allDone = true;
@@ -240,6 +291,12 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             // 現在処理中のリクエストがなく，待機列にはあるならば，待機列からリクエストを取り出す
             this._loadRequest();
 
+            // 取り出した（または処理中の）要求が，ほかのスレッドの諦めで失敗になっていたら，受信データを捨てて失敗として積む
+            if(_requestNow.hasRequest && this._groupFailed()) {
+                this._failCurrent();
+                return;
+            }
+
             // 受信要求があり、かつすべてのバッファーが受信完了している場合は、受信したデータを要求されたバッファーに書き込む
             if(_requestNow.hasRequest && allDone) {
                 import std.algorithm : min;
@@ -256,10 +313,12 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                 if(_requestNow.remain == 0) {
                     ReceiveRequest doneReq;
                     doneReq.buffer = cast(shared) _requestNow.buffer;
+                    doneReq.group = _requestNow.group;
                     if(_requestDoneQueue.push(doneReq)) {
                         ++_completed;
                         _requestNow.hasRequest = false;
                         _requestNow.buffer = null;
+                        _requestNow.group = null;
                     }
                 }
             }
@@ -267,45 +326,169 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
-    private void _loadRequest() @nogc
+    // late command の後，このスレッドの全ストリーマを止めて，共通の k で t0 + k×alignSize サンプルに予約し直す
+    private void _regrid() @nogc
     {
-        if(!_requestNow.hasRequest && !_requestWaitQueue.empty) {
-            ReceiveRequest req;
-            if(_requestWaitQueue.pop(req)) {
-                _requestNow.buffer = cast(shared(C)[][]) req.buffer;
-                _requestNow.remain = req.buffer[0].length;
-                _requestNow.alignSize = req.alignSize;
-                _requestNow.hasRequest = true;
+        _firstOk[] = false;
+        _lateRecorded = false;
+
+        if(_lateRestarts >= maxLateRestarts) {
+            this._giveUp("gave up after 5 restarts", this._stopAll());
+            return;
+        }
+
+        // 始め直せないストリーマー（HackRF など）が同じスレッドにあると，共通の時刻に揃えられない
+        foreach(g; _grid) {
+            if(g is null) {
+                this._giveUp("cannot re-arm because this controller thread has a streamer that cannot restart on the grid", this._stopAll());
+                return;
             }
+        }
+
+        if(!this._stopAll()) {    // 止めて残りを捨てる．一部だけ late のときも，全員を同じ時刻に揃えるため
+            this._giveUp("could not stop the receiver cleanly to re-arm it (an exception, or the old data was not drained within 1 second or 10000 reads; see the server log)", false);
+            return;
+        }
+
+        // 同じ k で同じ t1 になるのは，刻みのレートと，k に対する刻みの間隔が全ストリーマーで等しいときだけ
+        double tick0;
+        long step0;
+        foreach(i, g; _grid) {
+            double t;
+            long st;
+            if(!g.gridPeriod(_alignSize, t, st) || (i > 0 && (t != tick0 || st != step0))) {
+                this._giveUp("cannot re-arm because the streamers do not share the same tick rate and sample period", true);
+                return;
+            }
+            tick0 = t;
+            step0 = st;
+        }
+
+        immutable double margin = 0.1 * (1 << _lateRestarts);
+        ulong k = 0;
+        foreach(g; _grid)
+            k = max(k, g.nextGridIndex(_alignSize, margin));
+
+        bool ok = k != ulong.max;
+        if(ok) {
+            foreach(g; _grid)
+                ok &= g.restartOnGrid(_alignSize, k);
+        }
+        if(!ok) {
+            this._giveUp("could not re-arm the start", this._stopAll());
+            return;
+        }
+
+        // 格子の原点に数え直す（処理中の受信要求は，late のストリーマが 1 サンプルも出していないので進んでいない）
+        _receiveDoneSamples[] = 0;
+        _blockPos = k * _alignSize;     // 予約し直した開始は t0 + k×alignSize．alignSize の変更が新しい格子を t0 から数えるために要る（#20）
+        _filler = false;
+        ++_lateRestarts;
+    }
+
+
+    // このスレッドの全ストリーマーを止める（始め直せないものは普通の stop）．全部止められたらtrue
+    private bool _stopAll() @nogc
+    {
+        bool ok = true;
+        size_t si;
+        _stopUnknown = false;
+        foreach(StreamerType s; this.streamers) {
+            if(_grid[si] !is null) ok &= _grid[si].stopForRegrid();
+            else { s.stopContinuousReceive(null); _stopUnknown = true; }   // HackRF など：stop は結果を返さない
+            ++si;
+        }
+        return ok;
+    }
+
+
+    // 予約し直した試行で，全ストリーマーの最初のサンプルが揃ったら，記録を1件入れる（結果を積む前に呼ぶ）
+    private void _recordLateStart() @nogc
+    {
+        foreach(i, g; _grid)
+            if(g is null || !_firstOk[i]) return;
+
+        _lateRecorded = true;
+        size_t bad = size_t.max;
+        foreach(i, ref f; _firstInfo)
+            if(f.hasActual && f.actualTick != f.reservedTick) { bad = i; break; }
+
+        auto f = _firstInfo[0];
+        if(bad == size_t.max) {
+            reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
+                "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u)",
+                f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt);
+        } else {
+            reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
+                "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u); the first sample was at tick %lld, not the reserved tick %lld",
+                f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt, _firstInfo[bad].actualTick, _firstInfo[bad].reservedTick);
         }
     }
 
 
-    // 捨てられた要求（番号が _failUpTo 以下で，まだ完了していない先頭の 1 件）を，失敗として完了キューへ移す（#16）
-    private void _failCurrent() @nogc
+    // 諦める．この時点で処理中だった要求と待機列にあった要求を失敗にする（後の start をまたいでも，長さ0で返す）．
+    // 失敗にした要求には group の印を付け，ほかのスレッドも同じ要求を失敗として返す
+    private void _giveUp(const(char)[] reason, bool stopped) @nogc
+    {
+        _lateGaveUp = true;
+        _failPending = (_requestNow.hasRequest ? 1 : 0) + _requestWaitQueue.lengthAcquire;
+        reportf(ErrType.RX_LATE_COMMAND, this.sourceName, "late command: %.*s; %s. Stop and start the receive loop again",
+            cast(int) reason.length, reason.ptr,
+            !stopped ? "the stop failed, so reception may still be running".ptr
+                     : _stopUnknown ? "stop requested (result unknown for streamers without grid restart, such as HackRF)".ptr : "reception is stopped".ptr);
+    }
+
+
+    private void _loadRequest() @nogc
+    {
+        if(_requestNow.hasRequest) return;
+        ReceiveRequest req;
+        if(_requestWaitQueue.pop(req)) {
+            _requestNow.buffer = cast(shared(C)[][]) req.buffer;
+            _requestNow.remain = req.buffer[0].length;
+            _requestNow.alignSize = req.alignSize;
+            _requestNow.group = req.group;
+            _requestNow.hasRequest = true;
+        }
+    }
+
+
+    private bool _groupFailed() @nogc
+    {
+        return _requestNow.group !is null && atomicLoad(_requestNow.group.failed);
+    }
+
+
+    // 現在の要求（なければ待機列の先頭）を，長さ0の失敗として完了キューへ移す．group に印を付け，同じ要求を持つ他のスレッドにも知らせる．
+    // TCP スレッドが捨てた要求（番号が _failUpTo 以下で，まだ完了していない先頭の 1 件。#16）も，これで移す
+    private bool _failCurrent() @nogc
     {
         import core.thread : Thread;
         import core.time : msecs;
 
         if(_requestDoneQueue.filled) {
             Thread.sleep(1.msecs);
-            return;
+            return false;
         }
+
+        this._loadRequest();    // 捨てられた要求は，まだ待機列にあることがある
+        if(!_requestNow.hasRequest) return false;
 
         ReceiveRequest req;
-        if(_requestNow.hasRequest) {
-            req.alignSize = _requestNow.alignSize;
-            req.buffer = cast(shared) _requestNow.buffer;
-            _requestNow.hasRequest = false;
-            _requestNow.buffer = null;
-        } else if(!_requestWaitQueue.pop(req)) {
-            return;
-        }
-
+        req.alignSize = _requestNow.alignSize;
+        req.buffer = cast(shared) _requestNow.buffer;
+        req.group = _requestNow.group;
         req.failed = true;
-        immutable pushed = _requestDoneQueue.push(req);   // 完了キューへ積むのはこのスレッドだけで，空きは上で確かめた
+        if(req.group !is null) atomicStore(req.group.failed, true);
+        _requestNow.hasRequest = false;
+        _requestNow.buffer = null;
+        _requestNow.group = null;
+        if(_failPending > 0) --_failPending;
+
+        immutable pushed = _requestDoneQueue.push(req);   // 空きは上で確かめた
         assert(pushed);
         ++_completed;
+        return true;
     }
 
 
@@ -364,6 +547,15 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     bool _justStarted;      // 開始か再開の後，まだ一度も読んでいない（一時停止の中の変更を最初の読みの前に反映するため）
     bool _filler;           // 今の枠は格子に合わせるための捨て読み
     IAlignedCaptureReceiver!C _capture;     // 装置に録る受信器のときだけ非null
+    IGridRestartReceiver!C[] _grid;         // streamers と同じ並び．始め直せない受信器は null
+    uint _lateRestarts;
+    bool _lateGaveUp;
+    bool _stopUnknown;                      // 直前の _stopAll に，結果の分からない stop（始め直せないストリーマー）があった
+    size_t _failPending;                    // 諦めた時点で積まれていて，まだ失敗として返していない要求の数
+    bool _lateRecorded;                     // 今の試行の成功を記録した
+    bool[] _firstOk;                        // 今の試行で最初のサンプルが届いた（_grid と同じ並び）
+    GridStart[] _firstInfo;
+    enum maxLateRestarts = 5;
     C[][] _receiveBuffers;
     size_t[] _receiveDoneSamples;
     // ReceiveRequest _request;
@@ -376,11 +568,18 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         return dst;
     }
 
+    // 1回の受信要求（全スレッドに同じものを積む）の共有の印．どれかのスレッドが失敗にしたら立てる．Mallocator で確保し，全スレッドの分を手放したときに解放する
+    static struct ReqGroup {
+        bool failed;
+        size_t refs;    // まだ手放していないスレッドの分の数．TCP スレッドだけが触る
+    }
+
     static struct ReceiveRequest {
         // shared(NotifiedLazy!bool)* pdone;
         size_t alignSize;   // 受け付けた時点の alignSize
         shared(C[][]) buffer;
         bool failed;
+        shared(ReqGroup)* group;
         // size_t remain;
         // bool hasRequest = false;
     }
@@ -393,6 +592,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         shared(C)[][] buffer = null;
         size_t remain = 0;
         bool hasRequest = false;
+        shared(ReqGroup)* group;
     }
     ReceiveRequestNowProcessing _requestNow;
 }
@@ -450,8 +650,10 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
     {
         if(_singleThread) {
             auto thread = new CyclicRXControllerThread!C(this._alignSize, this._initStreaming);
-            foreach(ref d; _streamers_tmp)
+            foreach(ref d; _streamers_tmp) {
                 thread.registerStreamer(d);
+                thread._grid ~= cast(IGridRestartReceiver!C) d;
+            }
             if(_streamers_tmp.length == 1) thread._capture = cast(IAlignedCaptureReceiver!C) _streamers_tmp[0];
 
             this.registerThread(thread);
@@ -460,6 +662,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             foreach(d; _streamers_tmp) {
                 auto thread = new CyclicRXControllerThread!C(this._alignSize, this._initStreaming);
                 thread.registerStreamer(d);
+                thread._grid ~= cast(IGridRestartReceiver!C) d;
                 thread._capture = cast(IAlignedCaptureReceiver!C) d;
 
                 this.registerThread(thread);
@@ -522,6 +725,9 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                         foreach(thread.StreamerType s; thread.streamers)
                             s.stopContinuousReceive(query.array);
                     }
+                    // 諦めた後に受け付けた要求も，STOP の後の tick で失敗として返す（この時点で待っている分まで）
+                    if(thread._lateGaveUp)
+                        thread._failPending = (thread._requestNow.hasRequest ? 1 : 0) + thread._requestWaitQueue.lengthAcquire;
                 }, query.dup)) this.reportQueueFull();
             }
             break;
@@ -603,7 +809,12 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
 
     void disposeReceiveRequest(ref ThreadType.ReceiveRequest req)
     {
-        // 受信要求を破棄する
+        // 受信要求を破棄する．group は最後のスレッドの分を手放したときに解放する
+        if(req.group !is null) {
+            auto g = cast(ThreadType.ReqGroup*) req.group;
+            if(--g.refs == 0) alloc.dispose(g);
+            req.group = null;
+        }
         if(req.buffer !is null) {
             rxPendingBytes_ -= bytesOf(req.buffer);
             alloc.disposeMultidimensionalArray(cast(C[][]) req.buffer);
@@ -673,6 +884,11 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         }
 
         // 全スレッドの分を先に確保し，どれか失敗したら何も積まずに断る
+        if(this.threadList.length == 0) {
+            writer(cast(ubyte[1])['F']);
+            reportf(ErrType.COMMAND_REJECTED, name, "No receive thread to take the request");
+            return;
+        }
         auto reqs = alloc.makeArray!(ThreadType.ReceiveRequest)(this.threadList.length);
         scope(exit) alloc.dispose(reqs);
         if(reqs.length != this.threadList.length) {
@@ -693,6 +909,17 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive request of %llu samples", cast(ulong) numRecvSamples);
             return;
         }
+
+        // 全スレッド共通の印．失敗した要求をスレッドの間で知らせる．各スレッドの分を手放すたびに数を減らし，0 で解放する（disposeReceiveRequest）
+        auto group = cast(shared(ThreadType.ReqGroup)*) alloc.make!(ThreadType.ReqGroup)();
+        if(group is null) {
+            foreach(ref r; reqs) this.disposeReceiveRequest(r);
+            writer(cast(ubyte[1])['F']);
+            reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive request");
+            return;
+        }
+        (cast(ThreadType.ReqGroup*) group).refs = this.threadList.length;
+        foreach(ref r; reqs) r.group = group;
 
         foreach(size_t i, ThreadType t; this.threadList)
             enforce(t._requestWaitQueue.push(reqs[i]));
@@ -802,9 +1029,19 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         void writeOne(ThreadType.ReceiveRequest[] reqs)
         {
             rawWriteValue!ulong(writer, this._numTotalStreamAllThread);
+
+            // 失敗は応答単位で決める：どれかのスレッドが失敗した要求は，全スレッドの全チャネルを長さ0で返す
+            // （長さの違うチャネルが混ざると，クライアントが配列にできない）．取り出した後でも，
+            // どれかのスレッドが group に失敗の印を立てていれば同じである
+            bool anyFailed = false;
+            foreach(ref req; reqs) {
+                anyFailed |= req.failed;
+                if(req.group !is null) anyFailed |= atomicLoad(req.group.failed);
+            }
+
             foreach(ref req; reqs) {
                 foreach(k, C[] e; cast(C[][]) req.buffer) {
-                    immutable len = req.failed ? 0 : e.length;     // 失敗した受信は長さ0で返す
+                    immutable len = anyFailed ? 0 : e.length;     // 失敗した受信は長さ0で返す
                     rawWriteValue!ulong(writer, len);
                     writer(cast(ubyte[])e[0 .. len]);
                 }
@@ -960,7 +1197,7 @@ unittest
     import std.algorithm : map;
     ctrl.setup("TestRXController", devs.map!(a => cast(IStreamer) a).array(), ["alignSize": JSONValue(10)]);
     ctrl.spawnDeviceThreads();
-    scope(exit) ctrl.killDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
 
     Thread.sleep(10.msecs);
     foreach(d; devs) assert(d.state == "start");
@@ -1073,7 +1310,7 @@ unittest
         auto devs = [new CountReceiver(2, 3), new CountReceiver(1, 4)];
         ctrl.setup(nm, devs.map!(a => cast(IStreamer) a).array(), ["alignSize": JSONValue(10), "singleThread": JSONValue(singleThread)]);
         ctrl.spawnDeviceThreads();
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
 
         // タスクがすべて終わるまで待つ（固定の待ちは負荷で揺れる）
         void settle() {
@@ -1259,7 +1496,7 @@ unittest
     auto ctrl = new CyclicRXController!C();
     ctrl.setup("TestCaptureController", [cast(IStreamer) dev], ["alignSize": JSONValue(16)]);
     ctrl.spawnDeviceThreads();
-    scope(exit) ctrl.killDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
 
     // 受信要求を出し，受け付けられたら結果を1つ取り出す
     ubyte[8] subargsLengthBinary = 0;
@@ -1318,7 +1555,7 @@ unittest
     assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController") == 0);
 
     // 録音領域を超える要求は断る
-    errlog.resetForTest();   // 同じ種類と出どころは件数にまとめられ，メッセージは最初のものが残る
+    errlog.resetForTest();   // 同じ種類・出どころ・メッセージは件数にまとめられる
     assert(request(101) == [cast(ubyte)'F']);
     assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCaptureController", "Capture area exceeded") == 1);
     assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController") == 0);    // 録音は始まっていない
@@ -1379,7 +1616,7 @@ unittest
     auto devs = [new CountReceiver(1), new CountReceiver(1)];
     ctrl.setup("TestPopFail", devs.map!(a => cast(IStreamer) a).array(), ["alignSize": JSONValue(10)]);
     ctrl.spawnDeviceThreads();
-    scope(exit) ctrl.killDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
     assert(ctrl.threadList.length == 2);
 
     ubyte[8] sub = 0;
@@ -1472,7 +1709,7 @@ unittest
     auto devs = [new ZeroReceiver(2), new ZeroReceiver(1)];
     ctrl.setup(nm, devs.map!(a => cast(IStreamer) a).array(), ["alignSize": JSONValue(10)]);
     ctrl.spawnDeviceThreads();
-    scope(exit) ctrl.killDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
     assert(ctrl.threadList.length == 2);
     immutable perSample = 3 * C.sizeof;
 
@@ -1599,7 +1836,7 @@ unittest
     auto ctrl = new CyclicRXController!C();
     ctrl.setup("TestCapLimit", [cast(IStreamer) new Cap], ["alignSize": JSONValue(16)]);
     ctrl.spawnDeviceThreads();
-    scope(exit) ctrl.killDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
 
     ubyte[8] sub = 0;
     void changeAlign(ulong a) {
@@ -1781,7 +2018,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U1", devs);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         errlog.resetForTest();
         immutable t0 = MonoTime.currTime;
         assert(rxSend(ctrl, fetchCmd, [1, 1]) == zero8);
@@ -1799,7 +2036,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U2", devs, false);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
         immutable t0 = MonoTime.currTime;
@@ -1822,7 +2059,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U3", devs, false);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         errlog.resetForTest();
         foreach(_; 0 .. 20) {
             rxSend(ctrl, start);
@@ -1840,7 +2077,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U4", devs);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         foreach(d; devs) atomicStore(d.flow, false);
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
@@ -1865,7 +2102,7 @@ unittest
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         foreach(d; devs) { atomicStore(d.chunk, 5); atomicStore(d.delayUs, 10_000); }
         auto ctrl = make("T16U5", devs);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [450]) == [cast(ubyte)'S']);    // 10 ms ごとに 5 サンプル：約 900 ms
         immutable t0 = MonoTime.currTime;
@@ -1881,7 +2118,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U6", devs);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         foreach(d; devs) atomicStore(d.flow, false);
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
@@ -1904,7 +2141,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U7", devs);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         atomicStore(devs[0].flow, false);
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
@@ -1924,7 +2161,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U8", devs);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
         rxWaitFor(() => ctrl.threadList.all!(t => t._requestDoneQueue.length >= 1));
         foreach(d; devs) atomicStore(d.flow, false);
@@ -1948,7 +2185,7 @@ unittest
         auto ctrl = new RxCtrl();
         ctrl.setup("T16U9", [cast(IStreamer) new SlowCapture(900)], ["alignSize": JSONValue(16)]);
         ctrl.spawnDeviceThreads();
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
         immutable t0 = MonoTime.currTime;
@@ -1974,7 +2211,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U10", devs);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         ctrl.pauseDeviceThreads();
         rxWaitFor(() => ctrl.threadList.all!(t => t.state == IControllerThread.State.PAUSE));
         errlog.resetForTest();
@@ -2028,7 +2265,7 @@ unittest
         enum ulong a = 3 * maxReceiveChunk + 5;
         auto devs = [new FlowReceiver(1)];
         auto ctrl = make("T16Chunk", devs, true, a);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         assert(rxSend(ctrl, req, [a]) == S);
         auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 1);
         assert(r.length == 1);
@@ -2042,7 +2279,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16Gate", devs, false);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         ctrl.pauseDeviceThreads();
         rxWaitFor(() => ctrl.threadList.all!(t => t.state == IControllerThread.State.PAUSE));
         rxSend(ctrl, start);      // 一時停止のタスクの後ろ．再開まで未完了で，受信中でもない
@@ -2068,7 +2305,7 @@ unittest
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16Throw", devs, false);
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         assert(rxSend(ctrl, req, [30]) == S);
         bool thrown;
         try {
@@ -2101,7 +2338,7 @@ unittest
     {
         auto devs = [new FlowReceiver(1)];
         auto ctrl = make("T22Stop", devs, true);
-        scope(exit) { atomicStore(stop_signal_called, false); ctrl.killDeviceThreads(); }
+        scope(exit) { atomicStore(stop_signal_called, false); ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         atomicStore(devs[0].flow, false);       // サンプルが来ない．60 秒の諦めには遠い
         rxStallLimit = 60.seconds;
         assert(rxSend(ctrl, req, [10]) == S);
@@ -2132,9 +2369,9 @@ unittest
         auto devsA = [new FlowReceiver(1)];
         auto devsB = [new FlowReceiver(1)];
         auto a = make("T16A", devsA, false);
-        scope(exit) a.killDeviceThreads();
+        scope(exit) { a.killDeviceThreads(); waitFor({ return a.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         auto b = make("T16B", devsB, true);
-        scope(exit) b.killDeviceThreads();
+        scope(exit) { b.killDeviceThreads(); waitFor({ return b.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         rxMemoryLimit = rxPendingBytes_ + 100 * RC.sizeof;
         assert(rxSend(a, req, [100]) == S);
         assert(rxSend(b, req, [1]) == F);      // 上限いっぱい
@@ -2152,8 +2389,690 @@ unittest
         auto ctrl = new RxCtrl();
         ctrl.setup("T16Empty", [], ["alignSize": JSONValue(10)]);
         ctrl.spawnDeviceThreads();
-        scope(exit) ctrl.killDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         rxSend(ctrl, fetchCmd, [1, 0]);
         assert(rxSend(ctrl, fetchCmd, [1, 1]) == zero8);
+    }
+}
+
+
+// late command の後に格子の時刻へ予約し直す（IGridRestartReceiver）．ハードウェアなし
+version(unittest)
+{
+    import std.complex : Complex;
+    import core.time : seconds;
+
+    private struct GridCall { int op; ulong a; ulong b; double m; }   // op: 1 start, 2 stop, 3 nextGridIndex, 4 restartOnGrid
+
+    // start からの通し番号をサンプルの値として出し，restartOnGrid(a, k) の後は k×a から出す
+    // 実際の D のラッパーと同じく，空のバッファーでの singleReceive は受け付けない
+    private class GridFake : IGridRestartReceiver!(Complex!float)
+    {
+        alias C = Complex!float;
+        size_t chunk = size_t.max;      // 1回の singleReceive で出す最大サンプル数
+        int lateRemain;                 // この回数だけ，開始（予約し直しを含む）が late になる
+        ulong nextAnswer = 7;
+        bool restartOk = true;
+        bool stopOk = true;
+        size_t failStopFrom = size_t.max;   // count(2) がこの回数以上の stop は失敗する
+        bool stall;                     // 開始しても，サンプルを出さず late も出さない（要求を完了させない）
+        bool waitAfterRestart;          // 予約し直した後，late の印は出さず，サンプルも出さない
+        long periodStep = 320;          // gridPeriod が答える間隔（刻み）．0 なら求められない
+        long tickOffset;                // 最初のサンプルの刻みの，予約した刻みからのずれ
+        double tickRate = 200e6;        // gridPeriod が答える刻みのレート
+        void delegate() @nogc hook;     // count(2) == hookAtStop 回目の stopForRegrid の中（デバイススレッド）で呼ぶ
+        size_t hookAtStop;
+        shared bool gate = true;        // false の間は late の印を出さない（受信要求を先に積むため）
+        bool running, blocked, lateFlag, latePending, firstReady;
+        uint restartCount;
+        ulong lastK;
+        shared ulong idx;
+        GridCall[64] calls;
+        shared size_t ncalls;
+
+        void log(int op, ulong a, ulong b, double m) @nogc
+        {
+            immutable n = atomicLoad(ncalls);
+            calls[n] = GridCall(op, a, b, m);
+            atomicStore(ncalls, n + 1);
+        }
+        size_t count(int op) @nogc { size_t n; foreach(c; calls[0 .. atomicLoad(ncalls)]) if(c.op == op) ++n; return n; }
+
+        string nameImpl() shared const @nogc { return "GridFake"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+
+        void startContinuousReceive(scope const(ubyte)[]) @nogc
+        {
+            log(1, 0, 0, 0);
+            running = true;
+            atomicStore(idx, 0UL);
+            restartCount = 0;
+            blocked = lateFlag = latePending = firstReady = false;
+            if(lateRemain > 0) { --lateRemain; blocked = latePending = true; }
+        }
+
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc { stopForRegrid(); }
+
+        bool stopForRegrid() @nogc
+        {
+            log(2, 0, 0, 0);
+            running = blocked = lateFlag = latePending = firstReady = false;
+            if(hook !is null && count(2) == hookAtStop) hook();
+            return stopOk && count(2) < failStopFrom;
+        }
+
+        void singleReceive(scope C[][] bufs, scope const(ubyte)[], scope size_t[] rx) @nogc
+        {
+            assert(bufs[0].length > 0, "empty buffer");     // 実際のラッパーと同じ．in 契約は inclusiveincontracts で効かない
+            size_t n = bufs[0].length < chunk ? bufs[0].length : chunk;
+            if(blocked && latePending && atomicLoad(gate)) { lateFlag = true; latePending = false; }
+            if(blocked || !running || stall) n = 0;
+            immutable i0 = atomicLoad(idx);
+            foreach(j; 0 .. n) bufs[0][j] = C(i0 + j, 0);
+            atomicStore(idx, i0 + n);
+            if(n > 0 && restartCount > 0) firstReady = true;
+            rx[] = n;
+        }
+
+        bool takeLate() @nogc { immutable r = lateFlag; lateFlag = false; return r; }
+
+        bool gridPeriod(size_t alignSize, out double tickRate, out long stepTicks) @nogc
+        {
+            tickRate = this.tickRate;
+            stepTicks = periodStep;
+            return periodStep != 0;
+        }
+
+        bool takeFirstSample(out GridStart info) @nogc
+        {
+            if(!firstReady) return false;
+            firstReady = false;
+            info = GridStart(cast(long)(lastK * 16) + tickOffset, cast(long)(lastK * 16), lastK, 0.5, 2.0, restartCount, true);
+            return true;
+        }
+
+        ulong nextGridIndex(size_t alignSize, double marginSec) @nogc
+        {
+            log(3, alignSize, 0, marginSec);
+            return nextAnswer;
+        }
+
+        bool restartOnGrid(size_t alignSize, ulong k) @nogc
+        {
+            log(4, alignSize, k, 0);
+            if(!restartOk) return false;
+            running = true;
+            lastK = k;
+            ++restartCount;
+            atomicStore(idx, k * alignSize);
+            blocked = lateFlag = latePending = firstReady = false;
+            if(lateRemain > 0) { --lateRemain; blocked = latePending = true; }
+            else if(waitAfterRestart) blocked = true;
+            return true;
+        }
+    }
+
+    // 始め直せない受信器（HackRF のように）
+    private class PlainRx : IContinuousReceiver!(Complex!float)
+    {
+        alias C = Complex!float;
+        string nameImpl() shared const @nogc { return "PlainRx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        shared int stops;
+        void startContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc { atomicOp!"+="(stops, 1); }
+        void singleReceive(scope C[][] bufs, scope const(ubyte)[], scope size_t[] rx) @nogc
+        {
+            assert(bufs[0].length > 0, "empty buffer");     // 実際のラッパーと同じ．in 契約は inclusiveincontracts で効かない
+            foreach(ref e; bufs[0]) e = C(1, 0);
+            rx[] = bufs[0].length;
+        }
+    }
+
+    // 受信要求を出す．受け付けられたら true
+    private bool gridPush(CyclicRXController!(Complex!float) ctrl, ulong n)
+    {
+        ubyte[8] sub = 0;
+        immutable(ubyte)[] resp;
+        ulong[1] num = [n];
+        ctrl.processMessage(sub ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] b){ resp ~= b; });
+        return resp == [cast(ubyte)'S'];
+    }
+
+    // 条件が成り立つまで待つ．期限（10秒）までに成り立たなければ，テストの失敗にする（デバイススレッドが止まっても，テストが戻らなくならないように）
+    private void waitFor(scope bool delegate() cond, string what)
+    {
+        import core.thread : Thread;
+        import core.time : MonoTime;
+        immutable deadline = MonoTime.currTime + 10.seconds;
+        while(!cond()) {
+            assert(MonoTime.currTime < deadline, "timed out waiting for " ~ what);
+            Thread.yield();
+        }
+    }
+
+    // 結果を1つ取り出し，各ストリームの受信結果を返す（長さ0の結果は null の要素）．10秒待っても無ければ失敗
+    private Complex!float[][] gridFetch(CyclicRXController!(Complex!float) ctrl)
+    {
+        alias C = Complex!float;
+        ubyte[8] sub = 0;
+        ulong[2] mm = [1, 0];       // minResult = 0：待たずに，今ある分だけ取る
+        immutable(ubyte)[] resp;
+        waitFor({
+            resp = null;
+            ctrl.processMessage(sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])mm[], (const(ubyte)[] b){ resp ~= b; });
+            return BinaryReader(resp).read!ulong == 1;
+        }, "a receive result");
+        auto r = BinaryReader(resp);
+        assert(r.read!ulong == 1);
+        C[][] dst;
+        foreach(i; 0 .. r.read!ulong) {
+            immutable len = r.read!ulong;
+            if(len) dst ~= r.readArray!C(len).dup; else dst ~= null;
+        }
+        return dst;
+    }
+
+    private Complex!float[][] gridRequest(CyclicRXController!(Complex!float) ctrl, ulong n)
+    {
+        assert(gridPush(ctrl, n));
+        return gridFetch(ctrl);
+    }
+
+    private void gridSend(CyclicRXController!(Complex!float) ctrl, ubyte msgtype)
+    {
+        ubyte[8] sub = 0;
+        ctrl.processMessage(sub ~ [msgtype], (const(ubyte)[]){});
+    }
+
+    private bool gridIs(Complex!float[] a, ulong first)
+    {
+        foreach(j, e; a) if(e != Complex!float(first + j, 0)) return false;
+        return a.length > 0;
+    }
+
+    private auto gridCtrl(string name, IStreamer[] devs, bool single = false)
+    {
+        import std.json;
+        JSONValue[string] cfg = ["alignSize": JSONValue(16)];
+        if(single) cfg["singleThread"] = JSONValue(true);
+        auto ctrl = new CyclicRXController!(Complex!float)();
+        ctrl.setup(name, devs, cfg);
+        return ctrl;
+    }
+
+    private void waitDone(CyclicRXController!(Complex!float) ctrl, size_t n)
+    {
+        foreach(size_t i, ctrl.ThreadType t; ctrl.threadList)
+            waitFor({ return t._requestDoneQueue.length >= n; }, "the results");
+    }
+}
+
+
+// L1: 1回 late．stop → nextGridIndex → restartOnGrid の順に呼ばれ，先に出した要求が捨てられずに格子の上で満たされる
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.nextAnswer = 7;
+    atomicStore(dev.gate, false);           // スレッドを起こす前に閉じる．要求を積む前に late を処理すると失敗する
+    auto ctrl = gridCtrl("GridCtrl", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 30));             // alignSize の倍数でない長さ．late より前に積む
+    atomicStore(dev.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 1 && res[0].length == 30);
+    assert(gridIs(res[0], 7 * 16));
+    // start → stop → nextGridIndex(align, 0.1) → restartOnGrid(align, 7)．それぞれ1回
+    assert(atomicLoad(dev.ncalls) == 4);
+    assert(dev.calls[0].op == 1 && dev.calls[1].op == 2);
+    assert(dev.calls[2].op == 3 && dev.calls[2].a == 16 && dev.calls[2].m == 0.1);
+    assert(dev.calls[3].op == 4 && dev.calls[3].a == 16 && dev.calls[3].b == 7);
+    // 成功の記録は，全ストリーマーの最初のサンプルが揃ったときに1件（出どころはコントローラ名）
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1)") == 1);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl") == 1);
+}
+
+
+// L1b: late で予約し直した後に alignSize を変えても，新しい格子は t0 から数えた倍数になる（#20）．
+// 予約し直した開始の位置（k×alignSize）を数え直さないと，失われた時間の分だけ位置がずれ，新しい格子が t0 の倍数から外れる
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.nextAnswer = 7;
+    atomicStore(dev.gate, false);
+    auto ctrl = gridCtrl("GridCtrlAlign", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 5));
+    atomicStore(dev.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 1 && gridIs(res[0], 7 * 16));
+
+    ubyte[8] sub = 0;
+    ulong[1] newAlign = [10];
+    ctrl.processMessage(sub ~ [cast(ubyte)0b00010011] ~ cast(ubyte[])newAlign[], (const(ubyte)[]){});
+    res = gridRequest(ctrl, 10);
+    assert(res.length == 1 && res[0].length == 10);
+    immutable first = cast(ulong) res[0][0].re;
+    assert(first % 10 == 0 && first >= 7 * 16 + 5);
+    assert(gridIs(res[0], first));
+}
+
+
+// L2: singleThread で2本．A は late，B は先に1枠を埋めて待っている．B には空のバッファーで読みに行かず，両方が止められ，答えの大きい方の k で揃う
+unittest
+{
+    import core.thread : Thread;
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1; a.nextAnswer = 7;
+    b.nextAnswer = 9;
+    atomicStore(a.gate, false);
+    auto ctrl = gridCtrl("GridCtrl2", [cast(IStreamer) b, a], true);   // 先に読む B が枠を埋める
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 30));
+    waitFor({ return atomicLoad(b.idx) >= 16; }, "B to fill a frame");   // B は1枠を埋めた
+    atomicStore(a.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 2);
+    assert(gridIs(res[0], 9 * 16));
+    assert(gridIs(res[1], 9 * 16));     // B の先に埋めた分（0..15）は捨てられている
+    assert(a.count(2) == 1 && b.count(2) == 1);
+    foreach(d; [a, b]) {
+        assert(d.count(4) == 1);
+        assert(d.calls[atomicLoad(d.ncalls) - 1].op == 4 && d.calls[atomicLoad(d.ncalls) - 1].b == 9);
+    }
+}
+
+
+// L3: 5回続けて late，6回目で始まる．余裕は 0.1 秒から2倍ずつ
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 5;
+    atomicStore(dev.gate, false);
+    auto ctrl = gridCtrl("GridCtrl3", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 20));
+    atomicStore(dev.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 1 && gridIs(res[0], 7 * 16));
+    double[] margins;
+    foreach(c; dev.calls[0 .. atomicLoad(dev.ncalls)]) if(c.op == 3) margins ~= c.m;
+    assert(margins == [0.1, 0.2, 0.4, 0.8, 1.6]);
+    // 記録は，実際に始まった試行（6回目の開始 = 予約し直し5回目）の1件
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl3", "late command: could not start") == 1);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl3", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 5)") == 1);
+}
+
+
+// L4: late が続く．要求は長さ0で返り，記録は結果が見えるより前に1件．上限で止めてから諦める．stop → start で元に戻る
+unittest
+{
+    import core.thread : Thread;
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1000;
+    auto ctrl = gridCtrl("GridCtrl4", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 20));
+    waitDone(ctrl, 1);    // 結果が見えた
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl4", "late command: gave up after 5 restarts") == 1);
+    assert(dev.count(4) == 5);          // 予約し直しは5回まで
+    assert(dev.count(2) == 6);          // 予約し直しの前の stop 5回と，上限での追加の stop 1回
+    assert(!dev.running);
+
+    auto res = gridFetch(ctrl);         // 待っていた要求
+    assert(res.length == 1 && res[0].length == 0);
+    res = gridRequest(ctrl, 20);        // その後の要求も長さ0
+    assert(res.length == 1 && res[0].length == 0);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl4") == 1);
+    // 諦めの長さ0は普通の結果として数える．取得が受け付けた要求を超えず，捨てた要求（_owed）にも数えない（#16 と重ならない）
+    assert(ctrl._accepted == 2 && ctrl._consumed == 2 && ctrl._owed[0] == 0);
+
+    // stop → start で戻る
+    dev.lateRemain = 0;
+    gridSend(ctrl, 0b00010010);
+    gridSend(ctrl, 0b00010001);
+    ctrl.syncDeviceThreads(5.seconds);     // 戻り値は使わない：全部終わっていると false を返す（tasksDone == tasksPushed のとき）
+    res = gridRequest(ctrl, 20);
+    assert(res.length == 1 && res[0].length == 20);
+    immutable first = cast(ulong) res[0][0].re;      // 受信は要求より先に流れ始めているので，先頭は枠の境界のどこか
+    assert(first % 16 == 0 && gridIs(res[0], first));
+}
+
+
+// L5: 2本（singleThread）で，A の予約し直しは成功し，B は失敗する．A の予約も取り消す（止める）
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1;
+    b.restartOk = false;
+    auto ctrl = gridCtrl("GridCtrl5", [cast(IStreamer) a, b], true);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    auto res = gridRequest(ctrl, 20);
+    assert(res.length == 2 && res[0].length == 0 && res[1].length == 0);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl5", "late command: could not re-arm") == 1);
+    assert(a.count(4) == 1 && b.count(4) == 1);
+    assert(a.count(2) == 2);        // 予約し直しの前の stop 1回と，B の失敗の後に A の予約を取り消す stop 1回
+    assert(!a.running && !b.running);
+}
+
+
+// L5b: nextGridIndex が ulong.max なら諦める
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.nextAnswer = ulong.max;
+    auto ctrl = gridCtrl("GridCtrl5b", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    auto res = gridRequest(ctrl, 20);
+    assert(res.length == 1 && res[0].length == 0);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl5b", "late command: could not re-arm") == 1);
+    assert(dev.count(4) == 0 && !dev.running);
+}
+
+
+// L5c: 止められなかったとき（STOP の失敗）は，予約し直さずに諦める
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.stopOk = false;
+    auto ctrl = gridCtrl("GridCtrl5c", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    auto res = gridRequest(ctrl, 20);
+    assert(res.length == 1 && res[0].length == 0);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl5c",
+        "late command: could not stop the receiver cleanly to re-arm it (an exception, or the old data was not drained within 1 second or 10000 reads; see the server log); the stop failed, so reception may still be running. Stop and start the receive loop again") == 1);
+    assert(dev.count(4) == 0);
+}
+
+
+// L5d: B の予約が失敗し，A の予約を取り消す STOP も失敗したら，文面は「停止した」と言わない
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1;
+    b.restartOk = false;
+    a.failStopFrom = 2;     // 予約し直しの前の STOP は成功し，B の失敗の後の取り消しの STOP が失敗する
+    auto ctrl = gridCtrl("GridCtrl5d", [cast(IStreamer) a, b], true);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    gridRequest(ctrl, 20);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl5d",
+        "late command: could not re-arm the start; the stop failed, so reception may still be running. Stop and start the receive loop again") == 1);
+}
+
+
+// L6: 予約し直した後（サンプルはまだ出ない）に stop．止まったままで，その後 restartOnGrid は呼ばれない．時刻なしの start で受信できる
+unittest
+{
+    import core.thread : Thread;
+    import core.time : msecs;
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.waitAfterRestart = true;
+    auto ctrl = gridCtrl("GridCtrl6", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    waitFor({ return dev.count(4) >= 1; }, "the re-arm");     // 予約し直した（count は atomic に数えている）
+    gridSend(ctrl, 0b00010010);
+    ctrl.syncDeviceThreads(5.seconds);
+    assert(!dev.running);
+    Thread.sleep(20.msecs);
+    assert(dev.count(4) == 1);
+
+    dev.waitAfterRestart = false;
+    gridSend(ctrl, 0b00010001);
+    ctrl.syncDeviceThreads(5.seconds);
+    auto res = gridRequest(ctrl, 20);
+    assert(res.length == 1 && res[0].length == 20);
+    immutable first = cast(ulong) res[0][0].re;
+    assert(first % 16 == 0 && gridIs(res[0], first));
+    assert(dev.count(4) == 1);
+}
+
+
+// L8: 受信要求を3件積んだまま諦める．その直後（要求がまだ待ち行列にあるうちに）stop → start が処理されても，3件とも長さ0で返り，
+// start の後に出した要求は新しい受信で満たされる
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1000;
+    atomicStore(dev.gate, false);
+    auto ctrl = gridCtrl("GridCtrl8", [cast(IStreamer) dev]);
+    // 諦めるときの STOP（6回目）の中で，デバイススレッド自身が stop → start のタスクを積む．次の tick の前に処理される
+    dev.hookAtStop = 6;
+    dev.hook = cast(void delegate() @nogc){
+        dev.lateRemain = 0;
+        gridSend(ctrl, 0b00010010);
+        gridSend(ctrl, 0b00010001);
+    };
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    foreach(_; 0 .. 3) assert(gridPush(ctrl, 20));
+    atomicStore(dev.gate, true);
+    foreach(_; 0 .. 3) {
+        auto z = gridFetch(ctrl);
+        assert(z.length == 1 && z[0].length == 0);
+    }
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl8", "late command: gave up") == 1);
+    assert(dev.count(1) == 2);      // start の後で，新しい受信が始まっている
+    auto res = gridRequest(ctrl, 20);
+    assert(res.length == 1 && res[0].length == 20);
+    immutable first = cast(ulong) res[0][0].re;
+    assert(first % 16 == 0 && gridIs(res[0], first));
+}
+
+
+// L8b: 諦めた直後に利用者の stop が処理され（受信が止まった状態で），start の前に結果を取る．待っていた要求は長さ0で返り，取得が止まらない
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1000;
+    atomicStore(dev.gate, false);
+    auto ctrl = gridCtrl("GridCtrl8b", [cast(IStreamer) dev]);
+    dev.hookAtStop = 6;
+    dev.hook = cast(void delegate() @nogc){
+        dev.lateRemain = 0;
+        gridSend(ctrl, 0b00010010);     // stop だけ．start は，結果を取ってから送る
+    };
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    foreach(_; 0 .. 2) assert(gridPush(ctrl, 20));
+    atomicStore(dev.gate, true);
+    foreach(_; 0 .. 2) {
+        auto z = gridFetch(ctrl);       // 10秒の期限つき．受信が止まっていても返る
+        assert(z.length == 1 && z[0].length == 0);
+    }
+    gridSend(ctrl, 0b00010001);
+    auto res = gridRequest(ctrl, 20);
+    assert(res.length == 1 && res[0].length == 20);
+}
+
+
+// L8c: 既定の別スレッド構成で，A のスレッドだけが諦める．B は要求を完了する前に stop される．start の前に結果を取っても，全チャネルが長さ0で返る
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1000;
+    b.stall = true;
+    atomicStore(a.gate, false);
+    auto ctrl = gridCtrl("GridCtrl8c", [cast(IStreamer) a, b]);
+    a.hookAtStop = 6;
+    a.hook = cast(void delegate() @nogc){
+        gridSend(ctrl, 0b00010010);     // 両スレッドを止める（B は要求を完了していない）
+    };
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 20));
+    atomicStore(a.gate, true);
+    auto z = gridFetch(ctrl);           // 10秒の期限つき
+    assert(z.length == 2 && z[0].length == 0 && z[1].length == 0);
+}
+
+
+// L8d: 既定の別スレッド構成で，B は要求を成功で完了してから，A が諦める（A の失敗が，B の成功済みの要求にも及ぶ）．応答の全チャネルが長さ0で返る
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1000;
+    atomicStore(a.gate, false);
+    auto ctrl = gridCtrl("GridCtrl8d", [cast(IStreamer) a, b]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 20));
+    waitFor({ return ctrl.threadList[1]._requestDoneQueue.length >= 1; }, "B to finish the request");
+    assert(ctrl.threadList[0]._requestDoneQueue.length == 0);
+    atomicStore(a.gate, true);          // ここから A が諦める
+    auto z = gridFetch(ctrl);
+    assert(z.length == 2 && z[0].length == 0 && z[1].length == 0);
+}
+
+
+// L8e: 諦めた後に受け付けた要求が，次の tick より先に STOP されても，STOP の後に長さ0で返る（取得が止まらない）．
+// 要求の投入と STOP の間に tick が入ると，旧実装でも通る（tick は諦めた後の要求を失敗にするため）．tick の周期（約1 ms）より短い間に投入と STOP を済ませる
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1000;
+    atomicStore(dev.gate, false);
+    auto ctrl = gridCtrl("GridCtrl8e", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    atomicStore(dev.gate, true);
+    waitFor({ return errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl8e", "late command: gave up") == 1; }, "the give-up record");
+    assert(gridPush(ctrl, 20));
+    gridSend(ctrl, 0b00010010);
+    auto z = gridFetch(ctrl);       // 10秒の期限つき
+    assert(z.length == 1 && z[0].length == 0);
+}
+
+
+// L9: 既定の別スレッド構成で，A のスレッドだけが諦める．応答の全チャネルが長さ0になる（長さの違うチャネルが混ざらない）
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1000;
+    auto ctrl = gridCtrl("GridCtrl9", [cast(IStreamer) a, b]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+    assert(ctrl.threadList.length == 2);
+
+    foreach(_; 0 .. 2) {
+        auto res = gridRequest(ctrl, 20);
+        assert(res.length == 2 && res[0].length == 0 && res[1].length == 0);
+    }
+}
+
+
+// L10: 成功の記録は，実際に始まった試行の1件だけ．A が先に流れても，B が late なら捨てた試行は記録しない
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1; a.nextAnswer = 7;
+    b.lateRemain = 2; b.nextAnswer = 9;     // 開始と，予約し直し1回目で late
+    atomicStore(a.gate, false);
+    atomicStore(b.gate, false);
+    auto ctrl = gridCtrl("GridCtrl10", [cast(IStreamer) a, b], true);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 20));
+    atomicStore(a.gate, true);
+    atomicStore(b.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 2 && gridIs(res[0], 9 * 16));
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl10") == 1);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl10", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 9 x 16 samples, attempt 2)") == 1);
+}
+
+
+// L11: 実測の最初のサンプルの刻みが予約と違うときは，記録の文面にそう書く
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.tickOffset = 3;
+    auto ctrl = gridCtrl("GridCtrl11", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    gridRequest(ctrl, 20);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 115, not the reserved tick 112") == 1);
+}
+
+
+// L12: 共通の t1 にできないとき（刻みの間隔が違う，間隔が求められない，始め直せない受信器が同じスレッドにある）は，予約し直さず諦める
+unittest
+{
+    foreach(variant; 0 .. 4) {
+        errlog.resetForTest();
+        auto a = new GridFake, b = new GridFake;
+        a.lateRemain = 1;
+        IStreamer second = b;
+        if(variant == 0) b.periodStep = 640;
+        if(variant == 1) a.periodStep = 0;
+        auto plain = new PlainRx;
+        if(variant == 2) second = plain;
+        if(variant == 3) b.tickRate = 100e6;       // 間隔は同じでも，刻みのレートが違う
+        auto ctrl = gridCtrl("GridCtrl12", [cast(IStreamer) a, second], true);
+        ctrl.spawnDeviceThreads();
+        // スレッドの終了を待たずに抜けると，次のテストやプロセスの終了と onFinish が競り，破棄された装置を触って落ちることがある
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+        auto res = gridRequest(ctrl, 20);
+        assert(res.length == 2 && res[0].length == 0 && res[1].length == 0);
+        assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl12", "late command: cannot re-arm") == 1);
+        assert(a.count(4) == 0 && b.count(4) == 0);
+        if(variant == 2) {
+            assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl12",
+                "late command: cannot re-arm because this controller thread has a streamer that cannot restart on the grid; stop requested (result unknown for streamers without grid restart, such as HackRF). Stop and start the receive loop again") == 1);
+        }
+        if(variant == 2) assert(atomicLoad(plain.stops) == 1);     // 諦めるときは，始め直せないストリーマーも普通の stop で止める
     }
 }

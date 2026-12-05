@@ -73,6 +73,46 @@ interface IAlignedCaptureReceiver(C) : IContinuousReceiver!C
 }
 
 
+/// 最初のサンプルが届いたときの情報（C++ の GridStart と同じ配置）
+extern(C++) struct GridStart
+{
+    long actualTick;        /// 最初のサンプルの刻み．hasActual が偽なら不明
+    long reservedTick;
+    ulong k;
+    double t0;
+    double t1;
+    uint attempt;
+    bool hasActual;
+}
+
+
+/**
+時刻つきの受信開始に間に合わなかったとき（late command），開始時刻t0からalignSizeサンプルの倍数だけ後の時刻に始め直せる受信器．
+時刻なしで始めたときのt0は0とする．
+*/
+interface IGridRestartReceiver(C) : IContinuousReceiver!C
+{
+    /// 前回の呼び出し以降のsingleReceiveでlate commandが起きていたらtrue．読むと消える
+    bool takeLate() @nogc;
+
+    /// 止めて残りを捨てる．止められなかったらfalse（stopContinuousReceiveと違い，失敗を返す）
+    bool stopForRegrid() @nogc;
+
+    /// 格子の間隔（刻み）と刻みのレート．刻みのレートが出力のレートの整数倍でないなど，求められなければfalse．
+    /// 同じスレッドの全ストリーマーでこの二つが等しいときだけ，共通のkで同じt1になる
+    bool gridPeriod(size_t alignSize, out double tickRate, out long stepTicks) @nogc;
+
+    /// 時刻つきの開始（予約し直しを含む）の後，最初のサンプルが届いていたらtrue．読むと消える
+    bool takeFirstSample(out GridStart info) @nogc;
+
+    /// t0 + k×alignSizeサンプルの時刻が，この装置の今の時刻からmarginSec秒以上先になる最小のk．求められなければulong.max
+    ulong nextGridIndex(size_t alignSize, double marginSec) @nogc;
+
+    /// t0 + k×alignSizeサンプルの時刻に受信開始を予約する．stopContinuousReceiveの後に呼ぶ．失敗したらfalse
+    bool restartOnGrid(size_t alignSize, ulong k) @nogc;
+}
+
+
 interface ILoopTransmitter(C) : IStreamer
 {
     void setLoopTransmitSignal(scope const C[][], scope const(ubyte)[] optArgs) @nogc;

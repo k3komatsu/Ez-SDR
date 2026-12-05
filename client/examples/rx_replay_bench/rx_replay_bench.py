@@ -74,6 +74,9 @@ def sync_and_start(client, args, tx, rx, ref):
     client.getParamFromDevice(args.dev, "wait_set_time_unknown_pps")
     if not args.no_tx:
         tx.startTransmitLoop(ezsdr.onTime(START_TIME))
+    if args.rx_late > 0:
+        # 受信の start だけを，開始時刻より rx_late 秒以上遅れて送る（late command．default の受信は t0 + k×alignSize に始め直す）
+        time.sleep(START_TIME + args.rx_late)
     rx.startReceiveLoop(ezsdr.onTime(START_TIME))   # replay では受信の格子の原点になる
 
 
@@ -191,6 +194,8 @@ def main():
     c.add_argument("--reps", type=int, default=20)
     c.add_argument("--align", type=int, default=4096, help=f"alignSize（{PERIOD} の倍数）")
     c.add_argument("--continuity", action="store_true", help="先頭だけでなく全周期の lag を調べる（長い受信の欠落の検出）")
+    c.add_argument("--rx-late", type=float, default=0.0, metavar="SEC",
+                   help="受信の start だけを開始時刻の SEC 秒以上後に送る（late command の試験．default の受信は格子の上で始め直す）")
     c.add_argument("--no-tx", action="store_true", help="送信しない（容量の試験用．lag は調べない）")
     c.add_argument("--note", default="", help="結果に残すメモ（UHD の版，レート，配線など）")
     c.add_argument("--yes", action="store_true", help="アッテネータの確認の問い合わせを省く")

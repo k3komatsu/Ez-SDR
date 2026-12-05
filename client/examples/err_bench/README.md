@@ -1,6 +1,6 @@
 # エラー記録簿の実機試験（issue #15 段階4b・4c）
 
-`UHD_RFNoC`と`MultiUSRP`が、受信の欠落、late command、送信信号の拒否、例外をエラー記録簿に記録し、Pythonクライアントで見えることを、USRP X310で確かめる手順です。試験の予定日は2026-12-07で、#9の試験（`client/examples/rx_replay_bench/README.md`）の後に行います。
+`UHD_RFNoC`と`MultiUSRP`が、受信の欠落、late command、送信信号の拒否、例外をエラー記録簿に記録し、Pythonクライアントで見えることと、late commandの後に受信が格子の時刻から始まり直すこと（`docs/v3/usrp.md`の「受信の開始に間に合わなかったとき」）を、USRP X310で確かめる手順です。試験の予定日は2026-12-07で、#9の試験（`client/examples/rx_replay_bench/README.md`）の後に行います。
 
 実機のないところで確かめたのは、`dub test`（5組のビルド）だけです。C++の記録の呼び出し、`md.error_code`の読み取り、例外の捕捉は、この試験で初めて動きます。
 
@@ -34,7 +34,8 @@ docker run -i --rm --init --net=host ezsdr-err:uhd4.11 \
 
 ```sh
 python3 err_bench.py e1 [--seconds 20]
-python3 err_bench.py e2 [--receive]
+python3 err_bench.py e2 [--receive] [--stop] [--log FILE]
+python3 err_bench.py e6 [--reps 8] [--log FILE]
 python3 err_bench.py e3 [--yes]
 python3 err_bench.py e4
 ```
@@ -47,16 +48,19 @@ python3 err_bench.py e4
 |---|---|---|---|---|
 | E1a | `UHD_RFNoC`の`default`のRXで、overflowが記録され、まとめられる | RFNoC。`RATE: 200e6`（足りなければ`CONSTANTS`のレートを上げず、負荷を増やす） | 1. サーバを起動する。2. 別のターミナルでホストに負荷をかける（全コアに`stress-ng --cpu 0`など）。3. `python3 err_bench.py e1 --seconds 20`。4. 負荷を止める。（送信はしない） | `USRP0:RX:0`から`RX_OVERFLOW`が記録され、記録全体の`count`の合計が2以上（受信開始の直後の最初の自動確認の前にoverflowが起きると、同じsourceで2件に分かれることがある）。サーバのログに`O`が出ている（UHDの出力。Ez-SDRはoverflowのたびには何も出力しない）。overflowが起きない場合は不合格ではなく、負荷を強めて再試験。 |
 | E1b | `MultiUSRP`で同じ | MultiUSRP。`cfg_multiusrp.json` | 同上 | 同上。この構成では、変更前は`md.error_code`を見ていないので、記録は無い（比較したいときは、master のイメージで同じ試験をして、記録もログも無いことを確かめる）。 |
-| E2a | `UHD_RFNoC`のlate commandが記録され、受信が再開する | RFNoC | `python3 err_bench.py e2 --receive`。（送信はしない） | `RX_LATE_COMMAND`が1件以上。`--receive`の受信が返る（`受信できた: (1, 4096)`）。サーバのログに`Restarting continuous receive due to late command`。 |
-| E2b | `MultiUSRP`のlate commandが記録される（記録だけを確かめる） | MultiUSRP | `python3 err_bench.py e2`（`--receive`なし。送信はしない） | `RX_LATE_COMMAND`が1件以上。サーバが生きていて、`stopReceiveLoop`が通っている（スクリプトが最後まで終わる）。 |
+| E2a | `UHD_RFNoC`のlate commandで、受信が格子の時刻から始まり、記録される | RFNoC（`cfg_default_1ch.json`）。`RATE`を`200e6`と`10e6`にして2回 | `timeout 60 python3 err_bench.py e2 --receive`（`timeout`は、受信が返らないときに止めるため）。（送信はしない。スクリプトが最初に`stopReceiveLoop()`する。`initStreaming`の既定が`true`で、サーバの起動時にすでに受信が始まっていると、時刻つきの`start`が無視されるため） | 受信が返る（`受信できた: (1, 4096)`）。`RX_LATE_COMMAND`が出どころ＝コントローラ名（`RX0`）で1件、文面に`t0=0.5`、`t1`、`attempt 1`。文面に`the first sample was at tick`が付かない（付くと、実測の最初のサンプルの刻みが予約と違う）。サーバのログの`first sample at tick X, reserved tick Y`で、XとYが一致し、`(t1の刻み − t0の刻み)`が`alignSize × 間引き比`で割り切れる。ログに`Restarting continuous receive due to late command`が出ない。 |
+| E2b | `MultiUSRP`で同じ | MultiUSRP（`cfg_multiusrp.json`） | 同上 | 同上。スクリプトが出す「startReceiveLoopから結果が返るまで」が10秒未満（待ちの3.0秒を含む）。 |
+| E2c | 送信との位置関係が、間に合った場合と同じ（**送信する**） | RFNoC（`cfg_default_1ch.json`）。`RATE`を`200e6`、`50e6`、`10e6`にして、それぞれ行う | **アッテネータをオーナーに確認してから**、`rx_replay_bench.py capture --label e2c_ontime_<rate>`と`capture --label e2c_late_<rate> --rx-late 1.0`（送信は時刻どおり、受信のstartだけを開始時刻の1秒以上後に送る）。`compare results/e2c_ontime_<rate>.json results/e2c_late_<rate>.json`。lateの側は5回繰り返す | どの回も`failures=0`、`lags`が1種類で、`ontime`と同じ値。lateの側だけに`EzSDRWarning`（`RX_LATE_COMMAND`）が出る。200e6で食い違うときは、`rx_replay_bench/README.md`のT1の注意（`default`自身の欠落）に従い、50e6と10e6で判断する。 |
+| E2d | 2チャネルのストリーマーで、チャネル間がずれない（**送信する**） | RFNoC。`rx_replay_bench/cfg_default_2ch.json`（二つのRadioからホストへ直接流す。`cfg_replay_2ch.json`は受信がReplay経由なので使えない）。`RATE: 10e6` | **アッテネータをオーナーに確認してから**、`capture --label e2d_ontime --reps 20`と`capture --label e2d_late --rx-late 1.0 --reps 20`、`compare results/e2d_ontime.json results/e2d_late.json` | `failures=0`。`ch1 - ch0 lag`が1種類で、`ontime`と同じ。周期4096の波形のlagは、4096サンプル単位のずれを見分けられないので、サーバのログの`first sample at tick`も照合する。1本のストリーマーの2チャネルは1回の`recv`で1個の時刻を共有するので、`ontime`の値が`t0`の刻み、`late`の値が予約した刻み（`reserved tick`）と一致することで、2チャネルが同じ枠から始まったと判断する。 |
+| E2e | t1を待つ間のstopで、旧予約が消え、その後の新しい時刻つきstartが予約どおりに始まる | RFNoC。`RATE: 1e6`（DDCが間引く）にし、スクリプトが`alignSize`を`2**20`にする（格子の間隔が約1.05秒）。再予約の直後の`recv`は、時刻つきの開始を待つ間は最大0.1秒で戻り、その後にSTOPが処理される。旧t1は再予約から約0.1秒先（余裕）に、格子の切り上げ（0〜1.05秒）を足した時刻なので、切り上げが小さい試行（約1割）ではSTOPがt1に間に合わない。その試行は判定に使わず、スクリプトが最大5回やり直す（5回とも間に合わなければ(1)の不合格）。(1)は、STOPを発行した時点の装置時刻（ログ`stop issued at device time T s`。捨て読みの前に出る）で判定する。サーバの出力を`tee`したファイルを`--log`で渡す | `timeout 120 python3 err_bench.py e2 --stop --log server_e2e.log`（lateにして、サーバのログに再予約の行が出たら`stopReceiveLoop()`し、ホストは読まずに3秒待つ。次に遠い未来の時刻つきの`startReceiveLoop`を出して直ちに`stopReceiveLoop()`し、その捨て読みを見る。最後に、装置の時刻より約5秒先の時刻つきの`startReceiveLoop`と`receive(4096)`。送信しない。`--log`を省くと、ログを見て手でEnterを押し、結果も手で確かめる） | (1) 最初のstopのログ`stop issued at device time T s`のTが、再予約のログ`re-arming the start at t1=X s`のXより小さい（STOPの発行が旧t1より前）。(2) 観測用の（遠い未来の）開始から直後のstopまでの間に、ログ`first sample at tick`が出ず、stopのログ`drained N samples, M events`が`N == 0`かつ`M == 0`（Mはタイムアウト以外の通知、overflowなど。drainはoverflowで打ち切らず、本当のタイムアウトまで読む）（最初のstopから本当の開始までの間に、旧予約のデータが1つでも届いていれば、通常のtickが読んで`first sample at tick`が出るか、stopの捨て読みが0にならない）。(3) 新しい開始のログ`first sample at tick X, reserved tick Y`で、X == Y。(4) 受信が返る。(5) `RX_LATE_COMMAND`は記録されない（始め直しが成立する前に止めたため）。(6) サーバが落ちない。`--log`を付けたとき、(1)〜(3)の不合格と`RX_LATE_COMMAND`の記録があれば、スクリプトは非0で終わる。限界：時刻情報のないメタデータの旧サンプルを、STOPの捨て読みより先に通常の`recv`が読み切る経路は、掲載のFPGA構成で起きるかを確かめていない（起きると(2)は旧データを見落とす）。UHDの`O`（overflow）は参考で、合否には使わない。 |
+| E2f | 間に合うstartが変わらない | RFNoCとMultiUSRP | RFNoC：E2cの`ontime`と、`rx_replay_bench/README.md`のT1の`default`。MultiUSRP：`cfg_multiusrp.json`でサーバを起動し、`rx_replay_bench.py capture --label e2f_multiusrp_ontime --dev USRP0`（`--rx-late`なし）。同じ設定で、masterから作ったイメージでも同じ`capture --label e2f_multiusrp_master`を行い、`compare results/e2f_multiusrp_ontime.json results/e2f_multiusrp_master.json`（すべて**送信する**。アッテネータをオーナーに確認する） | `RX_LATE_COMMAND`が記録されない。`lags`が1種類で、masterと同じ値（E5と兼ねる）。 |
+| E2g | #17：`MultiUSRP`のstopの捨て読みが、2チャネルとfc64でメモリを壊さない | MultiUSRP。`cfg_multiusrp_2ch_fc64.json`（X310のRadio AとB、`ComplexFloat64`） | `timeout 180 python3 err_bench.py e6 --log server_e2g.log`（`--log`はサーバの出力を`tee`したファイル。受信器は`dtype_wire=None, dtype_cpu=np.complex128`で作り、サーバの型を取得する。X310のMultiUSRPは2チャネルの時刻なしの開始を拒否するので、各回を装置の時刻に基づく時刻つきの開始にして、受信が始まってから`stopReceiveLoop()`する。これを8回繰り返し、各回で最初のサンプルの刻みが予約と一致すること（開始の成功）と、利用者のstopの完了行の捨て読みのサンプル数を確かめる。開始前に、サーバの型が`ComplexFloat64`でなければ失敗にする。1回でも失敗すれば不合格（利用者のstopの完了行が`ended by timeout`でない回も不合格）。捨て読みのサンプル数が正の回が1つもなくても不合格（流れている最中に止められていない）。レートは10 MS/s（2チャネル×200 MS/sは10 GbEを超える）。送信しない） | サーバが落ちず、最後の受信が`(2, 4096)`の`complex128`で返る（違えばスクリプトが非0で終わる）。変更前のイメージ（master）では、メモリ破壊で落ちることがある（落ちなくても不合格とは限らない）。 |
 | E3 | #10の再現：奇数サンプルの信号がReplay TXに断られ、クライアントに伝わる | RFNoC | **送信の確認をしてから**`python3 err_bench.py e3`。スクリプトは奇数サンプル（4095）の信号を設定し、続けて送信開始を試みる。実際には送信されないはずだが、断りが効かなかった場合は前の信号が送信されるので、アッテネータの確認は必須 | `setTransmitSignal`が`EzSDRError`で、`types`に`TX_SIGNAL_REJECTED`、メッセージに`multiple of the Replay word`。`startTransmitLoop`も`EzSDRError`で`TX_SIGNAL_REJECTED`（`not starting`）。スペクトラムアナライザなどで、信号が出ていない。サーバのログに同じ理由が出ている。 |
 | E4a | 壊れたJSONの`setParam`で`MultiUSRP`が落ちず、記録される | MultiUSRP | `python3 err_bench.py e4`（送信なし） | `EzSDRError`で`DEVICE_EXCEPTION`、sourceが`USRP0`、メッセージが`setParam failed: ...`。続く`getParamFromDevice`が返り、サーバが生きている。変更前は、サーバが落ちて`ConnectionError`になる。 |
 | E4b | 同じ試験を`UHD_RFNoC`で | RFNoC | 同上 | 同上 |
 | E5 | 回帰：`rx_replay_bench`のT1とT2が、masterのイメージの結果と同じ | `rx_replay_bench/README.md`のT1、T2のとおり | このブランチのイメージで、T1（`default`と`replay`、200M、50M、10M）とT2（`--reps 100`）を行う。**送信する**（`rx_replay_bench`が確認を求める） | T1：両方の`lags`が1種類で同じ値、masterの値とも同じ。T2：`failures=0`、`lags`が1種類でmasterと同じ、`phase std`がmasterと同程度（0.1 rad程度以下）。サーバのログに`Replay capture failed`が出ない。`rx_replay_bench.py`の標準エラーに`EzSDRWarning`が出ない（既定の`errors="warn"`で、`CAPTURE_FAILED`などが記録されれば警告になる）。 |
 
-### E2c（任意）：MultiUSRPのlate commandの後の今の挙動
-
-今の挙動は、late commandの後に何も流れてこず、`receive`が返らないことです。このとき`popReceiveResult`が待ち続け、TCPのスレッドが塞がるので、記録を読むことも、ほかのコマンドを送ることもできません。**Ctrl-Cした後は、サーバを再起動する必要があります。** この挙動は設計し直す予定です（issue #15のコメント7433325325：alignSizeの格子の上の時刻で受信を予約し直す）。確かめたいときだけ、`python3 err_bench.py e2 --receive`を行い、返らないことを見たら、Ctrl-Cしてサーバを再起動する。合否の基準は無い。
+諦めた場合（5回予約し直しても始まらない）は、実機では起こせないので、`dub test`の`unittest`（`source/controller/cyclicrx.d`のL4、L5）だけで確かめています。一部のチャネルだけがlateになる場面も、狙って起こせません。
 
 ## 残すもの
 

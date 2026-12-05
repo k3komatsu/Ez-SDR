@@ -22,6 +22,7 @@
 #include "../spinlock.hpp"
 #include "../ezsdr_enums.hpp"
 #include "../errlog.hpp"
+#include "rx_grid.hpp"
 
 using namespace std::chrono_literals;
 
@@ -147,6 +148,42 @@ std::pair<uint64_t, uint64_t> getReplayRegion(uhd::rfnoc::rfnoc_graph::sptr grap
 }
 
 
+
+
+// startから上流をたどり，RadioとDDCを探す．startがRadioやDDCそのものでもよい．DDCは最も上流のものを返し，無ければnullptr
+// 見つからなければ例外
+struct UpstreamRadio
+{
+    uhd::rfnoc::radio_control::sptr radio;
+    size_t radio_chan = 0;
+    uhd::rfnoc::ddc_block_control::sptr ddc;
+    size_t ddc_chan = 0;
+};
+
+UpstreamRadio findUpstreamRadio(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPort const& start)
+{
+    UpstreamRadio r;
+    BlockAndPort cur = start;
+    for(size_t hop = 0; ; ++hop) {
+        if(cur.id.match("Radio")) break;
+        if(cur.id.match("DDC")) {
+            r.ddc = graph->get_block<uhd::rfnoc::ddc_block_control>(cur.id);
+            r.ddc_chan = cur.port;
+        }
+
+        auto edges = graph->enumerate_active_connections();
+        auto it = std::find_if(edges.begin(), edges.end(), [&](auto const& e){
+            return uhd::rfnoc::block_id_t(e.dst_blockid) == cur.id && e.dst_port == cur.port;
+        });
+        if(hop > 8 || it == edges.end())
+            throw std::runtime_error(std::format("No Radio is connected to {}:{}. Connect it in \"connections\".", start.id.to_string(), start.port));
+
+        cur = BlockAndPort{uhd::rfnoc::block_id_t(it->src_blockid), static_cast<uint32_t>(it->src_port)};
+    }
+    r.radio = graph->get_block<uhd::rfnoc::radio_control>(cur.id);
+    r.radio_chan = cur.port;
+    return r;
+}
 
 
 struct Streamer
@@ -491,12 +528,54 @@ struct RxDefaultStreamer : Streamer
 
     uhd::rx_metadata_t md;
 
+    // late commandの後に格子の時刻へ予約し直すためのもの．Radioが見つからない構成ではradioはnullptrで，予約し直しはできない
+    uhd::rfnoc::rfnoc_graph::sptr graph;
+    uhd::rfnoc::radio_control::sptr radio;
+    uhd::rfnoc::ddc_block_control::sptr ddc;
+    size_t ddc_chan = 0;
+    ezsdr::RxGrid grid;
+
+    // shortcut: 全チャネルのレートは0番目と同じとみなす．刻みのレートはRadioのレート（Replay受信と同じ）
+    double tickRate() { return this->radio ? this->radio->get_rate() : 0.0; }
+    double outRate() { return this->ddc ? this->ddc->get_output_rate(this->ddc_chan) : this->tickRate(); }
+
+
+    uhd::time_spec_t timeNow() { return this->graph->get_mb_controller(0)->get_timekeeper(0)->get_time_now(); }
+
+
+    // 格子の間隔が求められる（刻みのレートが出力のレートの整数倍）ときだけtrue．D側は，同じスレッドの全ストリーマーでこれが等しいときだけ予約し直す
+    bool gridPeriod(uint64_t alignSize, double* tickRateOut, int64_t* stepTicks)
+    {
+        if(!this->radio) return false;
+        *tickRateOut = this->tickRate();
+        return ezsdr::RxGrid::period(*tickRateOut, this->outRate(), alignSize, *stepTicks);
+    }
+
+
+    uint64_t nextGridIndex(uint64_t alignSize, double marginSec)
+    {
+        if(!this->radio) return UINT64_MAX;
+        return this->grid.nextIndex(this->timeNow(), this->tickRate(), this->outRate(), alignSize, marginSec);
+    }
+
+
+    void restartOnGrid(uint64_t alignSize, uint64_t k)
+    {
+        uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
+        cmd.num_samps = 0;
+        cmd.stream_now = false;
+        cmd.time_spec = this->grid.onRestart(this->tickRate(), this->outRate(), alignSize, k);
+        this->streamer->issue_stream_cmd(cmd);
+    }
+
+
     void startContinuousReceive(uint8_t const* optArgs, uint64_t optArgsLength)
     {
         // setup streaming
         uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
         stream_cmd.num_samps  = 0;
         stream_cmd.stream_now = true;
+        uhd::time_spec_t t0(0.0);
 
         forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
             if(tag == CommandTimeInfo::tag) {
@@ -504,18 +583,26 @@ struct RxDefaultStreamer : Streamer
                 CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
                 stream_cmd.stream_now = false;
                 stream_cmd.time_spec = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
+                t0 = stream_cmd.time_spec;
                 std::cout << "[uhd_rfnoc.cpp] Receive streaming will be start at " << info.nsecs << "[nsecs]." << std::endl;
             }
         });
 
+        this->grid.onStart(stream_cmd.stream_now, t0, this->tickRate());
         this->streamer->issue_stream_cmd(stream_cmd);
     }
 
 
-    void stopContinuousReceive()
+    // 溜まっていた旧データを捨て切れたら true（回数か時間の上限で抜けたら false）
+    // bounded：捨て読みに経過時間の上限（1秒）を付ける（再予約のための STOP だけ）．付けない STOP は，本当のタイムアウトまで読む（回数の上限だけ）
+    bool stopContinuousReceive(bool bounded)
     {
+        this->grid.onStop();
         uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
         this->streamer->issue_stream_cmd(stream_cmd);
+
+        // 試験（err_bench E2e）用：STOP を発行した時点の装置時刻（捨て読みの前）
+        try { std::cout << "[rx_grid] stop issued at device time " << this->timeNow().get_real_secs() << " s" << std::endl; } catch(...) {}
 
         // バッファーに溜まっている受信データを破棄する
         // ref_vectorに入れ子のvectorを渡すとポインタとして読まれるので，1本のバイト列と各チャネルのポインタで渡す
@@ -526,10 +613,30 @@ struct RxDefaultStreamer : Streamer
         for(size_t i = 0; i < this->numChannel; ++i)
             rembufs[i] = rembuf.data() + i * numSamples * elemSize;
 
+        // 溜まっていたlateの通知も，ここで読んで消す（0サンプルでも，lateなら続けて本当のタイムアウトまで読む）
         size_t num = 0;
-        do {
+        uint64_t drained = 0;
+        uint64_t events = 0;       // タイムアウト以外の通知（overflow，late など）の数
+        // overflow などの通知があっても，本当のタイムアウト（0サンプル）まで読み続ける．
+        // 読み続けて終わらないのを防ぐため，回数（10000回）と，bounded のときは経過時間（1秒）に上限を付ける．上限で抜けたら，旧データが残っているので false を返す
+        const char* endReason = "count limit";
+        const auto drainStart = std::chrono::steady_clock::now();
+        for(int i = 0; i < 10000; ++i) {
             num = this->streamer->recv(rembufs, numSamples, this->md, 0.1);
-        } while(num != 0);
+            drained += num;
+            const auto ec = this->md.error_code;
+            if(ec != uhd::rx_metadata_t::ERROR_CODE_NONE && ec != uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) ++events;
+            if(num == 0 && ec == uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) { endReason = "timeout"; break; }
+            if(bounded && std::chrono::steady_clock::now() - drainStart > std::chrono::seconds(1)) { endReason = "time limit"; break; }
+        }
+        const bool drainedAll = std::string(endReason) == "timeout";
+        this->grid.onStop();
+
+        // 試験（err_bench E2e）用：STOPが済んだ装置の時刻と，捨てたサンプル数
+        try {
+            std::cout << "[rx_grid] stop completed at device time " << this->timeNow().get_real_secs() << " s, drained " << drained << " samples, " << events << " events, ended by " << endReason << std::endl;
+        } catch(...) { std::cout << "[rx_grid] stop completed (device time unavailable), drained " << drained << " samples, " << events << " events, ended by " << endReason << std::endl; }
+        return drainedAll;
     }
 
 
@@ -537,6 +644,24 @@ struct RxDefaultStreamer : Streamer
     {
         uhd::ref_vector<void*> buf(buffptr, this->numChannel);
         uint64_t num = this->streamer->recv(buf, numSamples, this->md, 0.1);
+        if(num > 0) this->grid.onSamples(this->md);
+
+        // 前の開始の古いlate通知は無視する（今の予約の時刻より前の通知，または時刻つきの開始を待っていないとき）
+        bool late = this->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND;
+        if(late && !this->grid.pending) {   // 時刻つきの開始を待っていない（前の開始の古い通知）．時刻を照会するまでもなく無視する
+            std::cout << "[uhd_rfnoc.cpp] Ignored a stale late command notification (no timed start is pending)" << std::endl;
+            return num;
+        }
+        if(late) {
+            bool current = true;    // 予約待ちの本物のlateは，時刻の照会に失敗しても消さない
+            try { current = this->grid.lateIsCurrent(this->radio != nullptr, this->radio ? this->timeNow() : uhd::time_spec_t(0.0)); }
+            catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Cannot read the device time to check the late command (" << e.what() << "); treating it as current" << std::endl; }
+            catch(...) { std::cout << "[uhd_rfnoc.cpp] Cannot read the device time to check the late command; treating it as current" << std::endl; }
+            if(!current) {
+                std::cout << "[uhd_rfnoc.cpp] Ignored a stale late command notification" << std::endl;
+                return num;
+            }
+        }
 
         if(this->md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE) {
             // overflowは記録だけ．確保も出力もしない（UHDが'O'を出す）
@@ -546,8 +671,7 @@ struct RxDefaultStreamer : Streamer
             switch(this->md.error_code) {
             case uhd::rx_metadata_t::ERROR_CODE_OVERFLOW:
                 ezsdrReportError(ezsdr::RX_OVERFLOW, this->name.c_str(), "overflow (samples were dropped)"); break;
-            case uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND:
-                ezsdrReportError(ezsdr::RX_LATE_COMMAND, this->name.c_str(), "late command (the start time had already passed; restarted without a time)"); break;
+            case uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND:    // 記録しない．D側が格子の時刻に予約し直し，始まったときに1件記録する（rx_grid.hpp）
             case uhd::rx_metadata_t::ERROR_CODE_TIMEOUT:
                 break;
             default:
@@ -555,13 +679,8 @@ struct RxDefaultStreamer : Streamer
             }
         }
 
-        if(this->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND) {
-            std::cout << "[uhd_rfnoc.cpp] Restarting continuous receive due to late command..." << std::endl;
-            uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
-            stream_cmd.num_samps  = 0;
-            stream_cmd.stream_now = true;
-            this->streamer->issue_stream_cmd(stream_cmd);
-        }
+        if(late)
+            return UINT64_MAX;     // D側へlate commandを知らせる約束の値
 
         return num;
     }
@@ -938,6 +1057,19 @@ struct Device
                     }
 
                     graph->connect(last_blockid, last_port, rx_streamer, i);
+
+                    // 先頭のチャネルについて，late commandの後の予約し直しに使うRadioとDDCを探す．見つからなくても起動は失敗させない
+                    if(i == 0) {
+                        rx_default_streamer->graph = graph;
+                        try {
+                            auto up = findUpstreamRadio(graph, BlockAndPort{last_blockid, static_cast<uint32_t>(last_port)});
+                            rx_default_streamer->radio = up.radio;
+                            rx_default_streamer->ddc = up.ddc;
+                            rx_default_streamer->ddc_chan = up.ddc_chan;
+                        } catch(std::exception const& e) {
+                            std::cout << "[uhd_rfnoc.cpp] RX streamer " << "#" << this->rx_streamer_objects.size() << ": cannot find the Radio (" << e.what() << "). A late command will not be recovered." << std::endl;
+                        }
+                    }
                 }
 
                 this->rx_streamer_objects.push_back(rx_default_streamer);
@@ -959,26 +1091,11 @@ struct Device
                 s->streamer = rx_streamer;
                 for(size_t i = 0; i < baps.size(); ++i) {
                     // "connections"で張ったReplayの入力から上流をたどり，RadioとDDCを探す
-                    BlockAndPort cur = baps[i];
-                    s->ddc_ctrl.push_back(nullptr);
-                    s->ddc_chan.push_back(0);
-                    for(size_t hop = 0; ; ++hop) {
-                        auto edges = graph->enumerate_active_connections();
-                        auto it = std::find_if(edges.begin(), edges.end(), [&](auto const& e){
-                            return uhd::rfnoc::block_id_t(e.dst_blockid) == cur.id && e.dst_port == cur.port;
-                        });
-                        if(hop > 8 || it == edges.end())
-                            throw std::runtime_error(std::format("No Radio is connected to {}:{}. Connect it in \"connections\".", baps[i].id.to_string(), baps[i].port));
-
-                        cur = BlockAndPort{uhd::rfnoc::block_id_t(it->src_blockid), static_cast<uint32_t>(it->src_port)};
-                        if(cur.id.match("Radio")) break;
-                        if(cur.id.match("DDC")) {
-                            s->ddc_ctrl.back() = graph->get_block<uhd::rfnoc::ddc_block_control>(cur.id);
-                            s->ddc_chan.back() = cur.port;
-                        }
-                    }
-                    s->radio_ctrl.push_back(graph->get_block<uhd::rfnoc::radio_control>(cur.id));
-                    s->radio_chan.push_back(cur.port);
+                    auto up = findUpstreamRadio(graph, baps[i]);
+                    s->ddc_ctrl.push_back(up.ddc);
+                    s->ddc_chan.push_back(up.ddc_chan);
+                    s->radio_ctrl.push_back(up.radio);
+                    s->radio_chan.push_back(up.radio_chan);
 
                     auto replay_ctrl = graph->get_block<uhd::rfnoc::replay_block_control>(baps[i].id);
                     auto [mem_addr, mem_stride] = getReplayRegion(graph, replay_ctrl, baps[i]);
@@ -988,7 +1105,7 @@ struct Device
                     s->replay_buff_size.push_back(mem_stride);
 
                     graph->connect(baps[i].id, baps[i].port, rx_streamer, i);
-                    std::cout << "Recording " << cur.id << ":" << cur.port << " into " << baps[i].id << ":" << baps[i].port
+                    std::cout << "Recording " << up.radio->get_block_id() << ":" << up.radio_chan << " into " << baps[i].id << ":" << baps[i].port
                         << ", Memory Address: " << mem_addr << " to " << mem_addr + mem_stride << std::endl;
                 }
 
@@ -1541,13 +1658,14 @@ void startContinuousReceive(RxDefaultStreamerHandler handler, uint8_t const* opt
 }
 
 
-void stopContinuousReceive(RxDefaultStreamerHandler handler)
+bool stopContinuousReceive(RxDefaultStreamerHandler handler, bool bounded)
 {
     try {
-        handler.streamer->stopContinuousReceive();
+        return handler.streamer->stopContinuousReceive(bounded);
     }
     catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] stopContinuousReceive failed: " << e.what() << std::endl; reportException(handler.streamer->name, "stopContinuousReceive", e.what()); }
     catch(...) { std::cout << "[uhd_rfnoc.cpp] stopContinuousReceive failed: unknown exception" << std::endl; reportException(handler.streamer->name, "stopContinuousReceive", "unknown exception"); }
+    return false;
 }
 
 
@@ -1561,6 +1679,46 @@ uint64_t continuousReceive(RxDefaultStreamerHandler handler, void** buffptr, uin
     // D側のループは即座に再試行するので，例外が続いてもログとCPUを食い潰さないよう待つ
     std::this_thread::sleep_for(100ms);
     return 0;
+}
+
+
+bool gridPeriod(RxDefaultStreamerHandler handler, uint64_t alignSize, double* tickRate, int64_t* stepTicks)
+{
+    try {
+        return handler.streamer->gridPeriod(alignSize, tickRate, stepTicks);
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] gridPeriod failed: " << e.what() << std::endl; reportException(handler.streamer->name, "gridPeriod", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] gridPeriod failed: unknown exception" << std::endl; reportException(handler.streamer->name, "gridPeriod", "unknown exception"); }
+    return false;
+}
+
+
+bool takeFirstSample(RxDefaultStreamerHandler handler, GridStart* info)
+{
+    return handler.streamer->grid.takeFirst(*info);
+}
+
+
+uint64_t nextGridIndex(RxDefaultStreamerHandler handler, uint64_t alignSize, double marginSec)
+{
+    try {
+        return handler.streamer->nextGridIndex(alignSize, marginSec);
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] nextGridIndex failed: " << e.what() << std::endl; reportException(handler.streamer->name, "nextGridIndex", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] nextGridIndex failed: unknown exception" << std::endl; reportException(handler.streamer->name, "nextGridIndex", "unknown exception"); }
+    return UINT64_MAX;
+}
+
+
+bool restartOnGrid(RxDefaultStreamerHandler handler, uint64_t alignSize, uint64_t k)
+{
+    try {
+        handler.streamer->restartOnGrid(alignSize, k);
+        return true;
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] restartOnGrid failed: " << e.what() << std::endl; reportException(handler.streamer->name, "restartOnGrid", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] restartOnGrid failed: unknown exception" << std::endl; reportException(handler.streamer->name, "restartOnGrid", "unknown exception"); }
+    return false;
 }
 
 

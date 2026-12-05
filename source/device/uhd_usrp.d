@@ -40,8 +40,12 @@ extern(C++, "uhd_usrp_multiusrp") nothrow @nogc
     void endBurstTransmitImpl(TxStreamerHandler handler);
     ulong burstTransmitImpl(TxStreamerHandler handler, const(void**) signals, ulong sample_size, ulong num_samples);
     void startContinuousReceiveImpl(RxStreamerHandler, scope const(ubyte)* optArgs, ulong optArgsLength);
-    void stopContinuousReceiveImpl(RxStreamerHandler);
+    bool stopContinuousReceiveImpl(RxStreamerHandler, bool bounded);
+    bool gridPeriodImpl(RxStreamerHandler, ulong alignSize, double* tickRate, long* stepTicks);
+    bool takeFirstSampleImpl(RxStreamerHandler, GridStart* info);
     ulong continuousReceiveImpl(RxStreamerHandler, void** buffptr, ulong sizeofElement, ulong numSamples);
+    ulong nextGridIndexImpl(RxStreamerHandler, ulong alignSize, double marginSec);
+    bool restartOnGridImpl(RxStreamerHandler, ulong alignSize, ulong k);
 
     TxStreamerHandler getTxStreamer(const(char)*, DeviceHandler, uint index);
     RxStreamerHandler getRxStreamer(const(char)*, DeviceHandler, uint index);
@@ -230,7 +234,7 @@ class UHDMultiUSRP : IDevice
     }
 
 
-    static class RxStreamerImpl(C) : IStreamer, IContinuousReceiver!C
+    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C
     {
         this(string name, shared(UHDMultiUSRP) dev, RxStreamerHandler handler)
         {
@@ -263,13 +267,48 @@ class UHDMultiUSRP : IDevice
         void startContinuousReceive(scope const(ubyte)[] optArgs) @nogc
         {
             // .waitDoneSyncPPS(cast() _dev.handler);
+            _late = false;
             .startContinuousReceiveImpl(_handler, optArgs.ptr, optArgs.length);
         }
 
         void stopContinuousReceive(scope const(ubyte)[] optArgs) @nogc
         {
             assert(optArgs.length == 0, "additional arguments is not supported");
-            .stopContinuousReceiveImpl(_handler);
+            _late = false;
+            .stopContinuousReceiveImpl(_handler, false);      // 利用者の STOP は，本当のタイムアウトまで読む
+        }
+
+        bool stopForRegrid() @nogc
+        {
+            _late = false;
+            return .stopContinuousReceiveImpl(_handler, true);  // 再予約のための STOP は，捨て読みに時間の上限を付ける
+        }
+
+        bool gridPeriod(size_t alignSize, out double tickRate, out long stepTicks) @nogc
+        {
+            return .gridPeriodImpl(_handler, alignSize, &tickRate, &stepTicks);
+        }
+
+        bool takeFirstSample(out GridStart info) @nogc
+        {
+            return .takeFirstSampleImpl(_handler, &info);
+        }
+
+        bool takeLate() @nogc
+        {
+            immutable r = _late;
+            _late = false;
+            return r;
+        }
+
+        ulong nextGridIndex(size_t alignSize, double marginSec) @nogc
+        {
+            return .nextGridIndexImpl(_handler, alignSize, marginSec);
+        }
+
+        bool restartOnGrid(size_t alignSize, ulong k) @nogc
+        {
+            return .restartOnGridImpl(_handler, alignSize, k);
         }
 
         void singleReceive(scope C[][] buffers, scope const(ubyte)[] optArgs, scope size_t[] rxsamples) @nogc
@@ -296,6 +335,10 @@ class UHDMultiUSRP : IDevice
             }
 
             size_t num = .continuousReceiveImpl(_handler, cast(void**)_tmp.ptr, C.sizeof, remain);
+            if(num == ulong.max) {  // late command（C++ 側の約束）
+                _late = true;
+                num = 0;
+            }
             rxsamples[] = num;
         }
 
@@ -304,6 +347,7 @@ class UHDMultiUSRP : IDevice
         shared(UHDMultiUSRP) _dev;
         RxStreamerHandler _handler;
         size_t _numCh;
+        bool _late;
     }
 }
 

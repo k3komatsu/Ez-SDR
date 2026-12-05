@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 #include <uhd/types/ref_vector.hpp>
 #include <string>
+#include <chrono>
 #include <format>
 #include <type_traits>
 #include <shared_mutex>
@@ -12,6 +13,7 @@
 #include "../spinlock.hpp"
 #include "../ezsdr_enums.hpp"
 #include "../errlog.hpp"
+#include "rx_grid.hpp"
 
 
 namespace uhd_usrp_multiusrp
@@ -70,6 +72,10 @@ struct RxStreamer
     bool has_time_spec;
     uhd::time_spec_t time_spec;
     uhd::rx_metadata_t md;
+
+    size_t firstChannel = 0;    // 刻みと出力のレートを読むチャネル（shortcut: 全チャネルのレートは先頭と同じとみなす）
+    size_t mboard = 0;          // そのチャネルのマザーボード．時刻と刻みのレートはこのマザーボードのものを使う
+    ezsdr::RxGrid grid;
 };
 
 
@@ -453,6 +459,15 @@ RxStreamerHandler getRxStreamer(char const* name, DeviceHandler handler, uint in
     rxstreamer->streamer = rx_stream;
     rxstreamer->buffptrs.resize(channels.size());
     rxstreamer->numChannel = channels.size();
+    rxstreamer->firstChannel = channels.at(0);
+    {   // チャネル番号 → マザーボード（各マザーボードのサブデバイス指定の数を順に数える）
+        size_t base = 0;
+        for(size_t m = 0; m < dev->usrp->get_num_mboards(); ++m) {
+            const size_t n = dev->usrp->get_rx_subdev_spec(m).size();
+            if(rxstreamer->firstChannel < base + n) { rxstreamer->mboard = m; break; }
+            base += n;
+        }
+    }
     rxstreamer->elementType = ezsdr::convertStreamerElementType(srvfmt);
 
     uhd::rx_metadata_t md;
@@ -674,6 +689,7 @@ void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* 
     uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
     stream_cmd.num_samps  = 0;
     stream_cmd.stream_now = true;
+    uhd::time_spec_t t0(0.0);
 
     // std::cout << "optArgsLength = " << optArgsLength << std::endl;
 
@@ -683,9 +699,13 @@ void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* 
             CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
             stream_cmd.stream_now = false;
             stream_cmd.time_spec = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
+            t0 = stream_cmd.time_spec;
             std::cout << "[multiusrp.cpp] Receive streaming will be start at " << info.nsecs << "[nsecs]." << std::endl;
         }
     });
+
+    auto& usrp = handler.streamer->dev->usrp;
+    handler.streamer->grid.onStart(stream_cmd.stream_now, t0, usrp->get_master_clock_rate(handler.streamer->mboard));
 
     if(stream_cmd.stream_now) {
         handler.streamer->streamer->issue_stream_cmd(stream_cmd);
@@ -696,23 +716,48 @@ void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* 
 }
 
 
-void stopContinuousReceiveImplUnsafe(RxStreamerHandler handler)
+bool stopContinuousReceiveImplUnsafe(RxStreamerHandler handler, bool bounded)
 {
+    handler.streamer->grid.onStop();
     uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
     handler.streamer->streamer->issue_stream_cmd(stream_cmd);
 
-    // バッファーに溜まっている受信データを破棄する
-    size_t numSamples = 128;
-    std::vector<std::vector<std::complex<float>>> rembuf(handler.streamer->numChannel);
-    for(size_t i = 0; i < handler.streamer->numChannel; ++i) {
-        std::vector<std::complex<float>> v(numSamples);
-        rembuf[i] = v;
-    }
+    // 試験（err_bench E2e）用：STOP を発行した時点の装置時刻（捨て読みの前）
+    try { std::cout << "[rx_grid] stop issued at device time " << handler.streamer->dev->usrp->get_time_now(handler.streamer->mboard).get_real_secs() << " s" << std::endl; } catch(...) {}
 
+    // バッファーに溜まっている受信データを破棄する
+    // ref_vectorに入れ子のvectorを渡すとポインタとして読まれるので，1本のバイト列と各チャネルのポインタで渡す（#17）
+    size_t numSamples = 128;
+    const size_t elemSize = ezsdr::elementSize(handler.streamer->elementType);
+    std::vector<uint8_t> rembuf(handler.streamer->numChannel * numSamples * elemSize);
+    std::vector<void*> rembufs(handler.streamer->numChannel);
+    for(size_t i = 0; i < handler.streamer->numChannel; ++i)
+        rembufs[i] = rembuf.data() + i * numSamples * elemSize;
+
+    // 溜まっていたlateの通知も，ここで読んで消す（0サンプルでも，lateなら続けて本当のタイムアウトまで読む）
     size_t num = 0;
-    do {
-        num = handler.streamer->streamer->recv(rembuf, numSamples, handler.streamer->md, 0.1);
-    } while(num != 0);
+    uint64_t drained = 0;
+    uint64_t events = 0;       // タイムアウト以外の通知（overflow，late など）の数
+    // overflow などの通知があっても，本当のタイムアウト（0サンプル）まで読み続ける．
+    // 読み続けて終わらないのを防ぐため，回数（10000回）と，bounded のときは経過時間（1秒）に上限を付ける．上限で抜けたら，旧データが残っているので false を返す
+    const char* endReason = "count limit";
+    const auto drainStart = std::chrono::steady_clock::now();
+    for(int i = 0; i < 10000; ++i) {
+        num = handler.streamer->streamer->recv(rembufs, numSamples, handler.streamer->md, 0.1);
+        drained += num;
+        const auto ec = handler.streamer->md.error_code;
+        if(ec != uhd::rx_metadata_t::ERROR_CODE_NONE && ec != uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) ++events;
+        if(num == 0 && ec == uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) { endReason = "timeout"; break; }
+        if(bounded && std::chrono::steady_clock::now() - drainStart > std::chrono::seconds(1)) { endReason = "time limit"; break; }
+    }
+    const bool drainedAll = std::string(endReason) == "timeout";
+    handler.streamer->grid.onStop();
+
+    // 試験（err_bench E2e）用：STOPが済んだ装置の時刻と，捨てたサンプル数
+    try {
+        std::cout << "[rx_grid] stop completed at device time " << handler.streamer->dev->usrp->get_time_now(handler.streamer->mboard).get_real_secs() << " s, drained " << drained << " samples, " << events << " events, ended by " << endReason << std::endl;
+    } catch(...) { std::cout << "[rx_grid] stop completed (device time unavailable), drained " << drained << " samples, " << events << " events, ended by " << endReason << std::endl; }
+    return drainedAll;
 }
 
 
@@ -720,10 +765,28 @@ uint64_t continuousReceiveImplUnsafe(RxStreamerHandler handler, void** buffptr, 
 {
     uhd::ref_vector<void*> buf(buffptr, handler.streamer->numChannel);
     auto streamer = handler.streamer;
-    uint64_t num = streamer->streamer->recv(buf, numSamples, streamer->md, 10.0);
+    // 時刻つきの開始を待つ間は0.1秒．UHDは待ち時間が切れてからlate commandを返すので，10秒だと検出が10秒遅れる
+    uint64_t num = streamer->streamer->recv(buf, numSamples, streamer->md, streamer->grid.pending ? 0.1 : 10.0);
+    if(num > 0) streamer->grid.onSamples(streamer->md);
+
+    // 前の開始の古いlate通知は無視する（今の予約の時刻より前の通知，または時刻つきの開始を待っていないとき）
+    if(streamer->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND && !streamer->grid.pending) {
+        std::cout << "[multiusrp.cpp] Ignored a stale late command notification (no timed start is pending)" << std::endl;
+        return num;     // 時刻つきの開始を待っていない（前の開始の古い通知）．時刻を照会するまでもなく無視する
+    }
+    if(streamer->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND) {
+        bool current = true;    // 予約待ちの本物のlateは，時刻の照会に失敗しても消さない
+        try { current = streamer->grid.lateIsCurrent(true, streamer->dev->usrp->get_time_now(streamer->mboard)); }
+        catch(std::exception const& e) { std::cout << "[multiusrp.cpp] Cannot read the device time to check the late command (" << e.what() << "); treating it as current" << std::endl; }
+        catch(...) { std::cout << "[multiusrp.cpp] Cannot read the device time to check the late command; treating it as current" << std::endl; }
+        if(!current) {
+            std::cout << "[multiusrp.cpp] Ignored a stale late command notification" << std::endl;
+            return num;
+        }
+    }
 
     // overflowは毎秒数千回起きうるので，確保しない固定の文字列で記録する．timeoutは記録しない
-    // late commandの後は何も流れてこない（時刻なしでの再開はしない．UHD_RFNoCとの違い）
+    // late commandは記録しない．D側が格子の時刻に予約し直し，始まったときに1件記録する（rx_grid.hpp）
     switch(streamer->md.error_code) {
     case uhd::rx_metadata_t::ERROR_CODE_NONE:
     case uhd::rx_metadata_t::ERROR_CODE_TIMEOUT:
@@ -733,12 +796,41 @@ uint64_t continuousReceiveImplUnsafe(RxStreamerHandler handler, void** buffptr, 
         ezsdrReportError(ezsdr::RX_OVERFLOW, streamer->name.c_str(), "overflow (samples were dropped)"); break;
     case uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND:
         std::cout << "[multiusrp.cpp] Receive error: " << streamer->md.to_pp_string() << std::endl;
-        ezsdrReportError(ezsdr::RX_LATE_COMMAND, streamer->name.c_str(), "late command (the start time had already passed; no samples will arrive until reception is restarted)"); break;
+        return UINT64_MAX;
     default:
         std::cout << "[multiusrp.cpp] Receive error: " << streamer->md.to_pp_string() << std::endl;
         try { ezsdrReportError(ezsdr::RX_ERROR, streamer->name.c_str(), streamer->md.strerror().c_str()); } catch(...) {}
     }
     return num;
+}
+
+
+bool gridPeriodImplUnsafe(RxStreamerHandler handler, uint64_t alignSize, double* tickRate, int64_t* stepTicks)
+{
+    auto s = handler.streamer;
+    auto& usrp = s->dev->usrp;
+    *tickRate = usrp->get_master_clock_rate(s->mboard);
+    return ezsdr::RxGrid::period(*tickRate, usrp->get_rx_rate(s->firstChannel), alignSize, *stepTicks);
+}
+
+
+uint64_t nextGridIndexImplUnsafe(RxStreamerHandler handler, uint64_t alignSize, double marginSec)
+{
+    auto s = handler.streamer;
+    auto& usrp = s->dev->usrp;
+    return s->grid.nextIndex(usrp->get_time_now(s->mboard), usrp->get_master_clock_rate(s->mboard), usrp->get_rx_rate(s->firstChannel), alignSize, marginSec);
+}
+
+
+void restartOnGridImplUnsafe(RxStreamerHandler handler, uint64_t alignSize, uint64_t k)
+{
+    auto s = handler.streamer;
+    auto& usrp = s->dev->usrp;
+    uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
+    cmd.num_samps = 0;
+    cmd.stream_now = false;
+    cmd.time_spec = s->grid.onRestart(usrp->get_master_clock_rate(s->mboard), usrp->get_rx_rate(s->firstChannel), alignSize, k);
+    s->streamer->issue_stream_cmd(cmd);
 }
 
 
@@ -772,9 +864,21 @@ void startContinuousReceiveImpl(RxStreamerHandler handler, uint8_t const* optArg
     EZSDR_GUARD("startContinuousReceive", handler.streamer->name, startContinuousReceiveImplUnsafe(handler, optArgs, optArgsLength));
 }
 
-void stopContinuousReceiveImpl(RxStreamerHandler handler)
+bool stopContinuousReceiveImpl(RxStreamerHandler handler, bool bounded)
 {
-    EZSDR_GUARD("stopContinuousReceive", handler.streamer->name, stopContinuousReceiveImplUnsafe(handler));
+    EZSDR_GUARD("stopContinuousReceive", handler.streamer->name, return stopContinuousReceiveImplUnsafe(handler, bounded));
+    return false;
+}
+
+bool gridPeriodImpl(RxStreamerHandler handler, uint64_t alignSize, double* tickRate, int64_t* stepTicks)
+{
+    EZSDR_GUARD("gridPeriod", handler.streamer->name, return gridPeriodImplUnsafe(handler, alignSize, tickRate, stepTicks));
+    return false;
+}
+
+bool takeFirstSampleImpl(RxStreamerHandler handler, GridStart* info)
+{
+    return handler.streamer->grid.takeFirst(*info);
 }
 
 uint64_t continuousReceiveImpl(RxStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples)
@@ -782,6 +886,18 @@ uint64_t continuousReceiveImpl(RxStreamerHandler handler, void** buffptr, uint64
     EZSDR_GUARD("continuousReceive", handler.streamer->name, return continuousReceiveImplUnsafe(handler, buffptr, sizeofElement, numSamples));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     return 0;
+}
+
+uint64_t nextGridIndexImpl(RxStreamerHandler handler, uint64_t alignSize, double marginSec)
+{
+    EZSDR_GUARD("nextGridIndex", handler.streamer->name, return nextGridIndexImplUnsafe(handler, alignSize, marginSec));
+    return UINT64_MAX;
+}
+
+bool restartOnGridImpl(RxStreamerHandler handler, uint64_t alignSize, uint64_t k)
+{
+    EZSDR_GUARD("restartOnGrid", handler.streamer->name, restartOnGridImplUnsafe(handler, alignSize, k); return true);
+    return false;
 }
 
 #undef EZSDR_GUARD

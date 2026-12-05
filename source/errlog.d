@@ -37,9 +37,11 @@ struct ErrRecord
     ushort sourceLen;
     ushort messageLen;
     size_t sourceFullLen;  /// length of the source before truncation
-    /// Coalescing key = type + sourceFullLen + sourceHash + stored prefix. A 64-bit FNV-1a collision
-    /// with the same type, length and 64-byte prefix would merge two sources; accepted as negligible.
+    /// Coalescing key = type + (sourceFullLen, sourceHash, stored source prefix) + (messageFullLen, messageHash, stored message prefix).
+    /// A 64-bit FNV-1a collision with the same type, length and stored prefix would merge two records; accepted as negligible.
     ulong sourceHash;    /// FNV-1a of the full source (part of the coalescing key)
+    size_t messageFullLen;  /// length of the message before truncation
+    ulong messageHash;   /// FNV-1a of the full message (part of the coalescing key)
     char[sourceMax] sourceBuf;
     char[messageMax] messageBuf;
 
@@ -80,15 +82,18 @@ const(char)[] truncUtf8(const(char)[] s, size_t max) @nogc nothrow
 
 public:
 
-/// Record one event. If an unread record with the same (source, type) exists, only its count
-/// and last time change (its message stays the first one). Otherwise a new record is appended.
-/// The key is (type, full source): sources that differ only after the 64th byte stay distinct
+/// Record one event. If an unread record with the same (type, source, message) exists, only its count
+/// and last time change. Otherwise a new record is appended (so a different message from the same source is a new record).
+/// The key is (type, full source, full message): values that differ only after the truncation limit stay distinct
 /// (except for a 64-bit FNV-1a collision with the same type, length and stored prefix, accepted as negligible).
+/// High-rate events must use fixed messages, so that they still coalesce.
 /// Times are wall clock (CLOCK_REALTIME), taken under the lock.
 void report(uint type, const(char)[] source, const(char)[] message) @nogc nothrow
 {
     immutable srcHash = fnv1a(source);
     immutable srcFullLen = source.length;
+    immutable msgHash = fnv1a(message);
+    immutable msgFullLen = message.length;
     source = truncUtf8(source, sourceMax);
     message = truncUtf8(message, messageMax);
 
@@ -102,7 +107,8 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
     for(ulong s = nextSeq_; s > from;) {
         --s;
         auto r = &ring_[cast(size_t)((s - 1) % ringSize)];
-        if(r.type == type && r.sourceHash == srcHash && r.sourceFullLen == srcFullLen && r.source == source) {
+        if(r.type == type && r.sourceHash == srcHash && r.sourceFullLen == srcFullLen && r.source == source
+           && r.messageHash == msgHash && r.messageFullLen == msgFullLen && r.message == message) {
             if(r.count != uint.max) ++r.count;
             r.lastTimeUs = t;
             return;
@@ -117,6 +123,8 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
     r.count = 1;
     r.sourceFullLen = srcFullLen;
     r.sourceHash = srcHash;
+    r.messageHash = msgHash;
+    r.messageFullLen = msgFullLen;
     r.sourceLen = cast(ushort)source.length;
     r.messageLen = cast(ushort)message.length;
     r.sourceBuf[0 .. source.length] = source[];
@@ -255,15 +263,17 @@ unittest // coalescing
     import core.thread : Thread;
     import core.time : msecs;
     Thread.sleep(5.msecs);
-    report(2, "dev", "second");
-    report(2, "other", "x");
-    report(3, "dev", "x");
+    report(2, "dev", "first");
+    report(2, "other", "first");
+    report(3, "dev", "first");
+    report(2, "dev", "second");  // a different message from the same source and type is a new record
     ulong latest; bool lost;
-    assert(readSince(0, tbuf_[], latest, lost) == 3);
+    assert(readSince(0, tbuf_[], latest, lost) == 4);
     assert(tbuf_[0].count == 2 && tbuf_[0].message == "first");
     assert(tbuf_[0].lastTimeUs > tbuf_[0].firstTimeUs);
-    report(2, "dev", "third");   // read: new record
-    assert(readSince(latest, tbuf_[], latest, lost) == 1 && tbuf_[0].seq == 4 && tbuf_[0].message == "third");
+    assert(tbuf_[3].count == 1 && tbuf_[3].message == "second");
+    report(2, "dev", "first");   // read: new record
+    assert(readSince(latest, tbuf_[], latest, lost) == 1 && tbuf_[0].seq == 5 && tbuf_[0].message == "first");
     // saturation
     resetForTest();
     report(1, "a", "m");
@@ -308,6 +318,18 @@ unittest // sources sharing a 64-byte prefix stay distinct; UTF-8 is not cut
     char[63] pre = 'x';
     report(1, (pre[] ~ "あ"), "m");   // GC concat is fine in a test
     assert(readSince(0, tbuf_[], latest, lost) == 1 && tbuf_[0].source == pre[]);
+}
+
+unittest // messages sharing the stored prefix stay distinct
+{
+    resetForTest();
+    char[300] a = 'x', b = 'x';
+    b[299] = 'y';
+    report(1, "s", a[]);
+    report(1, "s", b[]);
+    report(1, "s", a[]);
+    ulong latest; bool lost;
+    assert(readSince(0, tbuf_[], latest, lost) == 2 && tbuf_[0].count == 2 && tbuf_[1].count == 1);
 }
 
 unittest // reportf formats on the stack

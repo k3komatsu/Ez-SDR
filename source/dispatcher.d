@@ -298,7 +298,7 @@ unittest // 宛先なしと未知のコマンドは記録簿に入る（#15）
     errlog.resetForTest();
     d.dispatch("NOSUCH", [cast(ubyte) 1], (scope const(ubyte)[] b){});
     assert(errlog.testCount(ErrType.COMMAND_REJECTED, "@server", "Invalid target NOSUCH") == 1);
-    errlog.resetForTest();   // 同じ種類と出どころは件数にまとめられ，メッセージは最初のものが残る
+    errlog.resetForTest();   // 同じ種類・出どころ・メッセージは件数にまとめられる
     d.dispatch("@server", [cast(ubyte) 0xFF], (scope const(ubyte)[] b){});
     assert(errlog.testCount(ErrType.COMMAND_REJECTED, "@server", "Unknown msgtype 255") == 1);
 }
