@@ -9,6 +9,8 @@ import device;
 import types;
 import utils : UniqueArray;
 import multithread;
+import core.atomic : atomicLoad, atomicStore;
+import errlog : report, reportf, ErrType;
 
 
 shared bool HACKRF_IS_INITIALIZED = false;
@@ -44,6 +46,29 @@ void enforceHackRFError(int flag, string msg, string file = __FILE__, int line =
     }
 }
 
+
+// エラー記録簿への記録。コールバックはlibusbのスレッドで動くので、@nogc nothrowの経路だけを使う。
+// 高い頻度で起きるもの（overflow、underflow）は固定の文面にして、記録簿でまとめられるようにする。
+private:
+
+void reportHackRFCallFailure(const(char)[] source, const(char)* func, int ret) @nogc nothrow
+{
+    // hackrf_error_name(LIBUSB)はプロセスで共有するlast_libusb_errorを読むので、別の装置の原因が混ざる。固定の名前にする
+    const(char)* name = ret == hackrf_error.HACKRF_ERROR_LIBUSB ? "HACKRF_ERROR_LIBUSB" : hackrf_error_name(cast(hackrf_error) ret);
+    reportf(ErrType.DEVICE_ERROR, source, "%s failed: %s (%d)", func, name, ret);
+}
+
+void reportHackRFRxOverflow(const(char)[] source) @nogc nothrow
+{
+    report(ErrType.RX_OVERFLOW, source, "RX queue full; samples dropped");
+}
+
+void reportHackRFTxUnderflow(const(char)[] source) @nogc nothrow
+{
+    report(ErrType.TX_UNDERFLOW, source, "no samples to transmit; zeros sent");
+}
+
+public:
 
 class HackRF : IDevice
 {
@@ -150,6 +175,7 @@ class HackRF : IDevice
     }
 
 
+    // HackRFには設定できる値が無い。@alldevsへの一斉送信で毎回警告が出ないよう、記録せず何もしない
     void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] optArgs) shared @nogc {}
     UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] optArgs) shared @nogc { return typeof(return).init; }
     void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
@@ -196,6 +222,7 @@ class HackRF : IDevice
         {
             assert(q.length == 0, "additional arguments is not supported");
             _firstTransmit = true;
+            atomicStore(_started, false);
 
             // キューに溜まっているすべてのデータを消す
             // まだ送信していない状態なので，cast()で型を変換してunsharedな関数を呼び出しても良い
@@ -209,10 +236,12 @@ class HackRF : IDevice
                 auto ret  = hackrf_stop_tx((cast() _dev)._handler());
                 if(ret != hackrf_error.HACKRF_SUCCESS) {
                     printf("hackrf_stop_tx failed\n");
+                    reportHackRFCallFailure(_name, "hackrf_stop_tx", ret);
                 }
             }
 
             // enforceHackRFError(ret, "hackrf_stop_tx failed.");
+            atomicStore(_started, false);
             _firstTransmit = false;
         }
 
@@ -243,8 +272,11 @@ class HackRF : IDevice
                     // enforceHackRFError(ret, "hackrf_start_tx failed.");
                     if(ret != hackrf_error.HACKRF_SUCCESS) {
                         printf("hackrf_start_tx failed\n");
+                        reportHackRFCallFailure(_name, "hackrf_start_tx", ret);
                     } else {
                         _firstTransmit = false;
+                        // hackrf_start_txは戻る前にコールバックを同期的に呼んで初期充填する。underflowの記録は、成功して戻ったあとだけ
+                        atomicStore(_started, true);
                     }
                 }
             }
@@ -264,6 +296,7 @@ class HackRF : IDevice
         shared(LockFreeSPSCQueue!C) _queue;
         bool _isRunning = false;
         bool _firstTransmit = false;
+        shared bool _started = false;   // hackrf_start_txが成功して戻った後（コールバックのunderflowを記録してよい）
 
 
         extern(C) static int burstTransmitCallback(hackrf_transfer* transfer)
@@ -290,6 +323,8 @@ class HackRF : IDevice
             // printf("HackRF-TX: %d buffer is valid.\n", cast(int) transfer.valid_length);
             if(numSamples == 0) {
                 printf("HackRF-TX: No samples to transmit...\n");
+                if(atomicLoad(self._started))
+                    reportHackRFTxUnderflow(cast(const(char)[]) self._name);
                 printf("HackRF-TX: Fill zeros to the buffer.\n");
                 // 送信するサンプルがない場合は，バッファをゼロで埋める
                 // これをしないと，HackRFが今後一切callbackを呼ばなくなるみたい
@@ -343,6 +378,7 @@ class HackRF : IDevice
                 // enforceHackRFError(ret, "hackrf_start_rx failed.");
                 if(ret != hackrf_error.HACKRF_SUCCESS) {
                     printf("hackrf_start_rx failed\n");
+                    reportHackRFCallFailure(_name, "hackrf_start_rx", ret);
                 }
             }
         }
@@ -355,6 +391,7 @@ class HackRF : IDevice
                 // enforceHackRFError(ret, "hackrf_stop_rx failed.");
                 if(ret != hackrf_error.HACKRF_SUCCESS) {
                     printf("hackrf_stop_rx failed\n");
+                    reportHackRFCallFailure(_name, "hackrf_stop_rx", ret);
                 }
             }
         }
@@ -397,9 +434,79 @@ class HackRF : IDevice
             if(samplebuffer.length != 0) {
                 printf("HackRF-RX: Received %d samples, but only %d samples are stored in the queue.\n", 
                     cast(int) (transfer.valid_length / C.sizeof), cast(int) numRx);
+                reportHackRFRxOverflow(cast(const(char)[]) self._name);
             }
 
             return 0;
         }
     }
+}
+
+
+// 記録の文面と、コールバックの記録の経路。ハードウェアは使わない（待ちは1000回のyieldで終わる）
+unittest
+{
+    import errlog : resetForTest, testCount;
+    import std.string : fromStringz;
+
+    resetForTest();
+    reportHackRFCallFailure("hrf", "hackrf_start_rx", hackrf_error.HACKRF_ERROR_BUSY);
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf", "hackrf_start_rx failed: ") == 1);
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf", "hackrf_start_rx failed: " ~ hackrf_error_name(hackrf_error.HACKRF_ERROR_BUSY).fromStringz) == 1);
+    // LIBUSBは固定の名前（hackrf_error_nameを呼ばない）
+    reportHackRFCallFailure("hrf2", "hackrf_stop_rx", hackrf_error.HACKRF_ERROR_LIBUSB);
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf2", "hackrf_stop_rx failed: HACKRF_ERROR_LIBUSB (") == 1);
+    // 同じ失敗は1件にまとまる
+    reportHackRFCallFailure("hrf", "hackrf_start_rx", hackrf_error.HACKRF_ERROR_BUSY);
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf", "hackrf_start_rx failed: ") == 2);
+}
+
+unittest // RX: 待ち行列が満杯のとき RX_OVERFLOW が固定の文面で1件にまとまる
+{
+    import errlog : resetForTest, testCount;
+    alias C = ComplexInt!byte;
+    alias Rx = HackRF.HackRFRxStreamerImpl!C;
+
+    resetForTest();
+    auto rx = cast(shared) new Rx("hrf", null, 4);   // キューは4サンプル
+    ubyte[16] raw;
+    hackrf_transfer t;
+    t.buffer = raw.ptr;
+    t.buffer_length = 16;
+    t.valid_length = 8;   // 4サンプルで満杯になる
+    t.rx_ctx = cast(void*) rx;
+
+    assert(Rx.continuousReceiveCallback(&t) == 0);
+    assert(testCount(ErrType.RX_OVERFLOW, "hrf") == 0);
+    assert(Rx.continuousReceiveCallback(&t) == 0);
+    assert(Rx.continuousReceiveCallback(&t) == 0);
+    assert(testCount(ErrType.RX_OVERFLOW, "hrf", "RX queue full; samples dropped") == 2);
+}
+
+unittest // TX: 送るサンプルが無いとき TX_UNDERFLOW が記録され、バッファはゼロで埋まる
+{
+    import errlog : resetForTest, testCount;
+    alias C = ComplexInt!byte;
+    alias Tx = HackRF.HackRFTxStreamerImpl!C;
+
+    resetForTest();
+    auto tx = cast(shared) new Tx("hrf", null);
+    ubyte[16] raw = 0xff;
+    hackrf_transfer t;
+    t.buffer = raw.ptr;
+    t.buffer_length = 16;
+    t.tx_ctx = cast(void*) tx;
+
+    // hackrf_start_txの初期充填（開始が戻る前）では記録しない
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(t.valid_length == 16);
+    foreach(b; raw) assert(b == 0);
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(testCount(ErrType.TX_UNDERFLOW, "hrf") == 0);
+
+    // 開始が成功して戻ったあとは記録する
+    atomicStore(tx._started, true);
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(testCount(ErrType.TX_UNDERFLOW, "hrf", "no samples to transmit; zeros sent") == 2);
 }

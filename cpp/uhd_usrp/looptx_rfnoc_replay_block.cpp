@@ -13,14 +13,21 @@
 #include <nlohmann/json.hpp>
 #include <chrono>
 
+#include "../errlog.hpp"
+
 using namespace std::chrono_literals;
 
 namespace looptx_rfnoc_replay_block
 {
 
+using ezsdr::reportFailure;
+using ezsdr::reportException;
+using ezsdr::cat;
+
 
 struct TxReplayStreamer
 {
+    std::string name;   // エラー記録簿の出どころ（例：USRP0:TX:0）
     int num_channels;
     std::vector<std::string> tx_args;
     std::vector<uint32_t> radio_id;
@@ -528,6 +535,7 @@ TxStreamerHandler getTxStreamer(char const* name, DeviceHandler handler, uint32_
 
     TxStreamerHandler tx_handler;
     tx_handler.streamer = &(dev->tx_streamers[index]);
+    (*tx_handler.streamer)->name = name;
 
     return tx_handler;
 }
@@ -541,9 +549,20 @@ void destroyDevice(DeviceHandler& handler)
 }
 
 
-uint64_t setTransmitSignal(TxStreamerHandler handler, void const* const* signals, uint64_t sample_size, uint64_t num_samples)
+// ここから下が，D側から呼ばれる実行時の入口．D側はnothrowなので，例外は必ずここで止める
+
+#define LOOPTX_GUARD(NAME, SRC, ...) \
+    try { __VA_ARGS__; } \
+    catch(std::exception const& e) { std::cout << "[looptx_rfnoc_replay_block.cpp] " NAME " failed: " << e.what() << std::endl; reportException(SRC, NAME, e.what()); } \
+    catch(...) { std::cout << "[looptx_rfnoc_replay_block.cpp] " NAME " failed: unknown exception" << std::endl; reportException(SRC, NAME, "unknown exception"); }
+
+static uint64_t setTransmitSignalImplUnsafe(TxStreamerHandler handler, void const* const* signals, uint64_t sample_size, uint64_t num_samples)
 {
     auto& streamer = *handler.streamer;
+
+    // 断る・失敗する・例外が出るのどれでも，録音しかけの領域を再生しないよう先に0にする．全チャネルの録音が成功したら許す
+    std::fill(streamer->replay_buff_size.begin(), streamer->replay_buff_size.end(), 0u);
+    std::vector<uint32_t> new_sizes(streamer->num_channels, 0);
 
     for(uint32_t i = 0; i < streamer->num_channels; ++i) {
         const size_t replay_word_size = streamer->replay_ctrl[i]->get_word_size(); // Size of words used by replay block
@@ -562,7 +581,7 @@ uint64_t setTransmitSignal(TxStreamerHandler handler, void const* const* signals
         uint32_t replay_buff_size = samples_to_replay * sample_size;
         streamer->replay_ctrl[i]->record(streamer->replay_buff_addr[i], replay_buff_size, streamer->replay_chan[i]);
         // streamer->replay_buff_addr = replay_buff_addr;
-        streamer->replay_buff_size[i] = replay_buff_size;
+        new_sizes[i] = replay_buff_size;
 
         // Display replay configuration
         std::cout << "Replay file size:     " << replay_buff_size << " bytes (" << words_to_replay
@@ -612,9 +631,10 @@ uint64_t setTransmitSignal(TxStreamerHandler handler, void const* const* signals
 
     size_t num_tx_samps = streamer->streamer->send(buffs, num_samples, tx_md, 5);
     if (num_tx_samps != num_samples) {
-        std::cout << "ERROR: Unable to send " << num_samples << " samples (sent "
-            << num_tx_samps << ")" << std::endl;
-        return false;
+        // 0なら送れなかった（TX_SEND_FAILED）．0でない短い値は信号の設定の失敗（4bのReplayと同じ）
+        reportFailure(num_tx_samps == 0 ? ezsdr::TX_SEND_FAILED : ezsdr::TX_SIGNAL_REJECTED, streamer->name, "ERROR: ",
+            cat("Unable to send ", num_samples, " samples (sent ", num_tx_samps, ")"));
+        return 0;
     }
 
     /************************************************************************
@@ -622,7 +642,7 @@ uint64_t setTransmitSignal(TxStreamerHandler handler, void const* const* signals
     ***********************************************************************/
     std::cout << "Waiting for recording to complete..." << std::endl;
     for(uint32_t i = 0; i < streamer->num_channels; ++i) {
-        while (streamer->replay_ctrl[i]->get_record_fullness(streamer->replay_chan[i]) < streamer->replay_buff_size[i]) {
+        while (streamer->replay_ctrl[i]->get_record_fullness(streamer->replay_chan[i]) < new_sizes[i]) {
             std::this_thread::sleep_for(50ms);
         }
         size_t recorded_samples = streamer->replay_ctrl[i]->get_record_fullness(streamer->replay_chan[i]) / sample_size;
@@ -630,19 +650,31 @@ uint64_t setTransmitSignal(TxStreamerHandler handler, void const* const* signals
             << std::endl;
         
         if(recorded_samples != num_samples) {
-            std::cout << "ERROR: Unable to record " << num_samples << " samples (recorded "
-                << recorded_samples << ")" << std::endl;
+            reportFailure(ezsdr::TX_SIGNAL_REJECTED, streamer->name, "ERROR: ",
+                cat("Unable to record ", num_samples, " samples (recorded ", recorded_samples, ")"));
             return 0;
         }
     }
     // return dev->replay_ctrl[i]->get_record_fullness(dev->replay_chan[i]) / sample_size;
 
+    streamer->replay_buff_size = new_sizes;
     return num_tx_samps;
 }
 
 
 
-void startTransmit(TxStreamerHandler handler)
+uint64_t setTransmitSignal(TxStreamerHandler handler, void const* const* signals, uint64_t sample_size, uint64_t num_samples)
+{
+    try {
+        return setTransmitSignalImplUnsafe(handler, signals, sample_size, num_samples);
+    }
+    catch(std::exception const& e) { std::cout << "[looptx_rfnoc_replay_block.cpp] setTransmitSignal failed: " << e.what() << std::endl; reportException((*handler.streamer)->name, "setTransmitSignal", e.what(), ezsdr::TX_SIGNAL_REJECTED); }
+    catch(...) { std::cout << "[looptx_rfnoc_replay_block.cpp] setTransmitSignal failed: unknown exception" << std::endl; reportException((*handler.streamer)->name, "setTransmitSignal", "unknown exception", ezsdr::TX_SIGNAL_REJECTED); }
+    return 0;
+}
+
+
+static void startTransmitImplUnsafe(TxStreamerHandler handler)
 {
     auto& streamer = *handler.streamer;
 
@@ -652,6 +684,14 @@ void startTransmit(TxStreamerHandler handler)
         time_spec = streamer->time_spec;
 
     for(uint32_t i = 0; i < streamer->num_channels; ++i) {
+        if(streamer->replay_buff_size[i] == 0) {
+            reportFailure(ezsdr::TX_SIGNAL_REJECTED, streamer->name, "[looptx_rfnoc_replay_block.cpp] ",
+                "Replay TX has no valid signal (no signal has been set, or the last setTransmitSignal was refused or failed); not starting. Stop the transmission, set a valid signal, then start it again.");
+            return;
+        }
+    }
+
+    for(uint32_t i = 0; i < streamer->num_channels; ++i) {
         streamer->replay_ctrl[i]->play(streamer->replay_buff_addr[i], streamer->replay_buff_size[i], streamer->replay_chan[i], time_spec, repeat);
     }
 
@@ -659,45 +699,67 @@ void startTransmit(TxStreamerHandler handler)
 }
 
 
-void stopTransmit(TxStreamerHandler handler)
+void startTransmit(TxStreamerHandler handler)
 {
-    auto& streamer = *handler.streamer;
-    for(uint32_t i = 0; i < streamer->num_channels; ++i)
-        streamer->replay_ctrl[i]->stop(streamer->replay_chan[i]);
+    LOOPTX_GUARD("startTransmit", (*handler.streamer)->name, startTransmitImplUnsafe(handler));
 }
 
 
+void stopTransmit(TxStreamerHandler handler)
+{
+    // 1ポートの失敗で残りのポートの停止を飛ばさない
+    auto& streamer = *handler.streamer;
+    for(uint32_t i = 0; i < streamer->num_channels; ++i) {
+        try { streamer->replay_ctrl[i]->stop(streamer->replay_chan[i]); }
+        catch(std::exception const& e) { std::cout << "[looptx_rfnoc_replay_block.cpp] stopTransmit failed: " << e.what() << std::endl; reportException(streamer->name, cat("stopTransmit (channel ", i, ")").c_str(), e.what()); }
+        catch(...) { std::cout << "[looptx_rfnoc_replay_block.cpp] stopTransmit failed: unknown exception" << std::endl; reportException(streamer->name, cat("stopTransmit (channel ", i, ")").c_str(), "unknown exception"); }
+    }
+}
+
+
+// 設定できる項目が無いので，どのキーも断る．サーバは落とさない
 void setParam(DeviceHandler handler, char const* key, char const* jsonvalue)
 {
-    assert(0);
+    LOOPTX_GUARD("setParam", handler.dev->name,
+        reportFailure(ezsdr::COMMAND_REJECTED, handler.dev->name, "[looptx_rfnoc_replay_block.cpp] ",
+            cat("setParam is not supported by this device: key ", key ? key : "(null)")));
 }
 
 
 void setTimeNextPPS(DeviceHandler handler, int64_t fullsecs, double fracsecs)
 {
-    Device* dev = handler.dev;
-
-    for (size_t i = 0; i < dev->graph->get_num_mboards(); ++i) {
-        dev->graph->get_mb_controller(i)->get_timekeeper(0)->set_time_next_pps(uhd::time_spec_t(fullsecs, fracsecs));
-    }
+    LOOPTX_GUARD("setTimeNextPPS", handler.dev->name,
+        Device* dev = handler.dev;
+        for (size_t i = 0; i < dev->graph->get_num_mboards(); ++i) {
+            dev->graph->get_mb_controller(i)->get_timekeeper(0)->set_time_next_pps(uhd::time_spec_t(fullsecs, fracsecs));
+        });
 }
 
 
 void getTimeLastPPS(DeviceHandler handler, int64_t& fullsecs, double& fracsecs)
 {
-    Device* dev = handler.dev;
-    uhd::time_spec_t time = dev->graph->get_mb_controller(0)->get_timekeeper(0)->get_time_last_pps();
+    try {
+        Device* dev = handler.dev;
+        uhd::time_spec_t time = dev->graph->get_mb_controller(0)->get_timekeeper(0)->get_time_last_pps();
 
-    fullsecs = time.get_full_secs();
-    fracsecs = time.get_frac_secs();
+        fullsecs = time.get_full_secs();
+        fracsecs = time.get_frac_secs();
+        return;
+    }
+    catch(std::exception const& e) { std::cout << "[looptx_rfnoc_replay_block.cpp] getTimeLastPPS failed: " << e.what() << std::endl; reportException(handler.dev->name, "getTimeLastPPS", e.what()); }
+    catch(...) { std::cout << "[looptx_rfnoc_replay_block.cpp] getTimeLastPPS failed: unknown exception" << std::endl; reportException(handler.dev->name, "getTimeLastPPS", "unknown exception"); }
+    fullsecs = 0;
+    fracsecs = 0;
 }
 
 
 uint32_t getNumChannels(TxStreamerHandler handler)
 {
-    auto& streamer = *handler.streamer;
-    return streamer->num_channels;
+    LOOPTX_GUARD("getNumChannels", (*handler.streamer)->name, return (*handler.streamer)->num_channels);
+    return 0;
 }
+
+#undef LOOPTX_GUARD
 
 
 // void setNextCommandTime(DeviceHandler handler, int64_t fullsecs, double fracsecs)

@@ -6,6 +6,7 @@ import std.json;
 import std.string;
 import std.exception;
 import std.conv;
+import std.format : format;
 
 import device;
 import errlog;
@@ -27,7 +28,8 @@ extern(C++, "looptx_rfnoc_replay_block") nothrow @nogc
     DeviceHandler setupDevice(const(char)* name, const(char)* configJSON);
     void destroyDevice(ref DeviceHandler handler);
     TxStreamerHandler getTxStreamer(const(char)* name, DeviceHandler handler, uint index);
-    void setTransmitSignal(TxStreamerHandler handler, const void** signals, ulong sample_size, ulong num_samples);
+    // C++側は失敗のとき0を返し，理由は記録簿に自分で記録する（cpp/uhd_usrp/looptx_rfnoc_replay_block.cpp）
+    ulong setTransmitSignal(TxStreamerHandler handler, const void** signals, ulong sample_size, ulong num_samples);
     void startTransmit(TxStreamerHandler handler);
     void stopTransmit(TxStreamerHandler handler);
     void setParam(DeviceHandler handler, const(char)* key, const(char)* jsonvalue);
@@ -74,7 +76,7 @@ class UHDLoopTransmitterFromDRAM : IDevice
         assert(q.length == 0, "additional arguments is not supported");
 
         auto keybuf = makeUniqueArray!char(key.length + 1),
-             valuebuf = makeUniqueArray!char(key.length + 1);
+             valuebuf = makeUniqueArray!char(value.length + 1);
 
         keybuf.array[0 .. key.length] = key[];
         keybuf.array[$-1] = 0;
@@ -85,13 +87,23 @@ class UHDLoopTransmitterFromDRAM : IDevice
 
 
     synchronized
-    UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] q) { assert(q.length == 0, "additional arguments is not supported"); assert(0, "this is not implemented."); return typeof(return).init; }
+    UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] q) @nogc
+    {
+        import errlog : reportf, ErrType;
+        // 知らないキーには、UHD_RFNoCやMultiUSRPと同じく"null"を返す
+        reportf(ErrType.COMMAND_REJECTED, this._name, "getParam is not supported by this device: key %.*s", cast(int) key.length, key.ptr);
+        auto ret = makeUniqueArray!char(4);
+        ret.array[] = "null";
+        return ret;
+    }
 
 
     synchronized
     void query(scope const(ubyte)[] q, scope void delegate(scope const(ubyte)[]) writer)
     {
-        assert(0, "this is not implemented yet.");
+        // 応答は書かない。dispatcherは問い合わせ文をすでに読み終えているので、TCPの流れはずれない
+        import errlog : report, ErrType;
+        report(ErrType.COMMAND_REJECTED, this._name, "query is not supported by this device");
     }
 
 
@@ -117,7 +129,7 @@ class UHDLoopTransmitterFromDRAM : IDevice
             _name = name;
             _dev = dev;
             _streamerName = format!"%s:TX:%d"(name, index);
-            _streamer = getTxStreamer(name.toStringz(), cast()_dev.handler, index);
+            _streamer = getTxStreamer(_streamerName.toStringz(), cast()_dev.handler, index);
         }
 
 
@@ -188,4 +200,25 @@ class UHDLoopTransmitterFromDRAM : IDevice
         shared(UHDLoopTransmitterFromDRAM) _dev;
         TxStreamerHandler _streamer;
     }
+}
+
+
+// query と getParam はC++を呼ばないので、ハードウェアなしで確かめられる
+unittest
+{
+    import errlog : resetForTest, testCount, ErrType;
+
+    resetForTest();
+    auto dev0 = new UHDLoopTransmitterFromDRAM;
+    dev0._name = "USRP0";
+    auto dev = cast(shared) dev0;
+
+    bool wrote = false;
+    dev.query(null, (scope const(ubyte)[]) { wrote = true; });
+    assert(!wrote);   // 応答は書かない
+    assert(testCount(ErrType.COMMAND_REJECTED, "USRP0", "query is not supported") == 1);
+
+    auto r = dev.getParam("foo", null);
+    assert(r.array == "null");
+    assert(testCount(ErrType.COMMAND_REJECTED, "USRP0", "getParam is not supported by this device: key foo") == 1);
 }
