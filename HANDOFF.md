@@ -90,7 +90,9 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 #19（ループ送信の 0 での割り算と範囲外）は master で直した（方針は #19 のコメント。実機では未確認）。
 
-**次の作業：#23（Python の `typeConvert`）を master で直す。** 方針は 5 問とも決まっている（#23 のコメント。設計：Fable）。次は Sonnet による実装、Sol のレビュー、の順。その後の候補は #20、#21、#24。
+#23（Python の `typeConvert` の飽和・丸め・int8⇔int16 のスケール）は master で直した（方針は #23 のコメント。自己試験は `client/test_typeconvert.py`）。
+
+**次の作業：#20（受信の alignSize の変更）。** Fable が設計中（`work/err-uhd` の `cyclicrx.d` と絡むので、どちらに載せるかも含めて判断させている）。その後の候補は #21、#24。
 
 その後に立てた issue：#31（不備のある設定に場所の分かるエラーを出す。#26 の 2〜4 を含む）、#32（msgqueue の `TaskImpl` の危うさ。今の使い方では起きない）、#33・#34（Replay 送信と LoopDRAM の、チャネル長の範囲外と、再生中の差し替え）。
 

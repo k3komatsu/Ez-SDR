@@ -309,6 +309,18 @@ def onTime(t):
 
 
 
+def _complexToInt(signals, dtype, itype, fullscale):
+    # 最も近い整数（0.5は偶数へ）に丸め，型の範囲に飽和させる．NaNとinfは整数にできないので断る
+    if not np.isfinite(signals).all():
+        raise ValueError("Cannot convert NaN or inf to an integer sample type.")
+    info = np.iinfo(itype)
+    dst = np.zeros(signals.shape, dtype=dtype)
+    with np.errstate(over='ignore'):   # 極端に大きい有限値は掛け算であふれてinfになるが，clipで飽和する
+        dst['real'] = np.clip(np.rint(np.real(signals) * fullscale), info.min, info.max).astype(itype)
+        dst['imag'] = np.clip(np.rint(np.imag(signals) * fullscale), info.min, info.max).astype(itype)
+    return dst
+
+
 def typeConvert(signals, dtype_in, dtype_out):
     if dtype_in == dtype_out:
         return signals
@@ -317,10 +329,6 @@ def typeConvert(signals, dtype_in, dtype_out):
         return signals.astype(np.complex128)
     elif dtype_in == np.complex128 and dtype_out == np.complex64:
         return signals.astype(np.complex64)
-    elif dtype_in == complex_int8 and dtype_out == complex_int16:
-        return signals.astype(complex_int16)
-    elif dtype_in == complex_int16 and dtype_out == complex_int8:
-        return signals.astype(complex_int8)
     elif dtype_in == complex_int8:
         signals = signals['real'] / 127.0 + 1j * signals['imag'] / 127.0
         signals = signals.astype(np.complex128)
@@ -330,15 +338,9 @@ def typeConvert(signals, dtype_in, dtype_out):
         signals = signals.astype(np.complex128)
         return typeConvert(signals, np.complex128, dtype_out)
     elif dtype_out == complex_int8:
-        dst = np.zeros(signals.shape, dtype=complex_int8)
-        dst['real'] = (np.real(signals) * 127).astype(np.int8)
-        dst['imag'] = (np.imag(signals) * 127).astype(np.int8)
-        return dst
+        return _complexToInt(signals, complex_int8, np.int8, 127)
     elif dtype_out == complex_int16:
-        dst = np.zeros(signals.shape, dtype=complex_int16)
-        dst['real'] = (np.real(signals) * 32767).astype(np.int16)
-        dst['imag'] = (np.imag(signals) * 32767).astype(np.int16)
-        return dst
+        return _complexToInt(signals, complex_int16, np.int16, 32767)
     else:
         raise ValueError(f"Unsupported type conversion from {dtype_in} to {dtype_out}.")
     
