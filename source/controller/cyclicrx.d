@@ -17,6 +17,7 @@ import multithread;
 import utils;
 import types;
 import errlog;
+import stopflag : stop_signal_called;
 import settingfile : ConfigError;
 
 
@@ -122,7 +123,9 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     override
     void onFinish()
     {
-        if(_isStreaming) {
+        // onStart の前に kill された場合は，受信を始めていないので止めない
+        // 一時停止中は onPause が止めている（kill で起きた場合に，もう一度止めない）
+        if(_isStreaming && _started && state != State.PAUSE) {
             foreach(StreamerType d; this.streamers)
                 d.stopContinuousReceive(null);
         }
@@ -156,6 +159,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 
     private void _startWithQuery(scope const(ubyte)[] query) @nogc
     {
+        _started = true;
         _blockPos = 0;
         _justStarted = true;    // 格子の切り替えは，最初の読みの前に onRunTick で行う
         _filler = false;
@@ -348,6 +352,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 
 
   private:
+    bool _started;                  // onStart を通った（onFinish が受信を止めるかの判定）
     shared bool _isStreaming;       // TCP スレッドも読む（受信が動いていないかの判定）
     ulong _completed;               // 完了キューへ積んだ数（このスレッドだけが書く）
     shared ulong _failUpTo;         // TCP スレッドが書く．この番号までの要求は捨てられた
@@ -751,13 +756,20 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
 
         // 永久に待たないよう，二つの場合は待つのをやめる（#16）
         size_t numResult;
-        bool notRunning, stalled;
+        bool notRunning, stalled, shuttingDown;
         while(1) {
             numResult = countReady();
 
             // 最小数以上の結果が得られたらループを抜ける
             if(numResult >= minResult)
                 break;
+
+            // 終了の合図が来たら諦める．待ち続けると docker stop の期限までに終われない
+            if(atomicLoad(stop_signal_called)) {
+                shuttingDown = true;
+                numResult = countReady();
+                break;
+            }
 
             // 結果の足りないスレッドが，受信が動いておらず，開始のタスクも残っていない：待っても来ない．
             // タスクの数を先に比べ，あとで受信中かを読む（数が等しければ，それを書き換えるタスクは残っていない）
@@ -837,7 +849,9 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             _owed[i] += missing;
             atomicStore(t._failUpTo, _consumed);
         }
-        if(notRunning)
+        if(shuttingDown)
+            reportf(ErrType.COMMAND_REJECTED, name, "server is shutting down; %llu request(s) abandoned and returned with zero length", missing);
+        else if(notRunning)
             reportf(ErrType.COMMAND_REJECTED, name, "Receive loop is not running; %llu request(s) abandoned and returned with zero length", missing);
         else
             reportf(ErrType.RX_ERROR, name, "No samples for %llu s while waiting for a receive result; %llu request(s) abandoned and returned with zero length",
@@ -1639,7 +1653,8 @@ version(unittest)
             index += n;
         }
         void startContinuousReceive(scope const(ubyte)[] q) @nogc { index = 0; }
-        void stopContinuousReceive(scope const(ubyte)[] q) @nogc {}
+        shared size_t nStop;
+        void stopContinuousReceive(scope const(ubyte)[] q) @nogc { atomicOp!"+="(nStop, 1); }
     }
 
     // 録るのに captureMs かかる，装置に録る受信器
@@ -2061,6 +2076,48 @@ unittest
         auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
         assert(r.length == 1);
         rxCheckContent(r[0], 40);      // 古い 30 サンプルの要求の結果ではない
+        assert(rxPendingBytes_ == base);
+    }
+
+    // 一時停止中に kill しても，受信を止める操作は 1 回だけ（onPause の分．onFinish は止めない）
+    {
+        auto devs = [new FlowReceiver(1)];
+        auto ctrl = make("T22Pause", devs, true);
+        rxWaitFor(() => ctrl.threadList[0]._started);
+        ctrl.pauseDeviceThreads();
+        rxWaitFor(() => atomicLoad(devs[0].nStop) == 1 && ctrl.threadList[0].state == IControllerThread.State.PAUSE);
+        ctrl.killDeviceThreads();
+        rxWaitFor(() => ctrl.allDeviceThreadsFinished());
+        assert(atomicLoad(devs[0].nStop) == 1);
+    }
+
+    // 取得の待ちの最中に終了の合図が立つと，待ちを切り上げて長さ 0 を返し，rxPendingBytes_ は釣り合う（#22）
+    {
+        auto devs = [new FlowReceiver(1)];
+        auto ctrl = make("T22Stop", devs, true);
+        scope(exit) { atomicStore(stop_signal_called, false); ctrl.killDeviceThreads(); }
+        atomicStore(devs[0].flow, false);       // サンプルが来ない．60 秒の諦めには遠い
+        rxStallLimit = 60.seconds;
+        assert(rxSend(ctrl, req, [10]) == S);
+        errlog.resetForTest();
+        auto t = new Thread({
+            Thread.sleep(300.msecs);
+            atomicStore(stop_signal_called, true);
+        });
+        t.start();
+        immutable t0 = MonoTime.currTime;
+        auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 1);
+        immutable took = MonoTime.currTime - t0;
+        t.join();
+        assert(took < 20.seconds);
+        assert(r.length == 1 && r[0][0].length == 0);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "T22Stop", "server is shutting down; 1 request(s) abandoned") == 1);
+        rxStallLimit = 300.msecs;
+        atomicStore(stop_signal_called, false);
+        atomicStore(devs[0].flow, true);
+        rxWaitFor(() => ctrl.threadList[0]._requestDoneQueue.length >= 1);
+        ctrl.processMessage(zero8[] ~ [stop], (scope const(ubyte)[] buf){});
+        ctrl.dropOwed();
         assert(rxPendingBytes_ == base);
     }
 

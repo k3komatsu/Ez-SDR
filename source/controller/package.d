@@ -11,6 +11,7 @@ import std.socket;
 import std.json;
 import std.typecons;
 import std.traits;
+import std.algorithm : canFind;
 
 import device;
 import utils;
@@ -43,6 +44,12 @@ interface IController
     string name() const pure nothrow @safe @nogc;
     void spawnDeviceThreads();
     void killDeviceThreads(Duration wait = 0.msecs);
+
+    /// すべてのデバイススレッドが FINISH になっているか
+    bool allDeviceThreadsFinished();
+
+    /// FINISH になっていないスレッドが使っている装置（重複なし）．終了の処理で，破棄してはいけない装置を決めるのに使う
+    shared(IDevice)[] devicesOfUnfinishedThreads();
 
     void pauseDeviceThreads();
     void resumeDeviceThreads();
@@ -106,8 +113,14 @@ interface IControllerThread
     /// このスレッドの動作状態を返します
     State state() shared;
 
+    /// 終わったか．FINISH になった，または例外などでスレッドが死んだ（その場合 FINISH は書かれない）
+    bool finished() shared;
+
     /// このスレッドがデバイスを操作しているかどうかを返します
     bool hasDevice(shared(IDevice) d) shared;
+
+    /// このスレッドの streamer が属する装置（重複あり）
+    shared(IDevice)[] devices() shared;
 
     /// このスレッドを破棄する
     void kill() shared;
@@ -142,10 +155,12 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
 
     this()
     {
-        _killSwitch = false;
+        atomicStore(_killSwitch, false);
         _resumeEvent.initialize(true, true);
         _taskList = SharedTaskList!(No.locked)();
         _thread = new Thread(&this.run);
+        // 終わりを待つのは app.d の期限つきの待ちだけ．daemon にしないと，終わらないスレッドを druntime が待ち続ける
+        _thread.isDaemon = true;
     }
 
 
@@ -182,12 +197,16 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
 
             (cast()_resumeEvent).wait();
 
-            this.onStart();
-            _state = State.RUN;
+            // kill が起こした場合は，送受信を一瞬も始めずに終わる
+            if(!atomicLoad(_killSwitch)) {
+                this.onStart();
+                _state = State.RUN;
 
-            while(!_killSwitch) {
-                if(!_taskList.empty) _taskList.processAll();
-                this.onRunTick();
+                while(!atomicLoad(_killSwitch)) {
+                    if(!_taskList.empty) _taskList.processAll();
+                    if(atomicLoad(_killSwitch)) break;    // 一時停止中の kill のあとで，止めた送受信を動かさない
+                    this.onRunTick();
+                }
             }
             this.onFinish();
             _state = State.FINISH;
@@ -199,6 +218,8 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
         }
     }
 
+
+    bool finished() shared { return atomicLoad(_state) == State.FINISH || !(cast()_thread).isRunning; }
 
     State state() shared @nogc { return atomicLoad(_state); }
     State state() @nogc { return atomicLoad(_state); }
@@ -233,6 +254,14 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     }
 
 
+    shared(IDevice)[] devices() shared
+    {
+        shared(IDevice)[] r;
+        foreach(e; _streamers) r ~= e.device;
+        return r;
+    }
+
+
     bool hasStreamer(IStreamer s) shared @nogc
     {
         foreach(e; _streamers) {
@@ -245,7 +274,9 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
 
     void kill() shared
     {
-        _killSwitch = true;
+        atomicStore(_killSwitch, true);
+        // 起動時の待ちと pause() の待ちを起こす．起きたあとは _killSwitch を見て抜ける
+        (cast()_resumeEvent).setIfInitialized();
     }
 
 
@@ -256,6 +287,7 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
             _this.onPause();
             _this._state = State.PAUSE;
             (cast()_this._resumeEvent).wait();
+            if(atomicLoad(_this._killSwitch)) return;   // kill に起こされた．再開せず，run のループが終わらせる
             _this.onResume();
             _this._state = State.RUN;
         });
@@ -277,8 +309,10 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
         static void impl(ref Callable fn, ref T this_, ref U args)
         {
             auto self = cast(Unqual!T) this_;
-            fn(self, args);
-            atomicOp!"+="((cast(ControllerThreadImpl) self)._tasksDone, 1);   // pause のタスクは fn の中で止まるので，再開まで進まない
+            auto base = cast(ControllerThreadImpl) self;
+            // kill のあとのタスク（開始など）は実行しない．数だけ進めて，syncDeviceThreads が止まらないようにする
+            if(!atomicLoad(base._killSwitch)) fn(self, args);
+            atomicOp!"+="(base._tasksDone, 1);   // pause のタスクは fn の中で止まるので，再開まで進まない
         }
 
         // 積む側は TCP スレッドだけ．syncDeviceThreads はこの数を見て，それまでのタスクの完了を待つ
@@ -290,13 +324,57 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
 
   private:
     Thread _thread;
-    bool _killSwitch;
+    shared bool _killSwitch;
     Event _resumeEvent;
     shared(SharedTaskList!(No.locked)) _taskList;
     StreamerType[] _streamers;
     shared State _state;
     shared ulong _tasksPushed;
     shared ulong _tasksDone;
+}
+
+
+/// FINISH になっていないスレッドの streamer が属する装置を，重複なしで集める
+shared(IDevice)[] unfinishedDevices(T)(T[] threads)
+{
+    shared(IDevice)[] devs;
+    foreach(t; threads) {
+        if(t.finished) continue;
+        foreach(d; t.devices()) {
+            bool dup = false;
+            foreach(e; devs) if(e is d) dup = true;
+            if(!dup) devs ~= d;
+        }
+    }
+    return devs;
+}
+
+
+/// すべてのコントローラの，FINISH になっていないスレッドが使っている装置（重複なし）
+shared(IDevice)[] collectUnfinishedDevices(IController[] ctrls)
+{
+    shared(IDevice)[] devs;
+    foreach(c; ctrls)
+        foreach(d; c.devicesOfUnfinishedThreads())
+            if(!devs.canFind!(e => e is d)) devs ~= d;
+    return devs;
+}
+
+
+/// 終了の処理．すべてのコントローラを先に kill し，一つの期限までまとめて FINISH を待つ．
+/// 期限までに終わらなかったスレッドが使っている装置（破棄してはいけないもの）を返す
+shared(IDevice)[] shutdownControllers(IController[] ctrls, Duration limit)
+{
+    foreach(c; ctrls) c.killDeviceThreads(0.msecs);
+
+    immutable deadline = MonoTime.currTime + limit;
+    while(MonoTime.currTime < deadline) {
+        bool all = true;
+        foreach(c; ctrls) if(!c.allDeviceThreadsFinished()) all = false;
+        if(all) break;
+        Thread.sleep(10.msecs);
+    }
+    return collectUnfinishedDevices(ctrls);
 }
 
 
@@ -364,6 +442,20 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
                 writefln(" done.");
             }
         }
+    }
+
+
+    bool allDeviceThreadsFinished()
+    {
+        foreach(t; _threads)
+            if(!t.finished) return false;
+        return true;
+    }
+
+
+    shared(IDevice)[] devicesOfUnfinishedThreads()
+    {
+        return unfinishedDevices(_threads);
     }
 
 
@@ -484,7 +576,7 @@ unittest
         override void onInit() {}
         override void onRunTick() { count = count + 1; }
         override void onStart() { assert(state == State.PAUSE); }
-        override void onFinish() { assert(state == State.RUN); }
+        override void onFinish() { assert(state != State.FINISH); }
         override void onPause() { assert(state == State.RUN); }
         override void onResume() { assert(state == State.PAUSE); }
 
@@ -633,6 +725,174 @@ unittest
         assert(ctrl.syncDeviceThreads(100.msecs));
         assert(MonoTime.currTime - t0 >= 100.msecs);
         assert(MonoTime.currTime - t0 < 2.seconds);
+    }
+}
+
+
+// kill：一時停止中・起動前の kill のあとは，onStart・onResume・onRunTick・後ろのタスクのどれも動かない．
+// 終了の処理は先にすべて kill してから待つ．終わらないスレッドの装置を集める（#22）
+unittest
+{
+    import core.atomic;
+    import core.sync.event;
+
+    class KDevice : IDevice {
+        void construct() {}
+        void destruct() {}
+        void setup(string, JSONValue[string]){}
+        string nameImpl() shared const @nogc { return "KDevice"; }
+        IStreamer makeStreamer(string[] args) shared { return null; }
+        void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] optArgs) shared @nogc {}
+        UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] optArgs) shared @nogc { return typeof(return).init; }
+        void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
+    }
+
+    class KStreamer : IStreamer {
+        shared(KDevice) dev;
+        this(shared(KDevice) d) { dev = d; }
+        string nameImpl() shared @nogc const { return "KStreamer"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        shared(IDevice) device() shared @nogc { return dev; }
+    }
+
+    // mode 0: 普通．1: onRunTick に入ったら hold が false になるまで戻らない．3: onRunTick で例外を投げて死ぬ．2: onFinish が，全員の onFinish が始まるまで戻らない
+    class KThread : ControllerThreadImpl!IStreamer {
+        shared size_t nStart, nResume, nFinish, nTick, nTask;
+        shared bool hold, inTick;
+        int mode;
+        shared(size_t)* finishing;      // mode 2：onFinish に入った数（全コントローラで共有）
+        size_t finishTarget;
+        override void onInit() {}
+        override void onRunTick() {
+            atomicOp!"+="(nTick, 1);
+            if(mode == 3) throw new Exception("boom in tick");
+            if(mode == 1) {
+                atomicStore(inTick, true);
+                while(atomicLoad(hold)) Thread.sleep(1.msecs);
+            }
+        }
+        override void onStart() { atomicOp!"+="(nStart, 1); }
+        override void onFinish() {
+            atomicOp!"+="(nFinish, 1);
+            if(mode == 2) {
+                atomicOp!"+="(*finishing, 1);
+                // 順番に kill して待つ実装なら，ここで止まったまま期限（試験側の limit）に当たる
+                immutable deadline = MonoTime.currTime + 20.seconds;
+                while(atomicLoad(*finishing) < finishTarget && MonoTime.currTime < deadline) Thread.sleep(1.msecs);
+            }
+        }
+        override void onPause() {}
+        override void onResume() { atomicOp!"+="(nResume, 1); }
+    }
+
+    class KController : ControllerImpl!KThread {
+        IStreamer[] streamers;
+        int mode;
+        shared(size_t)* finishing;
+        size_t finishTarget;
+        override void setup(string name, IStreamer[] s, JSONValue[string] config) { super.setup(name, s, config); streamers = s; }
+        override void spawnDeviceThreads() {
+            foreach(i, s; streamers) {
+                auto t = new KThread();
+                t.registerStreamer(s);
+                t.mode = ((mode == 1 || mode == 3) && i != 0) ? 0 : mode;
+                if(t.mode == 1) atomicStore(t.hold, true);
+                t.finishing = finishing;
+                t.finishTarget = finishTarget;
+                this.registerThread(t);
+                t.start(true);
+            }
+        }
+        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter) {}
+    }
+
+    static bool waitUntil(scope bool delegate() cond)
+    {
+        immutable deadline = MonoTime.currTime + 20.seconds;
+        while(!cond()) {
+            if(MonoTime.currTime > deadline) return false;
+            Thread.sleep(100.usecs);
+        }
+        return true;
+    }
+
+    shared devA = cast(shared) new KDevice();
+    shared devB = cast(shared) new KDevice();
+
+    // 一時停止中に，後ろに開始のタスクを積んで kill：onResume・onRunTick・後ろのタスクは動かない
+    {
+        auto ctrl = new KController();
+        ctrl.setup("K1", [new KStreamer(devA)], null);
+        ctrl.spawnDeviceThreads();
+        auto t = ctrl.threadList[0];
+        assert(waitUntil(() => atomicLoad(t.nStart) == 1 && atomicLoad(t.nTick) > 0));   // state の初期値は RUN なので，onStart を通ったかで見る
+        ctrl.pauseDeviceThreads();
+        assert(waitUntil(() => t.state == IControllerThread.State.PAUSE));
+        immutable ticks = atomicLoad(t.nTick);
+        assert(t.invoke(function(KThread k) @nogc { atomicOp!"+="(k.nTask, 1); }));
+        ctrl.killDeviceThreads();
+        assert(waitUntil(() => ctrl.allDeviceThreadsFinished()));
+        assert(atomicLoad(t.nResume) == 0);
+        assert(atomicLoad(t.nTask) == 0);
+        assert(atomicLoad(t.nTick) == ticks);
+        assert(atomicLoad(t.nFinish) == 1);
+        assert(t.tasksDone == t.tasksPushed);
+    }
+
+    // 起動時に止めた状態（start(false)）で，後ろにタスクを積んで kill：onStart・onRunTick・タスクは動かない
+    {
+        auto t = new KThread();
+        t.registerStreamer(new KStreamer(devA));
+        t.start(false);
+        assert(waitUntil(() => t.state == IControllerThread.State.PAUSE));
+        assert((cast(shared) t).invoke(function(KThread k) @nogc { atomicOp!"+="(k.nTask, 1); }));
+        (cast(shared) t).kill();
+        assert(waitUntil(() => t.state == IControllerThread.State.FINISH));
+        assert(atomicLoad(t.nStart) == 0 && atomicLoad(t.nTick) == 0 && atomicLoad(t.nTask) == 0);
+        assert(atomicLoad(t.nFinish) == 1);
+    }
+
+    // shutdownControllers は先にすべて kill する：各スレッドの onFinish は，全員の onFinish が始まるまで戻らない
+    {
+        shared size_t finishing;
+        auto c1 = new KController(), c2 = new KController();
+        foreach(c; [c1, c2]) { c.mode = 2; c.finishing = &finishing; c.finishTarget = 2; }
+        c1.setup("K2a", [new KStreamer(devA)], null);
+        c2.setup("K2b", [new KStreamer(devB)], null);
+        c1.spawnDeviceThreads(); c2.spawnDeviceThreads();
+        assert(waitUntil(() => atomicLoad(c1.threadList[0].nTick) > 0 && atomicLoad(c2.threadList[0].nTick) > 0));
+        auto left = shutdownControllers([cast(IController) c1, c2], 15.seconds);
+        assert(left.length == 0);
+        assert(atomicLoad(finishing) == 2);
+    }
+
+    // 例外で死んだスレッド（FINISH は書かれない）は終わったものとして扱い，待ち切らず，その装置も残さない
+    {
+        auto ctrl = new KController();
+        ctrl.mode = 3;
+        ctrl.setup("K4", [new KStreamer(devA), new KStreamer(devB)], null);
+        ctrl.spawnDeviceThreads();
+        assert(waitUntil(() => !(cast() ctrl.threadList[0]).getThread.isRunning));
+        assert(ctrl.threadList[0].state != IControllerThread.State.FINISH);
+        auto left = shutdownControllers([cast(IController) ctrl], 20.seconds);   // 死んだスレッドを待つなら，ここで 20 秒かかる
+        assert(left.length == 0);
+    }
+
+    // 終わらないスレッドの装置だけを集める（装置は重複しない）
+    {
+        auto ctrl = new KController();
+        ctrl.mode = 1;          // 先頭のスレッドは onRunTick から戻らない
+        ctrl.setup("K3", [new KStreamer(devA), new KStreamer(devB), new KStreamer(devA)], null);
+        ctrl.spawnDeviceThreads();
+        assert(waitUntil(() => atomicLoad(ctrl.threadList[0].inTick) && atomicLoad(ctrl.threadList[2].nTick) > 0));
+        auto left = shutdownControllers([cast(IController) ctrl], 3.seconds);    // 先頭は戻らないので，期限まで待つ
+        assert(left.length == 1 && left[0] is devA);     // devB のスレッドは，期限の間に終わっている
+        assert(waitUntil(() => ctrl.threadList[1].state == IControllerThread.State.FINISH && ctrl.threadList[2].state == IControllerThread.State.FINISH));
+        assert(!ctrl.allDeviceThreadsFinished());
+        atomicStore(ctrl.threadList[0].hold, false);
+        assert(waitUntil(() => ctrl.allDeviceThreadsFinished()));
+        assert(collectUnfinishedDevices([cast(IController) ctrl]).length == 0);
     }
 }
 

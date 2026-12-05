@@ -194,9 +194,13 @@ enum ulong maxMsgLen = 1UL << 34;
 /// 応答の送信が時間切れになったことを表す（rawWriteBuffer が投げる）
 class SendTimeoutError : Exception
 {
-    this(string file = __FILE__, ulong line = cast(ulong)__LINE__) pure nothrow @nogc @safe
+    /// 終了の合図が立っている間に，送れない時間が来たとき true
+    bool shuttingDown;
+
+    this(bool shuttingDown = false, string file = __FILE__, ulong line = cast(ulong)__LINE__) pure nothrow @nogc @safe
     {
-        super("Send to the client timed out", file, line);
+        super(shuttingDown ? "Send aborted: server is shutting down" : "Send to the client timed out", file, line);
+        this.shuttingDown = shuttingDown;
     }
 }
 
@@ -272,7 +276,8 @@ void eventIOLoop(C, Alloc)(
                     scope(exit) client.close();
                     tryCount = 0;   // 「続けて 10 回」失敗したら終わる，の意味にする（#25）
                     client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 1.seconds);
-                    client.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, sendTimeout);
+                    // 短い単位で送れない時間を合計し（rawWriteBufferUntil），終了の合図にも気づけるようにする
+                    client.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, sendTimeout < 1.seconds ? sendTimeout : 1.seconds);
                     console.writeln("Checking client...");
 
                     // クライアントのバージョンチェック
@@ -342,10 +347,12 @@ void eventIOLoop(C, Alloc)(
 
                             // 例外の理由を記録簿に残してから投げ直す．接続は今までどおり切る（#15 Q7）
                             try {
-                                dispatcher.dispatch(tag, msgbuf, (scope const(ubyte)[] buf){ client.rawWriteBuffer(buf); });
+                                dispatcher.dispatch(tag, msgbuf, (scope const(ubyte)[] buf){ client.rawWriteBufferUntil(buf, sendTimeout, stop_signal_called); });
                             } catch(Exception ex) {
-                                if(cast(SendTimeoutError) ex !is null)
-                                    errlog.reportf(errlog.ErrType.COMMAND_REJECTED, tag, "Send to the client timed out (no progress for %lld s)", cast(long) sendTimeout.total!"seconds");
+                                if(auto ste = cast(SendTimeoutError) ex) {
+                                    if(ste.shuttingDown) errlog.report(errlog.ErrType.COMMAND_REJECTED, tag, ste.msg);
+                                    else errlog.reportf(errlog.ErrType.COMMAND_REJECTED, tag, "Send to the client timed out (no progress for %lld s)", cast(long) sendTimeout.total!"seconds");
+                                }
                                 else
                                     errlog.report(errlog.ErrType.COMMAND_REJECTED, tag, ex.msg);
                                 throw ex;
@@ -799,6 +806,34 @@ size_t rawWriteBuffer(Socket sock, scope const(void)[] buffer)
 }
 
 
+/// rawWriteBuffer の，進まない時間を自分で合計する版．ソケットの SNDTIMEO は短く（1 秒以下）しておく．
+/// 進まない時間の合計が limit になるか，終了の合図が立っているときに 1 回でも進まなければ SendTimeoutError
+size_t rawWriteBufferUntil(Socket sock, scope const(void)[] buffer, Duration limit, ref shared bool stop)
+{
+    import core.stdc.errno : errno, EINTR;
+    size_t tot = 0;
+    Duration idle;
+    while(buffer.length != 0) {
+        immutable t0 = MonoTime.currTime;
+        immutable size = sock.send(buffer);
+        // EINTR（シグナルで send が戻った）も，進まなかった時間として数える
+        if(size == Socket.ERROR && (wouldHaveBlocked() || errno == EINTR)) {
+            idle += MonoTime.currTime - t0;
+            if(atomicLoad(stop)) throw new SendTimeoutError(true);
+            if(idle >= limit) throw new SendTimeoutError();
+            continue;
+        }
+        enforce(size != Socket.ERROR, "Error on rawWriteBuffer");
+        idle = Duration.zero;
+
+        tot += size;
+        if(size == 0) return tot;
+        buffer = buffer[size .. $];
+    }
+    return tot;
+}
+
+
 Nullable!T rawReadValue(T)(Socket sock)
 if(!hasIndirections!T)
 {
@@ -1072,6 +1107,26 @@ unittest // 送信の時間切れ（短くしてある）：読まないクラ�
     }
     assert(got < BigWriteController.total);
     srv.assertCommandArrives(8089);
+}
+
+
+unittest // 終了の合図が立つと，読まないクライアントへの送信は 1 単位で抜け，記録が残る（#22）
+{
+    ErrTestServer srv;       // sendTimeout は既定の 60 秒のまま
+    srv.start(8091, ifaceVersion);
+    scope(exit) srv.stopAndJoin();
+
+    errlog.resetForTest();
+    srv.send("BIG", [cast(ubyte)1]);
+    Thread.sleep(500.msecs);        // サーバが送信の途中で詰まるのを待つ
+    atomicStore(srv.stop, true);
+    immutable t0 = MonoTime.currTime;
+    foreach(i; 0 .. 200) {
+        if(errlog.testCount(ErrType.COMMAND_REJECTED, "BIG", "Send aborted: server is shutting down") == 1) break;
+        Thread.sleep(100.msecs);
+    }
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "BIG", "Send aborted: server is shutting down") == 1);
+    assert(MonoTime.currTime - t0 < 30.seconds);     // 60 秒の時間切れではない
 }
 
 

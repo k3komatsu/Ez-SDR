@@ -60,7 +60,8 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
     override
     void onFinish()
     {
-        if(isStreaming) {
+        // 一時停止中は onPause が止めている（kill で起きた場合に，もう一度止めない）
+        if(isStreaming && state != State.PAUSE) {
             foreach(StreamerType e; this.streamers)
                 e.stopLoopTransmit(null);
         }
@@ -306,6 +307,49 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
     }
 }
 
+
+
+// 一時停止中に kill しても，送信を止める操作は 1 回だけ（onPause の分．onFinish は止めない）（#22）
+unittest
+{
+    import std;
+    alias C = Complex!float;
+
+    class CountTx : ILoopTransmitter!C
+    {
+        shared size_t nStart, nStop;
+        string nameImpl() shared const @nogc { return "CountTx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void setLoopTransmitSignal(scope const C[][] signal, scope const(ubyte)[] q) @nogc {}
+        void startLoopTransmit(scope const(ubyte)[] q) @nogc { atomicOp!"+="(nStart, 1); }
+        void stopLoopTransmit(scope const(ubyte)[] q) @nogc { atomicOp!"+="(nStop, 1); }
+        void performLoopTransmit(scope const(ubyte)[] q) @nogc { Thread.sleep(1.msecs); }
+    }
+
+    static void waitFor(scope bool delegate() cond)
+    {
+        immutable deadline = MonoTime.currTime + 20.seconds;
+        while(!cond()) { assert(MonoTime.currTime < deadline); Thread.sleep(100.usecs); }
+    }
+
+    auto ctrl = new CyclicTXController!C();
+    auto tx = new CountTx();
+    ctrl.setup("T22TxPause", [cast(IStreamer) tx], null);
+    ctrl.spawnDeviceThreads();
+    ubyte[8] z;
+    size_t[] len = [1];
+    C[] sig = [C(1, 1)];
+    ctrl.processMessage(z ~ [cast(ubyte)0b0010000] ~ cast(ubyte[]) len ~ cast(ubyte[]) sig, (scope const(ubyte)[] buf){});
+    ctrl.processMessage(z ~ [cast(ubyte)0b00010001], (scope const(ubyte)[] buf){});
+    waitFor(() => atomicLoad(tx.nStart) == 1);
+    ctrl.pauseDeviceThreads();
+    waitFor(() => atomicLoad(tx.nStop) == 1 && ctrl.threadList[0].state == IControllerThread.State.PAUSE);
+    ctrl.killDeviceThreads();
+    waitFor(() => ctrl.allDeviceThreadsFinished());
+    assert(atomicLoad(tx.nStop) == 1);
+}
 
 
 unittest

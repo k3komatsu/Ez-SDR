@@ -49,19 +49,17 @@ import dispatcher;
 import multithread;
 import scope_guard;
 import settingfile;
+import stopflag;
+import errlog;
 
 import std.experimental.allocator;
 
 import lock_free.rwqueue;
 
 
-shared bool stop_signal_called = false;
-
+// async-signal-safe なことだけをする（printf や fflush は呼ばない）．表示は通常の経路で一度だけ出す
 extern(C) void handleSigint(int sig) nothrow @nogc {
-    import core.stdc.signal : signal, SIGINT;
-    import core.stdc.stdio : printf, fflush, stdout;
-    printf("\nSIGINT received. Stopping the server...\n");
-    fflush(stdout);
+    atomicStore(stop_signal_number, sig);
     atomicStore(stop_signal_called, true);
 }
 
@@ -147,6 +145,10 @@ void run(string[] args)
 }
 
 
+/// 終了の処理で，スレッドの FINISH を待つ期限．MultiUSRP の recv と send が戻るまでの最長（10 秒）より長くとる
+enum threadFinishLimit = 15.seconds;
+
+
 void mainImpl(C)(JSONValue[string] settings)
 {
     // コントローラの setup が alignSize の検査に使うので，その前に入れる（#21）
@@ -171,9 +173,12 @@ void mainImpl(C)(JSONValue[string] settings)
         devs[tag] = cast(shared)newdev;
         std.stdio.stdout.flush();
     }
+    shared(IDevice)[] keepDevices;   // 後片付けで，スレッドが終わらなかった装置を入れる
     scope(exit) {
-        foreach(tag, dev; devs)
+        foreach(tag, dev; devs) {
+            if(keepDevices.canFind!(d => d is dev.get)) continue;
             (cast()dev.get).destruct();
+        }
 
         devs = null;
     }
@@ -202,8 +207,9 @@ void mainImpl(C)(JSONValue[string] settings)
     {
         import core.stdc.signal;
 
-        // SIGINTハンドラを登録
+        // SIGINT と SIGTERM（docker stop）のハンドラを登録
         signal(SIGINT, &handleSigint);
+        signal(SIGTERM, &handleSigint);
         writeln("Press Ctrl + C to stop the Ez-SDR server...");
     }
 
@@ -233,14 +239,27 @@ void mainImpl(C)(JSONValue[string] settings)
 
     foreach(tag, ctrl; ctrls) ctrl.spawnDeviceThreads();
     scope(exit){
-        foreach(tag, ctrl; ctrls)
-            ctrl.killDeviceThreads(10.seconds);
+        IController[] ctrlList;
+        foreach(tag, ctrl; ctrls) ctrlList ~= ctrl;
+        writef("Waiting for all device threads to finish...");
+        keepDevices = shutdownControllers(ctrlList, threadFinishLimit);
+        writeln(" done.");
+
+        // 期限までに終わらなかったスレッドが使っている装置は，破棄しない（使用中の装置を壊さない）
+        foreach(d; keepDevices) {
+            auto msg = format("device thread did not finish within %s s; device '%s' is not destructed", threadFinishLimit.total!"seconds", d.name);
+            errlog.report(errlog.ErrType.DEVICE_ERROR, "shutdown", msg);
+            writeln("[EzSDR] ", msg);
+        }
+        stdout.flush();
 
         ctrls = null;
     }
 
     // run TCP/IP loop
     event_dg();
+    if(immutable sig = atomicLoad(stop_signal_number))
+        writefln("%s received. Stopping the server...", sig == 15 ? "SIGTERM" : "SIGINT");
     writefln("TCP/IP loop has ended.");
     writefln("Waiting for all threads to finish...");
     atomicStore(stop_signal_called, true);
