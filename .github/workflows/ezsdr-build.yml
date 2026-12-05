@@ -20,24 +20,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # runtimeはそのUHDイメージのUbuntuバージョンに合わせる
-        # (ldd由来のglibc等をそのまま使うため、ずれると起動しない)
         # ldcは26.04ではlibxml2.so.2が無く1.40以前が動かないため1.41.0を使う
         include:
           - uhd: "4.7"
-            runtime: ubuntu:24.04
             ldc: "1.39.0"
           - uhd: "4.8"
-            runtime: ubuntu:24.04
             ldc: "1.39.0"
           - uhd: "4.9"
-            runtime: ubuntu:24.04
             ldc: "1.39.0"
           - uhd: "4.10"
-            runtime: ubuntu:26.04
             ldc: "1.41.0"
           - uhd: "4.11"
-            runtime: ubuntu:26.04
             ldc: "1.41.0"
 
     steps:
@@ -74,7 +67,6 @@ jobs:
           push: true
           build-args: |
             UHD_VERSION=v${{ matrix.uhd }}
-            RUNTIME_IMAGE=${{ matrix.runtime }}
             LDC_VERSION=${{ matrix.ldc }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/ezsdr:uhd${{ matrix.uhd }}

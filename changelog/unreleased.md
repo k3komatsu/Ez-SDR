@@ -20,6 +20,7 @@
 * `CyclicRX`の受信結果の取得が，受信が始まっていない，装置からサンプルが届かない，などのときに永久に待ってサーバが止まる不具合を修正．今は，すぐ，または60秒で諦めて長さ0の結果を返す．Pythonクライアントの`receiveResponseOnly`の`assert`は`RuntimeError`にした（#16）
 * Pythonクライアントと使用例の不具合を修正（#29）．`test_jupyter_TX1_RX1.ipynb`の`dtype=`，`onTime`の負の時刻，`sigdatafmt.compress`の全部0の信号，`docs/v3.md`の生のソケットの例とバイト列の説明．使えなかった`SimpleClientWithTimeSeriesPlot`などを削除
 * サーバの終わらせ方を修正（#22，#38）．`docker stop`（SIGTERM）でも終了の処理が走る．一時停止中・起動前のスレッドも止まる．終わらないスレッドの装置は破棄しない
+* 配布イメージの土台をUbuntuからbusyboxにして小さくした（UHD 4.7で173MB→52MB，4.11で256MB→92MB）．`bash`と`apt`は無くなった（#39）
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
 
 ## Pythonクライアントと使用例の修正（#29）
@@ -247,6 +248,22 @@ TCPのバイト列，命令，設定JSONは変わりません．
 * デバイススレッドはdaemonにしました．期限（15秒）までに終わらないスレッドがあっても，プロセスは終了します．
 * `docker stop`は既定で10秒しか待たないので，`docker stop -t 40`を勧めます（`docs/v3.md`）．
 * 実機では未確認です（Replayの送信中に`docker stop`して止まることの確認が残っています）．
+
+## 配布イメージの土台をbusyboxに（#39）
+
+配布イメージ（`ghcr.io/k3komatsu/ezsdr`）の土台を，Ubuntuから`busybox:1.37-musl`に替えました．Ez-SDRが使う共有ライブラリ（libcを含む）は今までどおり`/bundle`に入れ，glibcのローダはビルダー段のものを`/lib64`に置きます．`/bundle`のライブラリとezsdrは，シンボルを落として小さくしています．イメージの大きさは次のとおりです．
+
+| UHD | 以前 | 今回 |
+|---|---|---|
+| 4.7 | 173MB | 52.4MB |
+| 4.8 | 173MB | 52.6MB |
+| 4.9 | 174MB | 53.1MB |
+| 4.10 | 218MB | 57.7MB |
+| 4.11 | 256MB | 92.2MB |
+
+* `docker run`の使い方（`cat settings.json | docker run -i --rm --init --net=host <image>`，`--port`などの引数）は変わりません．
+* イメージに`bash`と`apt`は無くなりました．このイメージを`FROM`にして`apt-get`する使い方はできません．中に入るときは`docker run -it --rm --entrypoint sh <image>`を使います．
+* `/exported`に配るのは`ezsdr.py`と`sigdatafmt.py`だけになりました．以前は`test_*.py`も入っていました．
 
 ## ブランチ`work/err-uhd`（未取り込み．実機で未確認）
 

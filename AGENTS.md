@@ -46,10 +46,10 @@ Ez-SDR は複数の SDR を管理する実験用ランタイムで、系統が�
 - 作業用マシンには dub と LDC が入っていない。ビルドとテストは Docker で行う。
   ```sh
   docker build -f docker/v3_prebuild/Dockerfile \
-    --build-arg UHD_VERSION=v4.7 --build-arg RUNTIME_IMAGE=ubuntu:24.04 --build-arg LDC_VERSION=1.39.0 .
+    --build-arg UHD_VERSION=v4.7 --build-arg LDC_VERSION=1.39.0 .
   ```
   ビルダー段の中で `dub test` と `dub build --build=release` が走る。どちらかが失敗すると、イメージのビルドも失敗する。
-- `UHD_VERSION`、`RUNTIME_IMAGE`、`LDC_VERSION` の組み合わせは `.github/workflows/ezsdr-build.yml` の matrix に従う。ランタイム段の Ubuntu は UHD イメージの Ubuntu と揃える（`ldd` で集めた共有ライブラリをそのまま使うため）。UHD 4.10 以降は Ubuntu 26.04 と LDC 1.41.0 を使う。
+- `UHD_VERSION`、`LDC_VERSION` の組み合わせは `.github/workflows/ezsdr-build.yml` の matrix に従う。ランタイム段は busybox で、libc を含む共有ライブラリを `/bundle` に、glibc のローダをビルダー段から `/lib64` に入れるので、Ubuntu の版に縛られない。UHD 4.10 以降は LDC 1.41.0 を使う（UHD イメージは Ubuntu 26.04）。
 - UHD、Ubuntu、LDC の組み合わせに関わる変更は、matrix のすべての組み合わせでビルドが通ることを確かめてから報告する。確かめていない組み合わせがあれば、そのことを報告に書く。
 - テストは D の `unittest` ブロックだけである。ハードウェアが必要な挙動は自動テストで確かめられないため、何を確かめていないかを報告に書く。
 - ルートにある `*.o`、`ezsdr`、`ezsdr-test-library` はローカルのビルド成果物で、`.gitignore` の対象である。`git add -A` や `git add .` を使うときは、これらが入らないことを確かめる。

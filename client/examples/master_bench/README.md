@@ -34,10 +34,10 @@ master の最新から、X310に書き込まれているFPGA imageに合うUHD�
 ```sh
 # masterのリポジトリのルートで
 docker build -f docker/v3_prebuild/Dockerfile \
-  --build-arg UHD_VERSION=v4.11 --build-arg RUNTIME_IMAGE=ubuntu:26.04 --build-arg LDC_VERSION=1.41.0 \
+  --build-arg UHD_VERSION=v4.11 --build-arg LDC_VERSION=1.41.0 \
   --label ezsdr.commit=$(git rev-parse --short HEAD) \
   -t ezsdr-master:uhd4.11 .
-# UHD 4.7〜4.9 なら RUNTIME_IMAGE=ubuntu:24.04 LDC_VERSION=1.39.0
+# UHD 4.7〜4.9 なら LDC_VERSION=1.39.0
 
 # 構成ごとに設定ファイルを選んで起動し、ログを残す
 cd client/examples/master_bench && mkdir -p results

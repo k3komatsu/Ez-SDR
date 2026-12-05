@@ -1,6 +1,4 @@
 ARG UHD_VERSION=v4.7
-# ランタイム段のベースは、UHDイメージのUbuntuバージョンに合わせること
-ARG RUNTIME_IMAGE=ubuntu:24.04
 FROM ghcr.io/k3komatsu/uhd:${UHD_VERSION} AS builder
 # LDC 1.40以前はlibxml2.so.2を要求し、Ubuntu 26.04(UHD v4.10以降)では起動できない
 ARG LDC_VERSION=1.39.0
@@ -92,15 +90,29 @@ RUN <<'EOF'
     # ezsdrが必要とする共有ライブラリを再帰的に集める。
     # UHDのバージョンによってUbuntu・Boost・Pythonのバージョンが変わり、
     # ライブラリ名も変わる(例: 26.04ではlibboost_systemが消えlibpythonは3.14)ため直書きしない。
+    # 見つからないライブラリがあれば止める(busyboxの土台には代わりが無く、起動して初めて落ちるため)
+    if ldd /usr/bin/ezsdr | grep 'not found'; then exit 1; fi
     ldd /usr/bin/ezsdr | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u | while read -r lib; do
         cp -L -r --parents "$lib" /bundle
     done
+    # ELFだけstripして小さくする(ELFでないファイルには触れない)
+    find /bundle -type f \( -name '*.so*' -o -path '*/usr/bin/ezsdr' \) | while read -r f; do
+        if [ "$(head -c4 "$f" | tail -c3)" = "ELF" ]; then
+            strip --strip-unneeded "$f"
+        fi
+    done
+    # ezsdrのPT_INTERPが指すローダの実体(/lib64のものはシンボリックリンク)
+    cp -L /lib64/ld-linux-x86-64.so.2 /ld.so
 EOF
 
-RUN cp /work/client/*.py /bundle
+RUN cp /work/client/ezsdr.py /work/client/sigdatafmt.py /bundle
 
-FROM ${RUNTIME_IMAGE}
+# ランタイム段はbusyboxにして小さくする(bashとaptは無い)。
+# libcを含む共有ライブラリは/bundleに入っているので、UHDイメージとUbuntuのバージョンを揃える必要は無い。
+# glibcのローダはbusyboxに無いので、ezsdrのPT_INTERPが指す場所に置く
+FROM busybox:1.37-musl
 COPY --from=builder /bundle /bundle
+COPY --from=builder /ld.so /lib64/ld-linux-x86-64.so.2
 COPY docker/v3_prebuild/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 # COPY --from=0 /opt/bladeRF /opt/bladeRF
