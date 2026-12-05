@@ -509,6 +509,17 @@ unittest
         override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter) {}
     }
 
+    // 別スレッドの処理を待つ．固定の 1 ms では，負荷が高いと間に合わずに落ちることがあった
+    static bool waitUntil(scope bool delegate() cond)
+    {
+        immutable deadline = MonoTime.currTime + 10.seconds;
+        while(!cond()) {
+            if(MonoTime.currTime > deadline) return false;
+            Thread.sleep(100.usecs);
+        }
+        return true;
+    }
+
     shared dev = cast(shared) new TestDevice();
     auto ctrl = new TestController();
     auto testStreamer = new TestStreamer(dev);
@@ -519,17 +530,11 @@ unittest
     assert(ctrl.threadList.length == 2);
     assert(ctrl.threadList[0].hasDevice(dev));
     assert(!ctrl.threadList[1].hasDevice(dev));
-    Thread.sleep(1.msecs);
-    assert(ctrl.threadList[0].state == IControllerThread.State.RUN);
-    assert(ctrl.threadList[1].state == IControllerThread.State.RUN);
+    assert(waitUntil(() => ctrl.threadList[0].state == IControllerThread.State.RUN && ctrl.threadList[1].state == IControllerThread.State.RUN));
     ctrl.pauseDeviceThreads();
-    Thread.sleep(1.msecs);
-    assert(ctrl.threadList[0].state == IControllerThread.State.PAUSE);
-    assert(ctrl.threadList[1].state == IControllerThread.State.PAUSE);
+    assert(waitUntil(() => ctrl.threadList[0].state == IControllerThread.State.PAUSE && ctrl.threadList[1].state == IControllerThread.State.PAUSE));
     ctrl.resumeDeviceThreads();
-    Thread.sleep(1.msecs);
-    assert(ctrl.threadList[0].state == IControllerThread.State.RUN);
-    assert(ctrl.threadList[1].state == IControllerThread.State.RUN);
+    assert(waitUntil(() => ctrl.threadList[0].state == IControllerThread.State.RUN && ctrl.threadList[1].state == IControllerThread.State.RUN));
 
     bool executed = false;
     ctrl.applyToDeviceSync(dev, (){
@@ -538,8 +543,7 @@ unittest
         executed = true;
     });
     assert(executed);
-    Thread.sleep(1.msecs);
-    assert(ctrl.threadList[0].state == IControllerThread.State.RUN);
+    assert(waitUntil(() => ctrl.threadList[0].state == IControllerThread.State.RUN));
 
     executed = false;
     auto thread0 = ctrl.threadList[0];
@@ -547,8 +551,7 @@ unittest
         assert(thread0.state == IControllerThread.State.RUN);
         executed = true;
     });
-    Thread.sleep(1.msecs);
-    assert(executed);
+    assert(waitUntil(() => executed));
 
     assert(thread0.countCallSync == 0);
     thread0.invoke(function(TestThread t) @nogc {
@@ -556,15 +559,13 @@ unittest
         // 他のスレッドから呼び出せないのでinvokeの中で呼び出す
         t.callSync();
     });
-    Thread.sleep(1.msecs);
-    assert(thread0.countCallSync == 1);
+    assert(waitUntil(() => thread0.countCallSync == 1));
 
     thread0.invoke(function(TestThread t, size_t num) @nogc {
         foreach(i; 0 .. num)
             t.callSync();
     }, 10);
-    Thread.sleep(1.msecs);
-    assert(thread0.countCallSync == 11);
+    assert(waitUntil(() => thread0.countCallSync == 11));
 
     // syncDeviceThreads: 遅いタスクの完了を待つ／上限で戻る／一時停止中でも上限で戻る
     {
@@ -623,9 +624,7 @@ unittest
     }
 
     ctrl.killDeviceThreads();
-    Thread.sleep(1.msecs);
-    assert(ctrl.threadList[0].state == IControllerThread.State.FINISH);
-    assert(ctrl.threadList[1].state == IControllerThread.State.FINISH);
+    assert(waitUntil(() => ctrl.threadList[0].state == IControllerThread.State.FINISH && ctrl.threadList[1].state == IControllerThread.State.FINISH));
 
     // 終了したスレッドに積んだタスクは実行されない：同期は止まらず，上限で戻る（reached）
     {
