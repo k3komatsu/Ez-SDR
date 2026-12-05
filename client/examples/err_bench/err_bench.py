@@ -6,6 +6,7 @@
   python3 err_bench.py e6                    # MultiUSRP で受信中に stop を繰り返す（#17 の捨て読み）．cfg_multiusrp_2ch_fc64.json
   python3 err_bench.py e3                    # 奇数サンプルの信号を TX Replay へ（送信の確認を求める）
   python3 err_bench.py e4 [--dev USRP0]      # 壊れた JSON の setParam
+  python3 err_bench.py e9 [--late] [--block N] [--seconds S] [--full-time]   # default 送信の非同期の通知（送信の確認を求める）
 
 どれも，サーバの記録簿を since=0 で全部読んで表示する（自動の確認が先に読んでいても全部見える）．
 """
@@ -256,9 +257,35 @@ def e4(client, args):
     show(client, {"DEVICE_EXCEPTION"})
 
 
+def e9(client, args):
+    """default 送信の非同期の通知．送信している最中に記録されたことを確かめてから止める"""
+    confirm(args)
+    want = "TX_TIME_ERROR" if args.late else "TX_UNDERFLOW"
+    tx = ezsdr.CyclicTransmitter(client, args.tx)
+    tx.stopTransmitLoop()
+    base = last_seq(client)
+    tx.setTransmitSignal([(0.3 * np.exp(1j * np.arange(args.block))).astype(np.complex64)])
+    tx.startTransmitLoop(ezsdr.onTime(0.001) if args.late else b"")   # late：過去の時刻（装置の時刻は 0.001 秒より先）
+    t0 = time.time()
+    def fetch():
+        return [r for r in client.fetchErrors(since=0) if r.seq > base and r.type == want]
+    if args.full_time:
+        time.sleep(args.seconds)   # 途中で読むと既読になり，256 件のリングを超えて消えて count の合計が少なく出る
+        seen = fetch()
+    else:
+        seen = []
+        while time.time() - t0 < args.seconds and not seen:
+            time.sleep(0.2)
+            seen = fetch()
+    print(f"送信中（{time.time() - t0:.1f} 秒）に {want} が記録された: {bool(seen)}")
+    tx.stopTransmitLoop()
+    recs = show(client, {"TX_UNDERFLOW", "TX_SEQ_ERROR", "TX_TIME_ERROR", "DEVICE_ERROR", "DEVICE_EXCEPTION"}, after=base)
+    print(f"TX_UNDERFLOW の count の合計 {sum(r.count for r in recs if r.type == 'TX_UNDERFLOW')}（E9c：サーバのログの U の数と，master のイメージの結果と比べる）")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("test", choices=["e1", "e2", "e3", "e4", "e6"])
+    ap.add_argument("test", choices=["e1", "e2", "e3", "e4", "e6", "e9"])
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8888)
     ap.add_argument("--dev", default="USRP0")
@@ -269,6 +296,9 @@ def main():
     ap.add_argument("--stop", action="store_true", help="e2：late の後，t1 を待つ間に stop し，時刻なしで start し直す（E2e）")
     ap.add_argument("--log", default=None, help="e2 --stop：サーバの出力を tee したファイル（再予約と，stop の後のサンプルの確認に使う）")
     ap.add_argument("--reps", type=int, default=8, help="e6：stop を繰り返す回数（1回あたり約3.5秒）")
+    ap.add_argument("--late", action="store_true", help="e9：過去の時刻で送信を始める（TX_TIME_ERROR）")
+    ap.add_argument("--block", type=int, default=256, help="e9：送信する信号の長さ（サンプル）")
+    ap.add_argument("--full-time", action="store_true", help="e9：記録されても --seconds の間は送り続ける（E9c）")
     ap.add_argument("--yes", action="store_true", help="送信の確認を省く")
     args = ap.parse_args()
     # raise にすると，コマンドの中で EzSDRError になる（e3，e4）．e1，e2 は警告のまま（"ignore" だと fetchErrors も空になる）

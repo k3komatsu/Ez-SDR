@@ -10,6 +10,7 @@
 #include "addinfo.hpp"
 #include "../string.hpp"
 #include "../asynctaskpool.hpp"
+#include "../txasync.hpp"
 #include "../spinlock.hpp"
 #include "../ezsdr_enums.hpp"
 #include "../errlog.hpp"
@@ -57,6 +58,9 @@ struct TxStreamer
     bool has_time_spec;
     uhd::time_spec_t time_spec;
     uhd::tx_metadata_t md;
+    std::string asyncSource;   // 通知の出どころ．待ち行列が装置で共有なら装置単位（例：USRP0:TX），RFNoC の装置ならストリーマー名
+    bool asyncShared = true;   // 通知の待ち行列を装置の全 TX ストリーマーが共有する（RFNoC でない装置）
+    ezsdr::TxAsyncPoller asyncPoller;
 };
 
 
@@ -405,6 +409,11 @@ TxStreamerHandler getTxStreamer(char const* name, DeviceHandler handler, uint in
     TxStreamer* txstreamer = new TxStreamer;
     txstreamer->dev = dev;
     txstreamer->name = name;
+    // RFNoC の装置（X3xx など）は rfnoc_graph の property tree に /blocks がある．UHD 4.7〜4.11 の multi_usrp_rfnoc は
+    // ストリーマーごとに待ち行列を持つ．判定できなければ，共有する前提（装置単位）に倒す．
+    try { txstreamer->asyncShared = !dev->usrp->get_tree()->exists("/blocks"); } catch(...) {}
+    txstreamer->asyncSource = txstreamer->asyncShared
+        ? std::string(txstreamer->name, 0, txstreamer->name.find(':')) + ":TX" : txstreamer->name;
 
     std::vector<size_t> channels = streamer_settings["channels"].get<std::vector<size_t>>();
 
@@ -654,6 +663,7 @@ void endBurstTransmitImplUnsafe(TxStreamerHandler handler)
     streamer->md.end_of_burst = true;
     streamer->streamer->send(streamer->buffptrs, 0, streamer->md);
     streamer->md.end_of_burst = false;
+    ezsdr::drainTxAsync(*streamer->streamer, streamer->asyncSource.c_str(), streamer->asyncPoller, true, streamer->asyncShared);
 }
 
 
@@ -671,6 +681,7 @@ uint64_t burstTransmitImplUnsafe(TxStreamerHandler handler, void const* const* s
     } else {
         num = streamer->streamer->send(streamer->buffptrs, num_samples, streamer->md, 10.0);
     }
+    ezsdr::drainTxAsync(*streamer->streamer, streamer->asyncSource.c_str(), streamer->asyncPoller, false, streamer->asyncShared);
 
     if(num > 0) {
         streamer->md.has_time_spec = false;

@@ -208,10 +208,10 @@ PCとUSRPの間の帯域（10 GbEで約1.25 GB/s）を超えるサンプリン�
 | `DEVICE_EXCEPTION` | UHDの例外などをサーバが止めたとき（`setParam`，`getParam`，PPSによる時刻合わせ，`default`の送受信，時刻の設定など）．サーバは落ちず，その操作だけが失敗します |
 | `TX_SIGNAL_REJECTED` | `UHD_RFNoC`のReplay送信で信号が断られた，またはDRAMへの書き込みに失敗した |
 | `TX_SEND_FAILED` | `default`の送信で`send`が0サンプルを返した |
-| `TX_UNDERFLOW`，`TX_SEQ_ERROR`，`TX_TIME_ERROR` | `UHD_RFNoC`のReplay送信の非同期の通知（`default`の送信では読んでいません） |
+| `TX_UNDERFLOW`，`TX_SEQ_ERROR`，`TX_TIME_ERROR` | `UHD_RFNoC`のReplay送信の非同期の通知，および`UHD_RFNoC`と`MultiUSRP`の`default`送信の非同期の通知（待たずに，前に読んでから10 ms以上たったときと，burstの終わりに読みます．通知は最大10 ms程度遅れて記録されます．1回に読むのは1024件までで，最後に読んだあとの通知は次に読むときまで記録されません）．出どころは，RFNoCの装置ではストリーマー名です．RFNoCでない`MultiUSRP`の装置（B2xxなど）は，待ち行列を装置の全TXストリーマーが共有するので，出どころが装置単位の`USRP0:TX`で，文面に`(channel N)`（装置のチャネル番号）が付きます |
 | `RX_OVERFLOW` | `default`の受信でoverflowが起きた．連続して起きたときは1件にまとめ，件数を増やします |
 | `RX_LATE_COMMAND` | 受信の開始時刻に間に合わなかったが，格子の上の別の時刻から受信が始まった（始まったときに1件）．または，5回予約し直しても始まらない，予約し直せない構成だった，予約し直す処理が失敗したために受信を止めた（受信要求には長さ0の結果を返す）．どちらも出どころはコントローラ名．下記「受信の開始に間に合わなかったとき」 |
-| `DEVICE_ERROR` | `UHD_RFNoC`のReplay送信で，想定外の非同期の送信イベントが届いた |
+| `DEVICE_ERROR` | `UHD_RFNoC`のReplay送信，および`default`送信で，想定外の非同期の送信イベントが届いた（`default`送信の文面は`unexpected asynchronous transmit event`） |
 | `RX_ERROR` | 上記以外の受信エラー（timeoutは記録しません） |
 | `CAPTURE_FAILED` | `UHD_RFNoC`のReplay受信で，録音や読み出しに失敗した，または要求（サンプル数，alignSize）が断られた．理由はメッセージに入り，出どころはストリーマー名です |
 | `COMMAND_REJECTED` | デバイスが対応していない問い合わせ（`query`）を受けた．応答は返りません |

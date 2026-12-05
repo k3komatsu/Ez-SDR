@@ -19,6 +19,7 @@
 
 #include "../string.hpp"
 #include "../asynctaskpool.hpp"
+#include "../txasync.hpp"
 #include "../spinlock.hpp"
 #include "../ezsdr_enums.hpp"
 #include "../errlog.hpp"
@@ -463,6 +464,7 @@ struct TxDefaultStreamer : Streamer
     bool has_time_spec;
     uhd::time_spec_t time_spec;
     uhd::tx_metadata_t md;
+    ezsdr::TxAsyncPoller asyncPoller;
 
 
     void beginBurstTransmit(uint8_t const* optArgs, uint64_t optArgsLength)
@@ -490,6 +492,7 @@ struct TxDefaultStreamer : Streamer
         this->md.end_of_burst = true;
         this->streamer->send(this->buffptrs, 0, this->md);
         this->md.end_of_burst = false;
+        ezsdr::drainTxAsync(*this->streamer, this->name.c_str(), this->asyncPoller, true, false);
     }
 
 
@@ -505,6 +508,7 @@ struct TxDefaultStreamer : Streamer
         } else {
             num = this->streamer->send(this->buffptrs, num_samples, this->md, 10.0);
         }
+        ezsdr::drainTxAsync(*this->streamer, this->name.c_str(), this->asyncPoller, false, false);
 
         if(num > 0) {
             this->md.has_time_spec = false;

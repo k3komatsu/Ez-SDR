@@ -451,3 +451,35 @@ unittest // report from raw POSIX threads (not registered with druntime) while a
     assert(overlapReads >= 1);
     foreach(i; 0 .. nT) assert(got[i] == rawPer);
 }
+
+// default 送信の非同期の通知の event code → 種類と文面（cpp/txasync.hpp）．値は UHD 4.7〜4.11 の event_code_t
+version(unittest) private extern(C) uint ezsdrClassifyTxAsyncEvent(int ev, const(char)** msg) nothrow;
+
+unittest // TX の非同期の通知の対応
+{
+    import core.stdc.string : strcmp;
+    static void check(int ev, uint type, const(char)* text)
+    {
+        const(char)* m;
+        assert(ezsdrClassifyTxAsyncEvent(ev, &m) == type);
+        assert(type == 0 || strcmp(m, text) == 0);
+    }
+    check(0x0, 0, null);                  // EVENT_CODE_OK（4.9 以降）
+    check(0x1, 0, null);                  // BURST_ACK
+    check(0x2, ErrType.TX_UNDERFLOW, "underflow (an internal send buffer has emptied)");
+    check(0x10, ErrType.TX_UNDERFLOW, "underflow (an internal send buffer has emptied)");   // UNDERFLOW_IN_PACKET
+    check(0x4, ErrType.TX_SEQ_ERROR, "sequence error (packet loss between host and device)");
+    check(0x20, ErrType.TX_SEQ_ERROR, "sequence error (packet loss between host and device)");  // SEQ_ERROR_IN_BURST
+    check(0x8, ErrType.TX_TIME_ERROR, "time error (a packet had a time that was late)");
+    check(0x40, ErrType.DEVICE_ERROR, "unexpected asynchronous transmit event");     // USER_PAYLOAD
+}
+
+version(unittest) private extern(C) void ezsdrFormatTxAsyncMessage(char* buf, size_t n, const(char)* msg, size_t channel) nothrow;
+
+unittest // MultiUSRP の文面にはチャネル番号が入る
+{
+    import core.stdc.string : strcmp;
+    char[128] b;
+    ezsdrFormatTxAsyncMessage(b.ptr, b.length, "underflow (x)", 1);
+    assert(strcmp(b.ptr, "underflow (x) (channel 1)") == 0);
+}
