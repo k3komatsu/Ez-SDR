@@ -122,7 +122,7 @@ Claude Code で作業する場合だけ適用する。Codex など他のエー�
    - メインセッションは実装の指示書を書く。中身は、決まった設計、触るファイル、変えてはいけない挙動、テストである。
    - 実装役は、`dub test` を全 UHD の組（§3）で通してから報告する。コミットはしない。
 2. **独立したレビュー：** 実装を見ていないレビュー役に、読むだけでレビューさせる。
-   - レビュー役は、Opus のサブエージェント（`general-purpose`、`model: opus`）か、別系統の Sol（`codex exec -m gpt-6.2-sol -c model_reasoning_effort=high -s read-only -C <checkout> -o <review file> "<prompt>" < /dev/null`。effort は必ず `high` を指定する（codex の既定は `max` で高い）。標準入力を閉じないと、入力を待って止まる）である。
+   - レビュー役は、Opus のサブエージェント（`general-purpose`、`model: opus`）か、別系統の Sol（`codex exec -m gpt-6.2-sol -c model_reasoning_effort=high -s read-only -C <checkout> -o <review file> "<prompt>" < /dev/null`。effort は必ず `high` を指定する（codex の既定は `max` で高い）。標準入力を閉じないと、入力を待って止まる。ログが利用上限（`You've hit your usage limit`）で終わったら、同じコマンドを `CODEX_HOME=~/.codex-2` を付けて起動し直す。2 つ目のアカウントである。2026-12-05、オーナー決定）である。
    - 並行性、時刻、ハードウェアとの境界に関わる変更では Sol を優先する。同じ系統のモデルは同じ見落としをしやすいからである。
    - レビュー役には、仕様とコードを渡し、メインセッションの結論は渡さない。
    - 差分を読む前に、失敗する場面を自分で書き出させる。
