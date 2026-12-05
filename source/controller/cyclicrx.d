@@ -16,6 +16,7 @@ import multithread;
 import utils;
 import types;
 import errlog;
+import settingfile : ConfigError;
 
 
 // 完了の待ち行列の長さ．受信結果の取得の最小数はこれを超えられない
@@ -50,23 +51,23 @@ size_t defaultRxMemoryLimit()
 // 設定 JSON のトップレベルの "maxReceiveBytes"（バイト）を読む．省略したときは既定値
 size_t parseMaxReceiveBytes(JSONValue[string] settings)
 {
-    enum msg = "\"maxReceiveBytes\" must be a positive integer number of bytes (for example 8589934592 or 8e9)";
+    enum msg = "maxReceiveBytes: must be a positive integer number of bytes (for example 8589934592 or 8e9)";
     auto p = "maxReceiveBytes" in settings;
     if(p is null) return defaultRxMemoryLimit();
 
     switch(p.type) {
     case JSONType.integer:
-        enforce(p.integer > 0, msg);
+        enforce!ConfigError(p.integer > 0, msg);
         return cast(size_t) p.integer;
     case JSONType.uinteger:
         return cast(size_t) p.uinteger;
     case JSONType.float_:
         import std.math : floor;
         immutable v = p.floating;
-        enforce(v > 0 && v == floor(v) && v < 18446744073709551616.0, msg);   // NaN，無限大，小数，size_t を超える値を断る
+        enforce!ConfigError(v > 0 && v == floor(v) && v < 18446744073709551616.0, msg);   // NaN，無限大，小数，size_t を超える値を断る
         return cast(size_t) v;
     default:
-        throw new Exception(msg);
+        throw new ConfigError(msg);
     }
 }
 
@@ -349,7 +350,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         foreach(i, e; rxs) {
             assert(e.numChannel > 0);
             _totalChannels += e.numChannel;
-            enforce(isSameStreamerElementType!C(e.elementType), "The streamer#%s is not a %s type.".format(i));
+            enforce(isSameStreamerElementType!C(e.elementType), "controller '%s': streamer '%s' (#%s) has element type %s, but this controller handles %s. Set \"type\": \"%s:%s\" on the controller.".format(name, e.name, i, e.elementType, elementTypeName!C, "CyclicRX", e.elementType));
             _streamers_tmp ~= enforce(cast(IContinuousReceiver!C) e, "The streamer#%s is not a IContinuousReceiver.".format(i));
 
             if(auto cap = cast(IAlignedCaptureReceiver!C) e) {
@@ -368,7 +369,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
             _alignSize = 4096;
         }
         ulong alignLimit;
-        enforce(this.alignSizeAllowed(_alignSize, alignLimit), "alignSize %s exceeds the limit %s".format(_alignSize, alignLimit));
+        enforce!ConfigError(this.alignSizeAllowed(_alignSize, alignLimit), "controllers.%s.alignSize: %s exceeds the limit %s".format(name, _alignSize, alignLimit));
 
         if("initStreaming" in settings) {
             _initStreaming = settings["initStreaming"].get!bool;

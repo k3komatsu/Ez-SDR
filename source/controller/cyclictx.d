@@ -117,7 +117,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
     {
         super.setup(name, streamers, settings);
         foreach(i, e; streamers) {
-            enforce(isSameStreamerElementType!C(e.elementType), "The streamer#%s is not a %s type.".format(i));
+            enforce(isSameStreamerElementType!C(e.elementType), "controller '%s': streamer '%s' (#%s) has element type %s, but this controller handles %s. Set \"type\": \"%s:%s\" on the controller.".format(name, e.name, i, e.elementType, elementTypeName!C, "CyclicTX", e.elementType));
             _streamers ~= cast(shared) enforce(cast(ILoopTransmitter!C) e, "The streamer#%s is not a ILoopTransmitter.".format(i));
         }
 

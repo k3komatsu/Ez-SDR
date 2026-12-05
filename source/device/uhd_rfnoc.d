@@ -131,11 +131,14 @@ class UHDRFNoC : IDevice
         else if(args[0] == "RX")
             streamerConfig = (cast(JSONValue[string])this.configJSON)["rx-streamers"][index].object;
 
+        // C++ と同じく，"type" を省いたら "default"
+        immutable string streamerType = ("type" in streamerConfig) ? streamerConfig["type"].str : "default";
+
         if(args[0] == "TX") {
-            if(streamerConfig["type"].str == "replay") {
+            if(streamerType == "replay") {
                 auto shndlr = getTxReplayStreamer(streamerName.toStringz(), cast() handler, index);
                 return new TxReplayStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
-            } else if(streamerConfig["type"].str == "default") {
+            } else if(streamerType == "default") {
                 auto shndlr = getTxDefaultStreamer(streamerName.toStringz(), cast() handler, index);
                 auto et = getTxStreamerElementType(shndlr);
                 if(et == StreamerElementType.ComplexFloat32)
@@ -151,11 +154,11 @@ class UHDRFNoC : IDevice
                     assert(0, "Unsupported type");
                 }
             } else {
-                enforce(0, "Unsupported TX streamer type: '" ~ streamerConfig["type"].str ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['replay', 'default'].");
+                enforce(0, "Unsupported TX streamer type: '" ~ streamerType ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['replay', 'default'].");
                 return null;
             }
         } else {
-            if(streamerConfig["type"].str == "default") {
+            if(streamerType == "default") {
                 auto shndlr = getRxDefaultStreamer(streamerName.toStringz(), cast() handler, index);
                 auto et = getRxStreamerElementType(shndlr);
                 if(et == StreamerElementType.ComplexFloat32)
@@ -170,11 +173,11 @@ class UHDRFNoC : IDevice
                     enforce(0, "Unsupported type for Rx streamer '%s', whose element type is '%s'.".format(streamerName, et));
                     assert(0, "Unsupported type");
                 }
-            } else if(streamerConfig["type"].str == "replay") {
+            } else if(streamerType == "replay") {
                 auto shndlr = getRxReplayStreamer(streamerName.toStringz(), cast() handler, index);
                 return new RxReplayStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
             } else {
-                enforce(0, "Unsupported RX streamer type: '" ~ streamerConfig["type"].str ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['default', 'replay'].");
+                enforce(0, "Unsupported RX streamer type: '" ~ streamerType ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['default', 'replay'].");
                 return null;
             }
         }

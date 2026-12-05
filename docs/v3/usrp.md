@@ -94,7 +94,7 @@ USRP X系では，内部のFPGAに実装されているRFNoCのReplayBlockを用
 * `"args": "..."`：記述方法は`uhd::multi_usrp::make`に従いますので，詳細は[https://files.ettus.com/manual/page_multiple.html#multiple_setup](https://files.ettus.com/manual/page_multiple.html#multiple_setup)や[https://files.ettus.com/manual/page_configuration.html#config_devaddr](https://files.ettus.com/manual/page_configuration.html#config_devaddr)を参照してください．
 * `"rate"`, `"freq"`, `"gain"`, `"ant"`：それぞれサンプリングレート，周波数，利得，ポートを表します．
 
-`"USRP_TX_LoopDRAM"`デバイスインターフェイスで作成されるストリームは一つであり，これをコントローラに紐づける際にはデバイスインターフェイス名と同じ名前で指定できます．
+`"tx-streamers"`の要素ごとに一つのストリームが作られます．これをコントローラに紐づける際には，`"<デバイスインターフェイス名>:<番号>"`の形で指定します（例：`"USRP_TX0:0"`）．番号は`"tx-streamers"`の何番目かです．名前だけ（`"USRP_TX0"`）の指定は，起動時に`use 'USRP_TX0:0'`と直し方を添えて断られます．
 
 信号の長さは，このストリームの全チャネルで同じにします．違うと，そのストリームへの設定は断られ，前の信号が残ります（`TX_SIGNAL_REJECTED`，メッセージは`Replay TX signals must have the same length on all channels: ...`．出どころは，デバイスインターフェイス名が`USRP_TX0`なら`USRP_TX0:TX:0`です）．
 
@@ -102,6 +102,7 @@ USRP X系では，内部のFPGAに実装されているRFNoCのReplayBlockを用
 
 `UHD_RFNoC`デバイスでは，`"rx-streamers"`の`"type"`に`"replay"`を指定すると，受信した信号をいったんUSRP内部のDRAM（Replayブロック）に録ってから，PCへ読み出します．
 PCとUSRPの間の帯域（10 GbEで約1.25 GB/s）を超えるサンプリングレートでも，途中が抜けずに受信できます．
+`"tx-streamers"`と`"rx-streamers"`の`"type"`を省くと，`"default"`になります．
 `UHD_RFNoC`デバイスの設定全体については`changelog/v3.0.17.md`を，設定例は`config_examples/RFNoC_x310_rx_replay.json`を参照してください．
 
 ```json

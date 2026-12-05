@@ -3,14 +3,26 @@ module settingfile;
 import std.json;
 import std.exception : enforce;
 import std.algorithm : startsWith, endsWith, sort, canFind, map, all, splitter, findSplit, count;
-import std.array : array;
+import std.array : array, split;
 import std.range : repeat;
 import std.format : format;
 import std.string : strip;
+import std.algorithm.comparison : levenshteinDistance;
+import std.uni : toLower;
 import std.conv : to;
 import std.ascii : isDigit, isAlpha;
 import std.stdio;
 import std.math : isNaN;
+
+
+// 設定の不備を表す．msgは標準エラーにそのまま出す（"[EzSDR]"で始まらなければ，appが先頭に付ける）．#31
+class ConfigError : Exception
+{
+    this(string msg, string file = __FILE__, size_t line = __LINE__) pure nothrow @safe
+    {
+        super(msg, file, line);
+    }
+}
 
 
 JSONValue[string] parseSettingFile(JSONValue[string] json)
@@ -264,7 +276,7 @@ bool convertSettingJSONToV3(ref JSONValue[string] settings, out string[] warning
         if(isInt && num == 3)
             return false;
         if(!(isInt && num == 2))
-            throw new Exception(format("[EzSDR] Unsupported config version %s (supported: 2 and 3).", v.toString()));
+            throw new ConfigError(format("[EzSDR] Unsupported config version %s (supported: 2 and 3).", v.toString()));
     }
 
     settings = convertSettingJSONFromV2ToV3(settings, warnings);
@@ -361,7 +373,7 @@ JSONValue[string] convertSettingJSONFromV2ToV3(JSONValue[string] src, out string
 
     void need(bool cond, string loc, string msg) {
         if(!cond)
-            throw new Exception("[EzSDR] Cannot convert the v2 config: " ~ (loc.length ? loc ~ ": " : "") ~ msg);
+            throw new ConfigError("[EzSDR] Cannot convert the v2 config: " ~ (loc.length ? loc ~ ": " : "") ~ msg);
     }
     void warn(string loc, string msg) {
         warnings ~= "[EzSDR][v2->v3] WARNING: " ~ (loc.length ? loc ~ ": " : "") ~ msg;
@@ -604,8 +616,8 @@ JSONValue[] getListOrAAFromJSON(JSONValue json, string nameKey = "name")
 
     if(json.type == JSONType.array) {
         foreach(e; json.array) {
-            enforce(nameKey in e.object, format("Each element must have the key '%s'.", nameKey));
             enforce(e.type == JSONType.object, "Each element must be an object.");
+            enforce(nameKey in e.object, format("Each element must have the key '%s'.", nameKey));
 
             dst ~= e;
         }
@@ -627,6 +639,261 @@ JSONValue[] getListOrAAFromJSON(JSONValue json, string nameKey = "name")
     }
 
     return dst;
+}
+
+
+// ---- 事前検査（#31 段階1）：装置を開く前に，設定全体の骨組みと参照先を検査する ----
+
+enum string[] deviceTypes = ["MultiUSRP", "UHD_RFNoC", "USRP_TX_LoopDRAM", "HackRF"];
+enum string[] controllerTypes = ["CyclicTX", "CyclicRX"];
+enum string[] controllerElemTypes = ["ComplexFloat32", "ComplexFloat64", "ComplexInt16", "ComplexInt8"];
+
+
+private
+string jsonGot(JSONValue v)
+{
+    final switch(v.type) {
+    case JSONType.null_:     return "null";
+    case JSONType.string:    return format(`string "%s"`, v.str);
+    case JSONType.integer:   return format("integer %s", v.integer);
+    case JSONType.uinteger:  return format("integer %s", v.uinteger);
+    case JSONType.float_:    return format("number %s", v.floating);
+    case JSONType.array:     return "array";
+    case JSONType.object:    return "object";
+    case JSONType.true_:
+    case JSONType.false_:    return "boolean";
+    }
+}
+
+private
+string quoted(string[] xs)
+{
+    string[] q;
+    foreach(x; xs) q ~= "'" ~ x ~ "'";
+    string r;
+    foreach(i, x; q) r ~= (i ? ", " : "") ~ x;
+    return r;
+}
+
+// 近い名前があれば " Did you mean 'X'?"．大文字小文字だけの違いは必ず候補にする
+private
+string didYouMean(string s, string[] cands)
+{
+    string best;
+    size_t bd = size_t.max;
+    foreach(c; cands) {
+        const d = c.toLower == s.toLower ? 0 : levenshteinDistance(s, c);
+        if(d < bd) { bd = d; best = c; }
+    }
+    return (best.length && bd <= 2 && bd < s.length) ? format(" Did you mean '%s'?", best) : "";
+}
+
+private
+int parseIndex(string s)
+{
+    try return s.to!int;
+    catch(Exception) return -1;
+}
+
+
+// 設定（v3）の不備を「場所: 理由」の1行ずつで返す．設定は書き換えない．不備が無ければ空
+string[] validateSettingsV3(JSONValue[string] settings)
+{
+    string[] errs;
+    void err(string loc, string msg) { errs ~= loc ~ ": " ~ msg; }
+
+    static struct Elem { string loc; string name; JSONValue[string] obj; }
+
+    // "devices"，"controllers"を読む．連想配列の形と配列の形の両方を受ける
+    // 読めなかった要素の名前はbrokenに入れ，unreadableは「どの名前かも分からない要素がある」ときに立てる（参照の検査の連鎖を止めるため）
+    Elem[] list(string key, string hint, ref bool[string] broken, ref bool unreadable) {
+        Elem[] r;
+        auto p = key in settings;
+        if(p is null) {
+            unreadable = true;
+            err(key, "required key is missing. " ~ hint);
+        } else if(p.type == JSONType.object) {
+            auto keys = p.object.keys;
+            keys.sort();
+            foreach(k; keys) {
+                auto e = p.object[k];
+                const loc = key ~ "." ~ k;
+                if(e.type != JSONType.object) { err(loc, "must be an object, got " ~ jsonGot(e) ~ "."); broken[k] = true; continue; }
+                if("name" in e.object) err(loc ~ ".name", format("remove this key; in object form the key '%s' is the name.", k));
+                r ~= Elem(loc, k, e.object);
+            }
+        } else if(p.type == JSONType.array) {
+            foreach(i, e; p.array) {
+                const loc = format("%s[%s]", key, i);
+                if(e.type != JSONType.object) { err(loc, "must be an object, got " ~ jsonGot(e) ~ "."); unreadable = true; continue; }
+                auto n = "name" in e.object;
+                if(n is null) { err(loc ~ ".name", `required key is missing (array form needs "name" in every element).`); unreadable = true; continue; }
+                if(n.type != JSONType.string) { err(loc ~ ".name", "must be a string, got " ~ jsonGot(*n) ~ "."); unreadable = true; continue; }
+                r ~= Elem(loc, n.str, e.object);
+            }
+        } else {
+            unreadable = true;
+            err(key, format(`must be an object (name -> settings) or an array of objects with "name", got %s.`, jsonGot(*p)));
+        }
+        return r;
+    }
+
+    // "type"が文字列で，候補のどれかであること．正しければtrue
+    bool typeOk(Elem e, string kind, string[] cands, string shown, out string type) {
+        auto t = "type" in e.obj;
+        if(t is null) { err(e.loc ~ ".type", format("required key is missing. Available %s types: %s.", kind, shown)); return false; }
+        if(t.type != JSONType.string) { err(e.loc ~ ".type", "must be a string, got " ~ jsonGot(*t) ~ "."); return false; }
+        type = t.str;
+        return true;
+    }
+
+    // port
+    if(auto pp = "port" in settings) {
+        const ok = (pp.type == JSONType.integer && pp.integer >= 1 && pp.integer <= 65535)
+                || (pp.type == JSONType.uinteger && pp.uinteger <= 65535);
+        if(!ok) err("port", format("must be an integer from 1 to 65535, got %s.", jsonGot(*pp)));
+    } else {
+        err("port", `required key is missing. Add "port": 8888, or pass --port.`);
+    }
+
+    // devices
+    bool[string] brokenDevs;
+    bool devsUnreadable = false;
+    auto devices = list("devices", `Add "devices": { "<name>": { "type": ... } }.`, brokenDevs, devsUnreadable);
+    Elem[string] devByName;
+    string[string] devType;     // 型が正しいデバイスだけ
+    foreach(d; devices) {
+        devByName[d.name] = d;
+        string t;
+        if(!typeOk(d, "device", deviceTypes, quoted(deviceTypes), t)) continue;
+        if(!deviceTypes.canFind(t))
+            err(d.loc ~ ".type", format("unknown device type '%s'.%s Available: %s.", t, didYouMean(t, deviceTypes), quoted(deviceTypes)));
+        else
+            devType[d.name] = t;
+    }
+    auto devNames = devByName.keys;
+    devNames.sort();
+
+    // 参照先の検査．strはストリーマーの指定の全体
+    void checkStreamer(string sloc, string str) {
+        auto parts = str.split(":");
+        const dev = parts.length ? parts[0] : "";
+        if(dev.length == 0) {
+            err(sloc, format("'%s' has no device name. Write '<device>:TX:<index>'.", str));
+            return;
+        }
+        if(dev in brokenDevs) return;       // デバイスの定義の誤りは，そちらで出している
+        if(dev !in devByName) {
+            if(devsUnreadable) return;      // 名前の読めない要素が，この名前かもしれない
+            err(sloc, format("device '%s' is not defined. %s%s", dev,
+                devNames.length ? "Defined devices: " ~ quoted(devNames) ~ "." : "No devices are defined.",
+                didYouMean(dev, devNames)));
+            return;
+        }
+        auto ty = dev in devType;
+        if(ty is null) return;      // デバイスの型の誤りは，そちらで出している
+        auto rest = parts[1 .. $];
+
+        string key;
+        int idx = -1;
+        switch(*ty) {
+        case "MultiUSRP":
+        case "UHD_RFNoC":
+            if(rest.length == 2 && (rest[0] == "TX" || rest[0] == "RX") && (idx = parseIndex(rest[1])) >= 0) {
+                key = rest[0] == "TX" ? "tx-streamers" : "rx-streamers";
+            } else {
+                err(sloc, format("'%s' must be '<device>:TX:<index>' or '<device>:RX:<index>' for a %s device, e.g. '%s:TX:0'.", str, *ty, dev));
+                return;
+            }
+            break;
+        case "USRP_TX_LoopDRAM":
+            if(rest.length >= 1 && (idx = parseIndex(rest[0])) >= 0) {
+                key = "tx-streamers";
+            } else {
+                err(sloc, format("'%s' must be '<device>:<index>' for a USRP_TX_LoopDRAM device; use '%s:0'.", str, dev));
+                return;
+            }
+            break;
+        default:
+            return;     // HackRF：名前のあとは読まれない
+        }
+
+        const aloc = devByName[dev].loc ~ "." ~ key;
+        auto arr = key in devByName[dev].obj;
+        if(arr is null)
+            err(sloc, format("'%s' refers to %s[%s], but %s is missing.", str, key, idx, aloc));
+        else if(arr.type != JSONType.array)
+            err(sloc, format("'%s' refers to %s[%s], but %s must be an array, got %s.", str, key, idx, aloc, jsonGot(*arr)));
+        else if(idx >= arr.array.length)
+            err(sloc, format("'%s' refers to %s[%s], but %s has %s entries%s.", str, key, idx, aloc, arr.array.length,
+                arr.array.length ? format(" (valid index: 0 to %s)", arr.array.length - 1) : ""));
+    }
+
+    // controllers
+    bool[string] brokenCtrls;
+    bool ctrlsUnreadable;
+    foreach(c; list("controllers", `Add "controllers": { "<name>": { "type": "CyclicTX", "streamers": ["<device>:TX:0"] } }.`, brokenCtrls, ctrlsUnreadable)) {
+        string t;
+        if(typeOk(c, "controller", controllerTypes, quoted(controllerTypes) ~ ", each optionally followed by ':ComplexFloat32', ':ComplexFloat64', ':ComplexInt16' or ':ComplexInt8'", t)) {
+            auto tp = t.findSplit(":");
+            if(!controllerTypes.canFind(tp[0]))
+                err(c.loc ~ ".type", format("unknown controller type '%s'.%s Available: %s, each optionally followed by ':ComplexFloat32', ':ComplexFloat64', ':ComplexInt16' or ':ComplexInt8'.",
+                    t, didYouMean(tp[0], controllerTypes), quoted(controllerTypes)));
+            else if(tp[1].length && !controllerElemTypes.canFind(tp[2]))
+                err(c.loc ~ ".type", format("unknown element type '%s' in '%s'.%s Available: %s.", tp[2], t, didYouMean(tp[2], controllerElemTypes), quoted(controllerElemTypes)));
+        }
+
+        auto s = "streamers" in c.obj;
+        if(s is null) {
+            err(c.loc ~ ".streamers", `required key is missing. Add "streamers": ["<device>:TX:0"].`);
+        } else if(s.type != JSONType.array) {
+            err(c.loc ~ ".streamers", "must be an array of strings, got " ~ jsonGot(*s) ~ ".");
+        } else {
+            foreach(i, e; s.array) {
+                const sloc = format("%s.streamers[%s]", c.loc, i);
+                if(e.type != JSONType.string) err(sloc, "must be a string, got " ~ jsonGot(e) ~ ".");
+                else checkStreamer(sloc, e.str);
+            }
+        }
+    }
+
+    return errs;
+}
+
+
+// 不備があればConfigErrorを投げる．sourceは設定の出どころ（ファイル名かstdin）
+void throwIfInvalid(string[] errs, string source, bool converted)
+{
+    if(errs.length == 0) return;
+    string head = format("[EzSDR] Invalid config (%s)%s: %s %s", source,
+        converted ? " (converted from v2; locations refer to the converted config printed above)" : "",
+        errs.length, errs.length == 1 ? "error" : "errors");
+    foreach(e; errs) head ~= "\n[EzSDR]   " ~ e;
+    throw new ConfigError(head);
+}
+
+
+// 設定のテキストをJSONの objectとして読む．文法の誤りやトップが objectでないときはConfigError
+JSONValue[string] parseConfigText(const(char)[] text, string source)
+{
+    JSONValue v;
+    try v = parseJSON(text);
+    catch(JSONException ex) throw new ConfigError(format("[EzSDR] Invalid config (%s): not valid JSON: %s", source, ex.msg.idup));
+    if(v.type != JSONType.object)
+        throwIfInvalid(["(top level): must be an object, got " ~ jsonGot(v) ~ "."], source, false);
+    return v.object;
+}
+
+
+// 起動の引数 --port．1〜65535
+ushort parsePortOption(string s)
+{
+    long p = -1;
+    try p = s.to!long;
+    catch(Exception) {}
+    if(p < 1 || p > 65535)
+        throw new ConfigError(format("[EzSDR] --port: must be an integer from 1 to 65535, got '%s'.", s));
+    return cast(ushort) p;
 }
 
 
@@ -895,4 +1162,215 @@ unittest
     auto ctrls = getListOrAAFromJSON(dst["controllers"]);
     assert(devs.length == 2 && devs[0]["name"].str == "USRP0" && devs[1]["name"].str == "USRP1");
     assert(ctrls.length == 2 && ctrls[0]["name"].str == "RX0" && ctrls[1]["name"].str == "TX0");
+}
+
+
+// ---- 事前検査の unittest（#31 段階1） ----
+
+version(unittest)
+{
+    private string[] errorsOf3(string json) { return validateSettingsV3(J(json)); }
+
+    private bool hasErr(string[] e, string part) { return anyWarn(e, part); }
+
+    // 正しい設定に差し替えを入れる．dev，ctrl は "devices"，"controllers" の中身
+    private string cfg3(string dev, string ctrl, string tail = `"port": 8888`) {
+        return `{ "version": 3, "devices": ` ~ dev ~ `, "controllers": ` ~ ctrl ~ `, ` ~ tail ~ ` }`;
+    }
+
+    enum okDev = `{ "U": { "type": "MultiUSRP", "tx-streamers": [{}, {}], "rx-streamers": [{}] } }`;
+    enum okCtrl = `{ "TX0": { "type": "CyclicTX", "streamers": ["U:TX:1"] } }`;
+}
+
+unittest
+{
+    assert(errorsOf3(cfg3(okDev, okCtrl)).length == 0);
+    // 配列の形
+    assert(errorsOf3(cfg3(`[{ "name": "U", "type": "HackRF" }]`, `[{ "name": "C", "type": "CyclicRX:ComplexInt8", "streamers": ["U"] }]`)).length == 0);
+    // 検査は設定を書き換えない
+    auto s = J(cfg3(okDev, okCtrl));
+    auto before = JSONValue(s).toString;
+    validateSettingsV3(s);
+    assert(JSONValue(s).toString == before);
+}
+
+unittest
+{
+    // トップ
+    auto e = errorsOf3(`{ "version": 3 }`);
+    assert(e.length == 3, e.to!string);
+    assert(hasErr(e, `devices: required key is missing. Add "devices"`));
+    assert(hasErr(e, `controllers: required key is missing.`));
+    assert(hasErr(e, `port: required key is missing. Add "port": 8888, or pass --port.`));
+
+    assert(hasErr(errorsOf3(cfg3(okDev, okCtrl, `"port": "8888"`)), `port: must be an integer from 1 to 65535, got string "8888".`));
+    assert(hasErr(errorsOf3(cfg3(okDev, okCtrl, `"port": 70000`)), `port: must be an integer from 1 to 65535, got integer 70000.`));
+    assert(hasErr(errorsOf3(cfg3(okDev, okCtrl, `"port": 0`)), `port: must be an integer from 1 to 65535`));
+    assert(errorsOf3(cfg3(okDev, okCtrl, `"port": 65535`)).length == 0);
+    assert(hasErr(errorsOf3(cfg3(`"x"`, okCtrl)), `devices: must be an object (name -> settings) or an array of objects with "name", got string "x".`));
+    assert(hasErr(errorsOf3(cfg3(`{ "A": 1 }`, okCtrl)), `devices.A: must be an object, got integer 1.`));
+    assert(hasErr(errorsOf3(cfg3(`[1]`, okCtrl)), `devices[0]: must be an object, got integer 1.`));
+    assert(hasErr(errorsOf3(cfg3(`[{ "type": "HackRF" }]`, `{}`)), `devices[0].name: required key is missing (array form needs "name" in every element).`));
+    assert(hasErr(errorsOf3(cfg3(`[{ "name": 5, "type": "HackRF" }]`, `{}`)), `devices[0].name: must be a string, got integer 5.`));
+    assert(hasErr(errorsOf3(cfg3(`{ "H": { "name": "H", "type": "HackRF" } }`, `{}`)), `devices.H.name: remove this key; in object form the key 'H' is the name.`));
+}
+
+unittest
+{
+    // type
+    assert(hasErr(errorsOf3(cfg3(`{ "A": {} }`, `{}`)), `devices.A.type: required key is missing. Available device types: 'MultiUSRP', 'UHD_RFNoC', 'USRP_TX_LoopDRAM', 'HackRF'.`));
+    assert(hasErr(errorsOf3(cfg3(`{ "A": { "type": 1 } }`, `{}`)), `devices.A.type: must be a string, got integer 1.`));
+    auto e = errorsOf3(cfg3(`{ "A": { "type": "MultiUSPR" } }`, `{}`));
+    assert(hasErr(e, `devices.A.type: unknown device type 'MultiUSPR'. Did you mean 'MultiUSRP'? Available:`), e.to!string);
+    e = errorsOf3(cfg3(okDev, `{ "TX0": { "type": "CyclicTx", "streamers": [] } }`));
+    assert(hasErr(e, `controllers.TX0.type: unknown controller type 'CyclicTx'. Did you mean 'CyclicTX'? Available: 'CyclicTX', 'CyclicRX'`), e.to!string);
+    assert(hasErr(errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX:Foo", "streamers": [] } }`)), `controllers.C.type: unknown element type 'Foo'`));
+    assert(hasErr(errorsOf3(cfg3(okDev, `{ "C": { "streamers": [] } }`)), `controllers.C.type: required key is missing.`));
+}
+
+unittest
+{
+    // streamers と参照先
+    assert(hasErr(errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX" } }`)), `controllers.C.streamers: required key is missing. Add "streamers"`));
+    assert(hasErr(errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX", "streamers": "U:TX:0" } }`)), `controllers.C.streamers: must be an array of strings, got string`));
+    assert(hasErr(errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX", "streamers": [0] } }`)), `controllers.C.streamers[0]: must be a string, got integer 0.`));
+    auto e = errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX", "streamers": ["V:TX:0"] } }`));
+    assert(hasErr(e, `controllers.C.streamers[0]: device 'V' is not defined. Defined devices: 'U'.`), e.to!string);
+    e = errorsOf3(cfg3(`{ "USRP0": { "type": "HackRF" } }`, `{ "C": { "type": "CyclicTX", "streamers": ["USRP9"] } }`));
+    assert(hasErr(e, `device 'USRP9' is not defined. Defined devices: 'USRP0'. Did you mean 'USRP0'?`), e.to!string);
+
+    // 書式：MultiUSRP と UHD_RFNoC
+    foreach(t; ["MultiUSRP", "UHD_RFNoC"]) {
+        string dev = `{ "U": { "type": "` ~ t ~ `", "tx-streamers": [{}], "rx-streamers": [{}] } }`;
+        string c(string s) { return `{ "C": { "type": "CyclicTX", "streamers": ["` ~ s ~ `"] } }`; }
+        assert(errorsOf3(cfg3(dev, c("U:TX:0"))).length == 0);
+        assert(errorsOf3(cfg3(dev, c("U:RX:0"))).length == 0);
+        foreach(bad; ["U", "U:tx:0", "U:TX:a", "U:TX:-1", "U:TX:0:1"])
+            assert(hasErr(errorsOf3(cfg3(dev, c(bad))), format("'%s' must be '<device>:TX:<index>' or '<device>:RX:<index>' for a %s device, e.g. 'U:TX:0'.", bad, t)));
+        assert(hasErr(errorsOf3(cfg3(dev, c("U:TX:3"))), "'U:TX:3' refers to tx-streamers[3], but devices.U.tx-streamers has 1 entries (valid index: 0 to 0)."));
+        assert(hasErr(errorsOf3(cfg3(`{ "U": { "type": "` ~ t ~ `" } }`, c("U:RX:0"))), "but devices.U.rx-streamers is missing."));
+        assert(hasErr(errorsOf3(cfg3(`{ "U": { "type": "` ~ t ~ `", "rx-streamers": 1 } }`, c("U:RX:0"))), "devices.U.rx-streamers must be an array"));
+    }
+
+    // USRP_TX_LoopDRAM
+    string loop = `{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{}, {}] } }`;
+    string lc(string s) { return `{ "C": { "type": "CyclicTX", "streamers": ["` ~ s ~ `"] } }`; }
+    assert(errorsOf3(cfg3(loop, lc("D:1"))).length == 0);
+    assert(hasErr(errorsOf3(cfg3(loop, lc("D"))), "'D' must be '<device>:<index>' for a USRP_TX_LoopDRAM device; use 'D:0'."));
+    assert(hasErr(errorsOf3(cfg3(loop, lc("D:x"))), "must be '<device>:<index>'"));
+    assert(hasErr(errorsOf3(cfg3(loop, lc("D:2"))), "'D:2' refers to tx-streamers[2], but devices.D.tx-streamers has 2 entries (valid index: 0 to 1)."));
+
+    // HackRF は名前のあとを読まない
+    assert(errorsOf3(cfg3(`{ "H": { "type": "HackRF" } }`, lc("H:whatever"))).length == 0);
+
+    // 配列の形の場所
+    assert(hasErr(errorsOf3(cfg3(`[{ "name": "D", "type": "USRP_TX_LoopDRAM", "tx-streamers": [] }]`, `[{ "name": "C", "type": "CyclicTX", "streamers": ["D:0"] }]`)),
+        "controllers[0].streamers[0]: 'D:0' refers to tx-streamers[0], but devices[0].tx-streamers has 0 entries."));
+}
+
+unittest
+{
+    // 不備はすべて集める．型の誤りのデバイスを指す参照では，行を増やさない
+    auto e = errorsOf3(cfg3(`{ "A": { "type": "Nope" }, "B": { "type": "HackRF" } }`,
+        `{ "C": { "type": "CyclicTX", "streamers": ["A:TX:0", "B", "Z"] } }`, `"port": "x"`));
+    assert(e.length == 3, e.to!string);
+    assert(hasErr(e, "port: "));
+    assert(hasErr(e, "devices.A.type: unknown device type 'Nope'."));
+    assert(hasErr(e, "controllers.C.streamers[2]: device 'Z' is not defined."));
+
+    // 文面（出力の形）
+    bool threw1, threw2;
+    try throwIfInvalid(e, "c.json", true);
+    catch(ConfigError ex) {
+        assert(ex.msg.startsWith("[EzSDR] Invalid config (c.json) (converted from v2; locations refer to the converted config printed above): 3 errors\n[EzSDR]   "), ex.msg);
+        threw1 = true;
+    }
+    assert(threw1, "no exception");
+    try throwIfInvalid(["x: y"], "stdin", false);
+    catch(ConfigError ex) {
+        assert(ex.msg == "[EzSDR] Invalid config (stdin): 1 error\n[EzSDR]   x: y");
+        threw2 = true;
+    }
+    assert(threw2, "no exception");
+    throwIfInvalid(null, "stdin", false);   // 不備なしは投げない
+}
+
+unittest
+{
+    // JSON の文法とトップレベル
+    void expectMsg(string text, string part) {
+        try parseConfigText(text, "config.json");
+        catch(ConfigError ex) { assert(ex.msg.canFind(part), ex.msg); return; }
+        assert(false, "no exception: " ~ text);
+    }
+    expectMsg(`{"version":3,`, "[EzSDR] Invalid config (config.json): not valid JSON: ");
+    expectMsg(`[]`, "(top level): must be an object, got array.");
+    assert(parseConfigText(`{"a": 1}`, "x")["a"].integer == 1);
+}
+
+// --port の範囲
+unittest
+{
+    foreach(s; ["0", "-1", "65536", "abc", "", "1e3", "32768x"])
+        assertThrownConfig(s);
+    assert(parsePortOption("1") == 1);
+    assert(parsePortOption("32768") == 32768);
+    assert(parsePortOption("65535") == 65535);
+}
+
+version(unittest)
+{
+    private void assertThrownConfig(string s) {
+        try parsePortOption(s);
+        catch(ConfigError ex) { assert(ex.msg.canFind("--port: must be an integer from 1 to 65535"), ex.msg); return; }
+        assert(false, "no exception: " ~ s);
+    }
+}
+
+// 定義が壊れているデバイスを指す参照は，行を増やさない．空の名前でも範囲外を読まない
+unittest
+{
+    auto e = errorsOf3(`{"version":3,"port":8888,"devices":{"A":1},"controllers":{"C":{"type":"CyclicTX","streamers":["A:TX:0"]}}}`);
+    assert(e.length == 1 && hasErr(e, "devices.A: must be an object"), e.to!string);
+    e = errorsOf3(`{"version":3,"port":8888,"controllers":{"C":{"type":"CyclicTX","streamers":["A:TX:0"]}}}`);
+    assert(e.length == 1 && hasErr(e, "devices: required key is missing"), e.to!string);
+    e = errorsOf3(`{"version":3,"port":8888,"devices":[{"type":"HackRF"}],"controllers":{"C":{"type":"CyclicTX","streamers":["A"]}}}`);
+    assert(e.length == 1 && hasErr(e, "devices[0].name: required key is missing"), e.to!string);
+    e = errorsOf3(`{"version":3,"port":8888,"devices":"x","controllers":{"C":{"type":"CyclicTX","streamers":["A"]}}}`);
+    assert(e.length == 1 && hasErr(e, "devices: must be an object"), e.to!string);
+
+    // 名前の読めない要素があっても，ほかのデバイスを指す参照の書式は検査する
+    e = errorsOf3(`{"version":3,"port":8888,"devices":[{"type":"HackRF"},{"name":"U","type":"MultiUSRP","tx-streamers":[{}]}],"controllers":{"C":{"type":"CyclicTX","streamers":["U:tx:0"]}}}`);
+    assert(e.length == 2 && hasErr(e, "devices[0].name: required key is missing") && hasErr(e, "'U:tx:0' must be '<device>:TX:<index>'"), e.to!string);
+
+    e = errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX", "streamers": ["", ":TX:0"] } }`));
+    assert(e.length == 2 && hasErr(e, "controllers.C.streamers[0]: '' has no device name.") && hasErr(e, "controllers.C.streamers[1]: ':TX:0' has no device name."), e.to!string);
+}
+
+// 互換性の番人：配布している設定例（v1・v2を含む）と，v2 からの変換の結果は，エラー 0 件で通る
+unittest
+{
+    import std.file : dirEntries, SpanMode, readText;
+    size_t n = 0;
+    foreach(dir; ["config_examples", "client/examples"])
+        foreach(f; dirEntries(dir, "*.json", SpanMode.depth)) {
+            if(!f.isFile || f.name.canFind("old_v1v2")) continue;
+            auto s = parseSettingFile(parseJSON(readText(f.name)).object);
+            string[] w;
+            convertSettingJSONToV3(s, w);
+            auto e = validateSettingsV3(s);
+            assert(e.length == 0, f.name ~ ": " ~ e.to!string);
+            ++n;
+        }
+    assert(n >= 19, "too few example configs were checked: " ~ n.to!string);
+
+    JSONValue[string] dst;
+    string[] w;
+    convertForTest(`{
+        "version": 2,
+        "tx": [{ "args": "addr0=192.168.41.31", "rate": 20e6, "freq": 2.4e9, "gain": 30, "channels": "0" }],
+        "rx": [{ "args": "addr0=192.168.41.31", "rate": 20e6, "freq": 2.4e9, "gain": 30, "channels": "0,1" }],
+        "port": 8888 }`, dst, w);
+    auto e = validateSettingsV3(dst);
+    assert(e.length == 0, e.to!string);
 }

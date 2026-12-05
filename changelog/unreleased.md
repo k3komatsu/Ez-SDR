@@ -15,7 +15,27 @@
 * `UHD_RFNoC`のReplay送信と`USRP_TX_LoopDRAM`で，チャネルによって長さの違う信号を設定すると，短いチャネルでホストのメモリーの範囲外を読んでいた不具合を修正．今は断る（#33）
 * TCPの受け口で，巨大な命令長によるサーバの停止（10秒の休み）と，読まないクライアントによる送信の停止を防ぎ，待ち受けの再試行の回数を「続けて10回」の意味にした．接続の決まりを`docs/v3.md`に明記（#25）
 * `CyclicRX`の受信で，値の誤りでサーバが止まったりメモリーを使い尽くしたりしないよう，取得の最大数・最小数，受信要求の大きさ，alignSizeを検査するようにした．メモリーの上限は設定JSONの`"maxReceiveBytes"`で変えられる．長さ0の受信要求は断る（#21）
+* 設定JSONの不備（`"devices"`・`"port"`の欠落，`"type"`の綴りの誤り，`streamers`の参照先がないなど）を，装置を開く前に検査し，場所つきの文面を標準エラーに出して終了コード1で終わるようにした．以前は何も出さずに落ちる（終了コード139）ことがあった．あわせて`--port`が32767より大きい値を受けなかった不具合を直した（#31 段階1）
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
+
+## 設定の不備を場所つきのエラーにする（#31 段階1）
+
+装置を開く前に，設定JSON全体の骨組みと参照先を検査します．不備はすべて集めて標準エラーに出し，終了コード1で終わります．
+```
+[EzSDR] Invalid config (config.json): 3 errors
+[EzSDR]   devices.A.type: unknown device type 'MultiUSPR'. Did you mean 'MultiUSRP'? Available: 'MultiUSRP', 'UHD_RFNoC', 'USRP_TX_LoopDRAM', 'HackRF'.
+[EzSDR]   controllers.C.type: unknown controller type 'CyclicTx'. Did you mean 'CyclicTX'? Available: 'CyclicTX', 'CyclicRX', each optionally followed by ':ComplexFloat32', ':ComplexFloat64', ':ComplexInt16' or ':ComplexInt8'.
+[EzSDR]   controllers.C.streamers[1]: device 'B' is not defined. Defined devices: 'A'.
+```
+* 以前は，`"devices"`や`"port"`が無い，`"type"`の綴りが違う，参照先のデバイスが無い，のどれも何も出さずに終了コード139で落ちました．`"port"`が文字列だと，例外を標準出力に出して終了コード0で終わっていました．
+* v2形式から変換した設定は，変換後のv3の設定の場所で示します．
+* `USRP_TX_LoopDRAM`のストリーマーを名前だけ（`"USRP_TX0"`）で指定すると，`use 'USRP_TX0:0'`と添えて断ります（以前は範囲外を読んでいました）．`"USRP_TX0:0"`の形は変わりません．
+* `UHD_RFNoC`のストリーマーで`"type"`を省くと，C++側と同じく`"default"`として読みます（以前はD側で落ちていました）．
+* 設定の`"port"`が1〜65535の範囲外のとき（0番（OSが選ぶ番号），負の番号，65536以上の番号）は断ります．以前は65536以上が`cast(short)`で下位16ビットに切られ，別の番号（70000なら4464）で起動していました．
+* 起動の引数`--port`が32767より大きい値を受けなかったのを直し，設定の`"port"`と同じく1〜65535を受けます．範囲外は上の形のエラーで断ります．
+* `"maxReceiveBytes"`と`CyclicRX`の`"alignSize"`の上限のエラーも，同じ形（`maxReceiveBytes: ...`，`controllers.<名前>.alignSize: ...`）にそろえました．
+* `CyclicTX`・`CyclicRX`に，サンプルの型の合わないストリーマーをつなぐと，コントローラ名とストリーマー名つきの文面で断ります．文面には，設定に書く型名（`"type": "CyclicTX:ComplexInt8"`の形）で直し方を添えます．
+* 未知のキーの警告，型ごとのキーの検査，C++側の例外の整形は，段階2・3で行います．
 
 ## Replayブロックを使った受信（#9）
 

@@ -66,10 +66,24 @@ extern(C) void handleSigint(int sig) nothrow @nogc {
 }
 
 
-void main(string[] args)
+int main(string[] args)
+{
+    try {
+        run(args);
+        return 0;
+    }
+    catch(ConfigError ex) {
+        // 設定の不備は，場所と直し方の文面だけを出す（スタックトレースは出さない）
+        stderr.writeln(ex.msg.startsWith("[EzSDR]") ? ex.msg : "[EzSDR] Invalid config: " ~ ex.msg);
+        return 1;
+    }
+}
+
+
+void run(string[] args)
 {
     string config_json = null;
-    short tcpPort = -1;
+    int tcpPort = -1;   // 未指定の印．--port は 1〜65535 だけを受ける
     bool flagRetry = false;
     string[] modifySettings;
 
@@ -78,19 +92,20 @@ void main(string[] args)
         args,
         std.getopt.config.passThrough,
         "config_json|c", "Read settings from a json file. If this argument is not specified, it is read from the standard input.", &config_json,
-        "port", "TCP port", &tcpPort,
+        "port", "TCP port (1-65535)", (string opt, string val) { tcpPort = parsePortOption(val); },
         "retry", "retry", &flagRetry,
     );
 
     JSONValue[string] settings;
+    string source = config_json ? config_json : "stdin";
     if(config_json) {
         writeln("[EzSDR] Read config json from file: ", config_json);
 
         import std.file : read;
-        settings = parseJSON(cast(const(char)[])read(config_json)).object;
+        settings = parseConfigText(cast(const(char)[])read(config_json), source);
     } else {
         writeln("[EzSDR] Read config json from stdin as follows:");
-        settings = parseJSON(stdin.byLine.join()).object;
+        settings = parseConfigText(stdin.byLine.join(), source);
     }
 
     settings = parseSettingFile(settings);
@@ -102,7 +117,8 @@ void main(string[] args)
     do {
         try {
             string[] warnings;
-            if(convertSettingJSONToV3(settings, warnings)) {
+            const converted = convertSettingJSONToV3(settings, warnings);
+            if(converted) {
                 writeln("[EzSDR] Converted the v2 config to v3 as follows. Save it to migrate:");
                 writeln(JSONValue(settings).toPrettyString(JSONOptions.doNotEscapeSlashes));
                 foreach(w; warnings)
@@ -113,11 +129,18 @@ void main(string[] args)
             if(tcpPort != -1)
                 settings["port"] = tcpPort;
 
+            // 装置を開く前に，設定の不備をすべて集めて断る
+            auto errs = validateSettingsV3(settings);
+            try parseMaxReceiveBytes(settings);
+            catch(ConfigError ex) errs ~= ex.msg.idup;
+            throwIfInvalid(errs, source, converted);
+
             mainImpl!(Complex!float)(settings);
         }
         catch(RestartWithConfigData ex) {
             settings = parseJSON(ex.configJSON).object;
             isUpdatedConfig = true;
+            source = "updated config";
             writeln("Restart with updated config JSON data...");
         }
     } while(isUpdatedConfig || (flagRetry && hasUHDException) );
@@ -201,7 +224,7 @@ void mainImpl(C)(JSONValue[string] settings)
         try {
             MessageDispatcher dispatcher = new MessageDispatcher(devs, ctrls);
             // イベントループを始める
-            eventIOLoop!C(stop_signal_called, cast(short)settings["port"].integer, theAllocator, dispatcher);
+            eventIOLoop!C(stop_signal_called, cast(ushort)settings["port"].integer, theAllocator, dispatcher);
         }
         catch(Exception ex){
             writeln(ex);

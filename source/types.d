@@ -37,6 +37,17 @@ enum StreamerElementType : ubyte
 }
 
 
+// 設定の "type" に書く要素の型名（"CyclicTX:ComplexInt8" の後ろの部分）
+string elementTypeName(C)()
+{
+    static if(is(typeof(C.init.re) == float))       return "ComplexFloat32";
+    else static if(is(typeof(C.init.re) == double)) return "ComplexFloat64";
+    else static if(is(typeof(C.init.re) == short))  return "ComplexInt16";
+    else static if(is(typeof(C.init.re) == byte))   return "ComplexInt8";
+    else static assert(0, "Unsupported type");
+}
+
+
 bool isSameStreamerElementType(C)(StreamerElementType a)
 {
     static if(is(typeof(C.init.re) == float))

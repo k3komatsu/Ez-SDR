@@ -258,8 +258,9 @@ IDevice newDevice(string type)
             import device.uhd_rfnoc;
             return new UHDRFNoC();
         default:
-            writefln("Cannot file device type: %s", type);
-            return null;
+            // 事前検査（settingfile.validateSettingsV3）を通れば届かない．表に足し忘れても segfault にしない
+            import settingfile : ConfigError;
+            throw new ConfigError("Cannot find device type '" ~ type ~ "'. Available: 'MultiUSRP', 'UHD_RFNoC', 'USRP_TX_LoopDRAM', 'HackRF'.");
     }
 
     // return null;
