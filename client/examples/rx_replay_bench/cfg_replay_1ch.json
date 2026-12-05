@@ -1,0 +1,73 @@
+{
+    "version": 3,
+    "CONSTANTS": {
+        "RATE": 200e6,
+        "FREQ": 2.4e9,
+        "TX_GAIN": 0,
+        "RX_GAIN": 0
+    },
+    "devices": {
+        "USRP0": {
+            "type": "UHD_RFNoC",
+            "args": "addr0=192.168.10.2",
+            "timeref": [
+                "internal"
+            ],
+            "clockref": [
+                "internal"
+            ],
+            "connections": [
+                "0/Replay#0:0 => 0/Radio#0:0",
+                "0/Radio#1:0 => 0/Replay#0:1"
+            ],
+            "radios": [
+                {
+                    "for": [
+                        "0/Radio#0:0",
+                        "0/Radio#1:0"
+                    ],
+                    "tx-rate": "!RATE",
+                    "tx-freq": "!FREQ",
+                    "tx-gain": "!TX_GAIN",
+                    "tx-ant": "TX/RX",
+                    "rx-rate": "!RATE",
+                    "rx-freq": "!FREQ",
+                    "rx-gain": "!RX_GAIN",
+                    "rx-ant": "RX2"
+                }
+            ],
+            "tx-streamers": [
+                {
+                    "type": "replay",
+                    "connect_to": [
+                        "0/Replay#0:0"
+                    ]
+                }
+            ],
+            "rx-streamers": [
+                {
+                    "type": "replay",
+                    "connect_from": [
+                        "0/Replay#0:1"
+                    ]
+                }
+            ]
+        }
+    },
+    "controllers": {
+        "TX0": {
+            "type": "CyclicTX",
+            "streamers": [
+                "USRP0:TX:0"
+            ]
+        },
+        "RX0": {
+            "type": "CyclicRX",
+            "streamers": [
+                "USRP0:RX:0"
+            ],
+            "alignSize": 4096
+        }
+    },
+    "port": 8888
+}
