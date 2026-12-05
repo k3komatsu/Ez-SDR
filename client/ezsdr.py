@@ -462,7 +462,13 @@ class CyclicReceiver:
             msg += sigdatafmt.valueToBytes(1, np.uint64)  # 最小は1にする（必ず1つは結果を得る）
             self.sendMsgWQ(msg, b'')
             nresp = sigdatafmt.readIntFromSock(self.client.sock, np.uint64) # 結果の数を取得
-            assert nresp == 1, f"Expected 1 response, got {nresp} at .receiveResponseOnly()"
+            if nresp != 1:     # assert は python -O で消え，続きを読みに行って待ち続ける
+                text = f"Expected 1 response, got {nresp} at .receiveResponseOnly()."
+                if self.client.supportsErrors and self.client.errors != "ignore" and not self.client._unread:
+                    recs = self.client.fetchErrors()
+                    if recs:
+                        text += " Server errors: " + "; ".join(_formatRecord(r) for r in recs)
+                raise RuntimeError(text)
 
             nbuf = sigdatafmt.readInt64FromSock(self.client.sock)
             ret = []

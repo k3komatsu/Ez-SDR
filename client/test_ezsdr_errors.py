@@ -664,6 +664,57 @@ def test_F_response_message():
         srv.close()
 
 
+def test_receive_response_count_not_one():
+    """結果の数が 1 でないとき assert ではなく RuntimeError（python -O で待ち続けにならない）．サーバの記録の文を添える"""
+    for new in (True, False):
+        srv = FakeServer(new=new, raw_reply=lambda tag, body: struct.pack("<Q", 0))
+        try:
+            c = client(srv)
+            rx = ezsdr.CyclicReceiver(c, "RX0")
+            with c:
+                if new:
+                    srv.records.append(rec(1, typ=1, src="RX0", msg="Result count exceeds outstanding requests"))
+                try:
+                    rx.receiveResponseOnly()
+                    assert False
+                except RuntimeError as e:
+                    assert not isinstance(e, (AssertionError, ezsdr.EzSDRError)), type(e)
+                    assert "got 0" in str(e)
+                    assert ("outstanding requests" in str(e)) == new, str(e)
+        finally:
+            srv.close()
+
+
+def test_receive_zero_length_result():
+    """長さ 0 の結果（サーバが諦めた受信）は (チャネル数, 0) の配列．記録は errors の方針に従う"""
+    def reply(tag, body):
+        mt = body[8 + struct.unpack_from("<Q", body, 0)[0]]
+        if mt == 0x14:
+            return b'S'
+        return struct.pack("<QQQQ", 1, 2, 0, 0)     # 結果 1 件，バッファ 2 本，どちらも長さ 0
+
+    for mode in ("warn", "raise", "ignore"):
+        srv = FakeServer(new=True, raw_reply=reply)
+        try:
+            c = client(srv, errors=mode)
+            rx = ezsdr.CyclicReceiver(c, "RX0")
+            with c:
+                srv.records.append(rec(1, typ=10, src="RX0", msg="No samples for 60 s"))
+                if mode == "raise":
+                    try:
+                        rx.receive(100)
+                        assert False
+                    except ezsdr.EzSDRError as e:
+                        assert "No samples" in str(e)
+                else:
+                    out = []
+                    w = caught(lambda: out.append(rx.receive(100)))
+                    assert out[0].shape == (2, 0), out[0].shape
+                    assert (len(w) == 1 and "No samples" in w[0]) == (mode == "warn"), w
+        finally:
+            srv.close()
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
