@@ -133,3 +133,4 @@ int8の範囲の値を生のまま`dtype_cpu=complex_int16`で持ってHackRF（
 * `HackRF`と`USRP_TX_LoopDRAM`のエラーを記録します．`USRP_TX_LoopDRAM`の`setParam`・`getParam`・`query`でサーバが落ちなくなりました．設定に失敗した信号は，次の送信開始で再生しません．
 * `UHD_RFNoC`と`MultiUSRP`の`"default"`送信のunderflow・seq error・time errorを記録します（最大10 ms程度遅れて記録されます）．
 * `docs/v3.md`の「まずは使ってみる」のTCPの例が，版数を送らず，長さをbig-endianで書いていたのを直しました．
+* `HackRF`の送信で，ループ信号の途中（長さが256の倍数でないとき）と開始の直後に，ゼロが入っていたのを直しました．送信の待ち行列の長さは`bufferSize`に従います（下限1024）．`"mode"`は`"TX"`か`"RX"`だけを受け付けます．送信の`onTime`は，指定の時刻を待たずに，待ち行列が満ちたら開始します（#24）．
