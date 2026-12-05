@@ -18,6 +18,59 @@ import types;
 import errlog;
 
 
+// 完了の待ち行列の長さ．受信結果の取得の最小数はこれを超えられない
+enum size_t maxResultQueueLength = 1024;
+
+// alignSize の上限．Replay の受信の格子の計算（alignSize × 間引き比）が桁あふれしないための値（#21）
+enum ulong maxAlignSize = 1UL << 32;
+
+// 受け付けて，まだ取り出されていない受信要求のバッファーの合計（プロセス全体）の上限．設定 JSON の "maxReceiveBytes" で変える
+__gshared size_t rxMemoryLimit;
+
+// 上の合計．TCP スレッドだけが触る
+private __gshared size_t rxPendingBytes_;
+
+shared static this()
+{
+    rxMemoryLimit = defaultRxMemoryLimit();
+}
+
+
+// 物理メモリーの半分．コンテナの cgroup の制限は見ない．読めなければ 4 GiB
+size_t defaultRxMemoryLimit()
+{
+    import core.sys.posix.unistd : sysconf, _SC_PHYS_PAGES, _SC_PAGESIZE;
+    immutable pages = sysconf(_SC_PHYS_PAGES);
+    immutable pageSize = sysconf(_SC_PAGESIZE);
+    if(pages <= 0 || pageSize <= 0) return 4UL << 30;
+    return cast(size_t)(cast(ulong) pages * cast(ulong) pageSize / 2);
+}
+
+
+// 設定 JSON のトップレベルの "maxReceiveBytes"（バイト）を読む．省略したときは既定値
+size_t parseMaxReceiveBytes(JSONValue[string] settings)
+{
+    enum msg = "\"maxReceiveBytes\" must be a positive integer number of bytes (for example 8589934592 or 8e9)";
+    auto p = "maxReceiveBytes" in settings;
+    if(p is null) return defaultRxMemoryLimit();
+
+    switch(p.type) {
+    case JSONType.integer:
+        enforce(p.integer > 0, msg);
+        return cast(size_t) p.integer;
+    case JSONType.uinteger:
+        return cast(size_t) p.uinteger;
+    case JSONType.float_:
+        import std.math : floor;
+        immutable v = p.floating;
+        enforce(v > 0 && v == floor(v) && v < 18446744073709551616.0, msg);   // NaN，無限大，小数，size_t を超える値を断る
+        return cast(size_t) v;
+    default:
+        throw new Exception(msg);
+    }
+}
+
+
 class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 {
     import std.experimental.allocator.mallocator;
@@ -31,15 +84,17 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _alignSize = alignSize;
         _wantAlign = alignSize;
         _isStreaming = initStreaming;
-        _requestWaitQueue = new LockFreeSPSCQueue!(ReceiveRequest)(1024);
-        _requestDoneQueue = new LockFreeSPSCQueue!(ReceiveRequest)(1024);
+        _requestWaitQueue = new LockFreeSPSCQueue!(ReceiveRequest)(maxResultQueueLength);
+        _requestDoneQueue = new LockFreeSPSCQueue!(ReceiveRequest)(maxResultQueueLength);
     }
 
 
     override
     void onInit()
     {
-        _receiveBuffers = alloc.makeMultidimensionalArray!C((cast(shared) this)._numTotalStream, _alignSize);
+        // 装置に録る受信器は枠を使わない（確保すると alignSize が大きいとき無駄に大きい）．onRunTick は _capture があれば枠に触れず戻る
+        if(_capture is null)
+            _receiveBuffers = alloc.makeMultidimensionalArray!C((cast(shared) this)._numTotalStream, _alignSize);
         _receiveDoneSamples = alloc.makeArray!size_t((cast(shared) this)._numTotalStream);
         _receiveDoneSamples[] = 0;
     }
@@ -293,12 +348,14 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         super.setup(name, rxs, settings);
         foreach(i, e; rxs) {
             assert(e.numChannel > 0);
+            _totalChannels += e.numChannel;
             enforce(isSameStreamerElementType!C(e.elementType), "The streamer#%s is not a %s type.".format(i));
             _streamers_tmp ~= enforce(cast(IContinuousReceiver!C) e, "The streamer#%s is not a IContinuousReceiver.".format(i));
 
             if(auto cap = cast(IAlignedCaptureReceiver!C) e) {
                 enforce(rxs.length == 1, "The streamer#%s records on the device, so it must be the only streamer of the controller.".format(i));
                 _maxCaptureSamples = cap.maxCaptureSamples;
+                _recordsOnDevice = true;
             }
         }
 
@@ -310,6 +367,8 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         } else {
             _alignSize = 4096;
         }
+        ulong alignLimit;
+        enforce(this.alignSizeAllowed(_alignSize, alignLimit), "alignSize %s exceeds the limit %s".format(_alignSize, alignLimit));
 
         if("initStreaming" in settings) {
             _initStreaming = settings["initStreaming"].get!bool;
@@ -392,6 +451,11 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
                 reportf(ErrType.COMMAND_REJECTED, name, "alignSize of 0; alignSize not changed");
                 break;
             }
+            ulong alignLimit;
+            if(!this.alignSizeAllowed(newAlignSize, alignLimit)) {
+                reportf(ErrType.COMMAND_REJECTED, name, "alignSize of %llu exceeds the limit %llu; alignSize not changed", newAlignSize, alignLimit);
+                break;
+            }
             this._alignSize = newAlignSize;
 
             foreach(size_t i, ThreadType t; this.threadList) {
@@ -449,6 +513,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
     {
         // 受信要求を作成する
         auto buffer = cast(shared) alloc.makeMultidimensionalArray!C(numStream, numRecvSamples);
+        rxPendingBytes_ += bytesOf(buffer);
         auto req = ThreadType.ReceiveRequest(_alignSize, buffer);
         return req;
     }
@@ -458,9 +523,19 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
     {
         // 受信要求を破棄する
         if(req.buffer !is null) {
+            rxPendingBytes_ -= bytesOf(req.buffer);
             alloc.disposeMultidimensionalArray(cast(C[][]) req.buffer);
             req.buffer = null;
         }
+    }
+
+
+    // 受信要求のバッファーの合計バイト数．確保に失敗して短い内側の配列は，あるだけ数える（足すときと引くときで同じ値になる）
+    static size_t bytesOf(shared(C[][]) buffer)
+    {
+        size_t n;
+        foreach(e; cast(C[][]) buffer) n += e.length;
+        return n * C.sizeof;
     }
 
 
@@ -471,6 +546,27 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
             writer(cast(ubyte[1])['F']);
             dbg.writefln("Cannot push receive request: %s samples exceed the device's capture size %s.", numRecvSamples, _maxCaptureSamples);
             reportf(ErrType.COMMAND_REJECTED, name, "Capture area exceeded: %llu samples requested, device capacity %llu", cast(ulong) numRecvSamples, cast(ulong) _maxCaptureSamples);
+            return;
+        }
+
+        if(numRecvSamples == 0) {
+            writer(cast(ubyte[1])['F']);
+            reportf(ErrType.COMMAND_REJECTED, name, "Receive request of 0 samples");
+            return;
+        }
+
+        // 取り出されていない要求の合計がメモリーの上限を超える要求は断る（桁あふれしない形で比べる）
+        immutable ulong channels = this._numTotalStreamAllThread;
+        immutable perSample = channels * C.sizeof;
+        immutable pending = min(rxPendingBytes_, rxMemoryLimit);
+        if(perSample != 0 && numRecvSamples > (rxMemoryLimit - pending) / perSample) {
+            writer(cast(ubyte[1])['F']);
+            if(numRecvSamples <= ulong.max / perSample)
+                reportf(ErrType.COMMAND_REJECTED, name, "Receive request too large: %llu samples x %llu channels needs %llu bytes, %llu bytes are pending, limit %llu bytes",
+                        cast(ulong) numRecvSamples, channels, cast(ulong) numRecvSamples * perSample, cast(ulong) rxPendingBytes_, cast(ulong) rxMemoryLimit);
+            else
+                reportf(ErrType.COMMAND_REJECTED, name, "Receive request too large: %llu samples x %llu channels needs more than the limit, %llu bytes are pending, limit %llu bytes",
+                        cast(ulong) numRecvSamples, channels, cast(ulong) rxPendingBytes_, cast(ulong) rxMemoryLimit);
             return;
         }
 
@@ -491,11 +587,30 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
             return;
         }
 
-        foreach(size_t i, ThreadType t; this.threadList) {
-            // 各スレッドに受信要求を送る
-            auto req = this.makeReceiveRequest(t._numTotalStream, numRecvSamples);
-            enforce(t._requestWaitQueue.push(req));
+        // 全スレッドの分を先に確保し，どれか失敗したら何も積まずに断る
+        auto reqs = alloc.makeArray!(ThreadType.ReceiveRequest)(this.threadList.length);
+        scope(exit) alloc.dispose(reqs);
+        if(reqs.length != this.threadList.length) {
+            writer(cast(ubyte[1])['F']);
+            reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive request of %llu samples", cast(ulong) numRecvSamples);
+            return;
         }
+        bool allocated = true;
+        foreach(size_t i, ThreadType t; this.threadList) {
+            reqs[i] = this.makeReceiveRequest(t._numTotalStream, numRecvSamples);
+            auto b = cast(C[][]) reqs[i].buffer;
+            if(b.length != t._numTotalStream) allocated = false;
+            foreach(e; b) if(e.length != numRecvSamples) allocated = false;
+        }
+        if(!allocated) {
+            foreach(ref r; reqs) this.disposeReceiveRequest(r);
+            writer(cast(ubyte[1])['F']);
+            reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive request of %llu samples", cast(ulong) numRecvSamples);
+            return;
+        }
+
+        foreach(size_t i, ThreadType t; this.threadList)
+            enforce(t._requestWaitQueue.push(reqs[i]));
 
         // すべてのスレッドに受信要求を送ったら成功を返す
         writer(cast(ubyte[1])['S']);
@@ -504,6 +619,14 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
 
     void popReceiveResult(size_t maxResult, size_t minResult, scope void delegate(scope const(ubyte)[]) writer)
     {
+        // 満たせない数を待つと TCP スレッドが止まるので，断って結果の数 0 を返す．結果は取り出さない
+        if(maxResult < minResult || minResult > maxResultQueueLength) {
+            reportf(ErrType.COMMAND_REJECTED, name, "Invalid result count: max %llu, min %llu (max must be >= min, and min must be <= %llu); no result returned",
+                    cast(ulong) maxResult, cast(ulong) minResult, cast(ulong) maxResultQueueLength);
+            rawWriteValue!ulong(writer, 0);
+            return;
+        }
+
         // すべてのスレッドから取り出せる結果の数を計算する
         size_t numResult;
         while(1) {
@@ -552,7 +675,19 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
     size_t _alignSize = 4096;
     bool _initStreaming = true;
     size_t _maxCaptureSamples = size_t.max;
+    size_t _totalChannels;          // setup で数える，全ストリーマーのチャネル数の合計
+    bool _recordsOnDevice;          // 装置に録る受信器．PC 側に枠のバッファーを持たない
     IContinuousReceiver!C[] _streamers_tmp;
+
+
+    // alignSize の上限の検査．limit には効いた上限（サンプル数）を返す．通常の受信では枠のバッファーも rxMemoryLimit 以下にする
+    bool alignSizeAllowed(ulong a, out ulong limit)
+    {
+        limit = maxAlignSize;
+        immutable perSample = _totalChannels * C.sizeof;
+        if(!_recordsOnDevice && perSample != 0) limit = min(limit, cast(ulong) (rxMemoryLimit / perSample));
+        return a <= limit;
+    }
 
 
     size_t _numTotalStreamAllThread()
@@ -938,6 +1073,7 @@ unittest
     assert(reader.read!ulong == 30);    // 受信サンプル数
     assert(reader.readArray!C(30).equal(iota(30).map!(j => C(j, 0))));
     assert(dev.lastAlignSize == 16);
+    assert(ctrl.threadList[0]._receiveBuffers.length == 0);     // 録る受信器は枠を確保しない
 
     // 変更の後の要求は新しい alignSize で録る．0 は断られ，前の値が残る
     ulong[1] newAlign = [32];
@@ -1071,4 +1207,199 @@ unittest
         assert(f >= 25 && f % 10 == 0);     // 2 件目は 1 件目より後の格子から
         foreach(j, e; recv) assert(e == C(f + j, 0));
     }
+}
+
+
+// "maxReceiveBytes" の読み出し（#21）
+unittest
+{
+    import std.exception : assertThrown;
+    assert(parseMaxReceiveBytes(null) == defaultRxMemoryLimit());
+    assert(defaultRxMemoryLimit() > 0);
+    assert(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue(1000)]) == 1000);
+    assert(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue(16e9)]) == 16_000_000_000UL);
+    assert(parseMaxReceiveBytes(["maxReceiveBytes": parseJSON("16000000000")]) == 16_000_000_000UL);
+    assertThrown(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue(0)]));
+    assertThrown(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue(-5)]));
+    assertThrown(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue(0.0)]));
+    assertThrown(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue(1.5)]));
+    assertThrown(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue(1e30)]));
+    assertThrown(parseMaxReceiveBytes(["maxReceiveBytes": JSONValue("8e9")]));
+}
+
+
+// 受信の命令の値の検査（#21）：取得の最大数と最小数，受信要求の大きさ，alignSize の上限
+unittest
+{
+    import std;
+    import core.thread;
+    import core.time;
+    import errlog;
+    alias C = Complex!float;
+
+    class ZeroReceiver : IContinuousReceiver!C
+    {
+        size_t _numCh;
+        this(size_t n) { _numCh = n; }
+        string nameImpl() shared const @nogc { return "ZeroReceiver"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return _numCh; }
+        void singleReceive(scope C[][] signal, scope const(ubyte)[] q, scope size_t[] rxsamples) @nogc {
+            foreach(i, e; signal) { e[] = C(0, 0); rxsamples[i] = e.length; }
+        }
+        void startContinuousReceive(scope const(ubyte)[] q) @nogc {}
+        void stopContinuousReceive(scope const(ubyte)[] q) @nogc {}
+    }
+
+    immutable oldLimit = rxMemoryLimit;
+    scope(exit) rxMemoryLimit = oldLimit;
+
+    // 2 スレッド，合計 3 チャネル
+    auto ctrl = new CyclicRXController!C();
+    immutable nm = "TestLimit";
+    auto devs = [new ZeroReceiver(2), new ZeroReceiver(1)];
+    ctrl.setup(nm, devs.map!(a => cast(IStreamer) a).array(), ["alignSize": JSONValue(10)]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) ctrl.killDeviceThreads();
+    assert(ctrl.threadList.length == 2);
+    immutable perSample = 3 * C.sizeof;
+
+    ubyte[8] sub = 0;
+    immutable(ubyte)[] send(ubyte type, ulong[] args = []) {
+        immutable(ubyte)[] resp;
+        ctrl.processMessage(sub ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){ resp ~= buf; });
+        return resp;
+    }
+    immutable(ubyte)[] request(ulong n) { return send(0b00010100, [n]); }
+    immutable(ubyte)[] fetch(ulong maxN, ulong minN) { return send(0b00010101, [maxN, minN]); }
+    void waitFor(bool delegate() cond) {
+        immutable deadline = MonoTime.currTime + 10.seconds;
+        while(!cond()) { assert(MonoTime.currTime < deadline); Thread.yield(); }
+    }
+    void waitDone(size_t n) { waitFor(() => ctrl.threadList.all!(t => t._requestDoneQueue.length >= n)); }
+    immutable ubyte[8] zero8 = 0;
+    immutable F = [cast(ubyte)'F'];
+    immutable S = [cast(ubyte)'S'];
+    immutable base = rxPendingBytes_;
+
+    // 1，2：取得の値の誤りは数 0 だけを返し，結果は取り出さない
+    rxMemoryLimit = base + 100 * perSample;
+    assert(request(5) == S);
+    waitDone(1);
+    errlog.resetForTest();
+    assert(fetch(1, 2) == zero8);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "Invalid result count: max 1, min 2") == 1);
+    errlog.resetForTest();
+    assert(fetch(2000, 1025) == zero8);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "Invalid result count: max 2000, min 1025") == 1);
+    foreach(k; 0 .. ctrl.threadList.length) assert(ctrl.threadList[k]._requestDoneQueue.length == 1);
+    errlog.resetForTest();
+    assert(fetch(0, 0) == zero8);       // 今までどおり
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm) == 0);
+    assert(fetch(1, 1).length == 8 + 8 + 3 * (8 + 5 * C.sizeof));   // 先に完了していた結果は残っている
+    assert(rxPendingBytes_ == base);
+
+    // 3：長さ 0
+    errlog.resetForTest();
+    assert(request(0) == F);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "Receive request of 0 samples") == 1);
+
+    // 4：上限ちょうどは通り，1 サンプル超えると断られる．取り出すと合計が戻る
+    assert(request(100) == S);
+    errlog.resetForTest();
+    assert(request(1) == F);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "Receive request too large") == 1);
+    waitDone(1);
+    assert(fetch(1, 1).length > 8);
+    assert(rxPendingBytes_ == base);
+    assert(request(100) == S);
+    waitDone(1);
+    fetch(1, 1);
+    assert(rxPendingBytes_ == base);
+
+    // 5：デバイススレッドを止めて積む．件数が 1024 に届く前に合計で断られる
+    ctrl.pauseDeviceThreads();
+    waitFor(() => ctrl.threadList.all!(t => t.state == IControllerThread.State.PAUSE));
+    rxMemoryLimit = base + 50 * perSample;
+    size_t accepted;
+    while(request(10) == S) { ++accepted; assert(accepted < 1024); }
+    assert(accepted == 5);
+
+    // 6，7：巨大な要求は落ちずに断られ，どのスレッドの待ち行列にも積まれない
+    foreach(k; 0 .. ctrl.threadList.length) assert(ctrl.threadList[k]._requestWaitQueue.length == 5);
+    errlog.resetForTest();
+    assert(request(ulong.max) == F);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "Receive request too large: 18446744073709551615 samples x 3 channels needs more than the limit") == 1);
+    foreach(k; 0 .. ctrl.threadList.length) assert(ctrl.threadList[k]._requestWaitQueue.length == 5);
+    assert(rxPendingBytes_ == base + 50 * perSample);
+    ctrl.resumeDeviceThreads();
+    waitDone(5);
+    fetch(5, 5);
+    assert(rxPendingBytes_ == base);
+
+    // 8：alignSize の上限．断られると前の値が残る
+    rxMemoryLimit = 1000 * perSample;
+    errlog.resetForTest();
+    send(0b00010011, [1001]);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "alignSize of 1001 exceeds the limit 1000; alignSize not changed") == 1);
+    assert(ctrl._alignSize == 10);
+    send(0b00010011, [1000]);
+    assert(ctrl._alignSize == 1000);
+    rxMemoryLimit = size_t.max / 2;
+    errlog.resetForTest();
+    send(0b00010011, [(1UL << 32) + 1]);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "alignSize of 4294967297 exceeds the limit 4294967296") == 1);
+    assert(ctrl._alignSize == 1000);
+
+    // 10：設定 JSON の alignSize が上限を超えると setup が例外を投げる
+    auto streamers() { return [cast(IStreamer) new ZeroReceiver(1)]; }
+    assertThrown(new CyclicRXController!C().setup("TestSetupBig", streamers(), ["alignSize": JSONValue(1UL << 33)]));
+    rxMemoryLimit = 10 * C.sizeof;
+    assertThrown(new CyclicRXController!C().setup("TestSetupBig", streamers(), ["alignSize": JSONValue(11)]));
+    new CyclicRXController!C().setup("TestSetupOk", streamers(), ["alignSize": JSONValue(10)]);
+}
+
+
+// 装置に録る受信器：alignSize の枠の検査は掛からず，2^32 の検査は掛かる（#21）
+unittest
+{
+    import std;
+    import errlog;
+    alias C = Complex!float;
+
+    class Cap : IAlignedCaptureReceiver!C
+    {
+        string nameImpl() shared const @nogc { return "Cap"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void singleReceive(scope C[][], scope const(ubyte)[], scope size_t[]) @nogc { assert(0); }
+        void startContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
+        size_t maxCaptureSamples() @nogc { return 100; }
+        bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc { return true; }
+    }
+
+    immutable oldLimit = rxMemoryLimit;
+    scope(exit) rxMemoryLimit = oldLimit;
+    rxMemoryLimit = C.sizeof;       // 通常の受信なら alignSize 1 しか通らない
+
+    auto ctrl = new CyclicRXController!C();
+    ctrl.setup("TestCapLimit", [cast(IStreamer) new Cap], ["alignSize": JSONValue(16)]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) ctrl.killDeviceThreads();
+
+    ubyte[8] sub = 0;
+    void changeAlign(ulong a) {
+        ulong[1] arg = [a];
+        ctrl.processMessage(sub ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) arg[], (scope const(ubyte)[] buf){});
+    }
+    errlog.resetForTest();
+    changeAlign(1000);
+    assert(ctrl._alignSize == 1000);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCapLimit") == 0);
+    changeAlign((1UL << 32) + 1);
+    assert(ctrl._alignSize == 1000);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCapLimit", "alignSize of 4294967297 exceeds the limit 4294967296") == 1);
 }

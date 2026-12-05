@@ -43,6 +43,7 @@ import tcp_iface;
 
 import msgqueue;
 import controller;
+import controller.cyclicrx : rxMemoryLimit, parseMaxReceiveBytes;
 import device;
 import dispatcher;
 import multithread;
@@ -125,6 +126,10 @@ void main(string[] args)
 
 void mainImpl(C)(JSONValue[string] settings)
 {
+    // コントローラの setup が alignSize の検査に使うので，その前に入れる（#21）
+    rxMemoryLimit = parseMaxReceiveBytes(settings);
+    writefln("[EzSDR] maxReceiveBytes = %s", rxMemoryLimit);
+
     LocalRef!(shared(IDevice))[string] devs;
     IController[string] ctrls;
 
