@@ -8,6 +8,7 @@
 * `UHD_RFNoC`に，ReplayブロックのDRAMに録ってから読み出す受信（`"rx-streamers"`の`"replay"`）を追加（#9）
 * `UHD_RFNoC`の送信Replayと設定の入口で，黙って失敗する・サーバが落ちる不具合を修正（#10〜#14）
 * `MultiUSRP`で，`"clockref"`，`"timeref"`，`"tx-subdev"`，`"rx-subdev"`が2台目以降のUSRPに効かなかった不具合を修正（#18）
+* v2・v1形式の設定JSONを，起動時にv3の設定へ自動で変換するようにした（#26）．あわせて`SimpleClient.sync()`が全デバイスの時刻合わせを待ってから戻るようにした（#29）
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
 
 ## Replayブロックを使った受信（#9）
@@ -52,6 +53,35 @@ client.fetchErrors()                                   # 記録を読む
 
 `master`に入っているもの：記録簿，問い合わせ命令，Pythonクライアント，コントローラ・ディスパッチャ・TCPでの記録（段階1〜4a）．
 送信信号の設定命令で，信号の本数がチャネル数より少ないときは，命令全体を断るようにしました（`TX_SIGNAL_REJECTED`）．
+
+## v2・v1形式の設定JSONの変換（#26，#29）
+
+`"version": 2`の設定，または`"version"`のない（v1形式の）設定を渡すと，サーバは起動時にv3の設定へ変換します．
+変換したv3のJSONと注意の行（`[EzSDR][v2->v3] WARNING: ...`）を標準出力に表示してから起動するので，表示されたJSONを保存すれば移行できます．
+`"version"`が2でも3でもないときと，変換できない設定は，キーの場所を書いたメッセージで断ります．
+
+* `xcvr`，`tx`，`rx`の順に，v2の要素1つがデバイス`USRP0`，`USRP1`，…の1つになり，コントローラは`TX{i}`，`RX{i}`（v2のTCPの番号）になります．`SimpleClient`の`tidx`・`ridx`がそのまま通ります．
+* v2の起動時の時刻合わせはなくなります．送受信の先頭を揃えるには`SimpleClient.sync()`を呼んでください．`gain`を省略すると0 dBになるなど，v2と動きが違う点は注意の行に出ます．
+* v1形式の変換が，`tx-args`・`rx-args`，`timesync`，`recv_align`を写していなかった不具合を直しました．
+* 変換の関数は`source/app.d`から`source/settingfile.d`に移しました．
+* 使い方と対応の決まりは`docs/v3.md`の「v2の設定からの移行」を参照してください．実機では未確認です（同じUSRPを2つのデバイスで開けるか，など）．
+
+```json
+{ "version": 2, "tx": [{ "args": "addr0=192.168.41.31", "rate": 20e6, "freq": 2.4e9, "gain": 30, "channels": "0", "timesync": true }], "port": 8888 }
+```
+
+↓（抜粋）
+
+```json
+"devices": { "USRP0": { "type": "MultiUSRP", "mode": "TX", "args": "addr0=192.168.41.31",
+    "tx-channels": [{ "for-channels": [0], "rate": 20e6, "freq": 2.4e9, "gain": 30 }], "tx-streamers": [{ "channels": [0] }] } },
+"controllers": { "TX0": { "type": "CyclicTX", "streamers": ["USRP0:TX:0"] } }
+```
+
+`SimpleClient.sync()`は，時刻合わせの完了を`USRP0`だけでなく全デバイスについて待ってから戻るようにしました（#29）．
+`wait_set_time_unknown_pps`を全デバイスへの`setParam`で送り，その直後にエラー問い合わせの往復を1回入れます．サーバは同じ接続の命令を順に処理するので，その応答が返った時点で全デバイスの待ちが終わっています．
+`errors="ignore"`のときと古いサーバでは，従来どおり`USRP0`への`getParam`で待ちます（変換が出す設定には必ず`USRP0`があります）．
+デバイスが複数のサーバでも動きます．
 
 ## ブランチ`work/err-uhd`（未取り込み．実機で未確認）
 

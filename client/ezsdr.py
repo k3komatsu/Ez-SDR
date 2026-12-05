@@ -587,7 +587,12 @@ class SimpleClient:
             time.sleep(1)
             self.client.setParamToAllDevice("set_time_unknown_pps_to_zero", "[]")
             time.sleep(1)
-            self.client.getParamFromDevice("USRP0", "wait_set_time_unknown_pps")
+            self.client.setParamToAllDevice("wait_set_time_unknown_pps", "[]")
+            if self.client.supportsErrors:
+                # setParamは応答が無い．サーバは同じ接続の命令を順に処理するので，この往復の応答が返れば全デバイスの待ちが終わっている
+                self.client._query(2**64 - 1, 0, "")
+            else:
+                self.client.getParamFromDevice("USRP0", "wait_set_time_unknown_pps")
 
             for e in self.txs:
                 e.startTransmitLoop(onTime(0.2))

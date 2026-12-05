@@ -2,7 +2,11 @@ module settingfile;
 
 import std.json;
 import std.exception : enforce;
-import std.algorithm : startsWith, endsWith;
+import std.algorithm : startsWith, endsWith, sort, canFind, map, all, splitter, findSplit, count;
+import std.array : array;
+import std.range : repeat;
+import std.format : format;
+import std.string : strip;
 import std.conv : to;
 import std.ascii : isDigit, isAlpha;
 import std.stdio;
@@ -243,4 +247,652 @@ unittest
     consts["C"] = JSONValue("!COMPUTE(A - 5)");
     assert(evaluateExpression("(A / B) * (B + 3) - C", consts, allConstsEvaluated).isNaN);
     assert(allConstsEvaluated == false);
+}
+
+
+
+// 設定のversionを調べ，v1またはv2ならv3に変換する．変換したらtrueを返す．
+// warningsには，変換はしたがv2と動きが違う点を1行ずつ入れる．
+bool convertSettingJSONToV3(ref JSONValue[string] settings, out string[] warnings)
+{
+    if("version" !in settings) {
+        settings = convertSettingJSONFromV1ToV2(settings);
+    } else {
+        auto v = settings["version"];
+        const isInt = v.type == JSONType.integer || v.type == JSONType.uinteger;
+        const num = v.type == JSONType.integer ? v.integer : (v.type == JSONType.uinteger ? cast(long)v.uinteger : -1);
+        if(isInt && num == 3)
+            return false;
+        if(!(isInt && num == 2))
+            throw new Exception(format("[EzSDR] Unsupported config version %s (supported: 2 and 3).", v.toString()));
+    }
+
+    settings = convertSettingJSONFromV2ToV3(settings, warnings);
+    return true;
+}
+
+
+JSONValue[string] convertSettingJSONFromV1ToV2(JSONValue[string] oldSettings)
+{
+    JSONValue[string] dst;
+    foreach(dir; ["tx", "rx"]) {
+        if(dir ~ "-args" !in oldSettings)
+            continue;
+
+        JSONValue[string] o;
+        foreach(k; ["args", "rate", "freq", "gain", "ant", "subdev", "bw", "channels"])
+            if(dir ~ "-" ~ k in oldSettings) o[k] = oldSettings[dir ~ "-" ~ k];
+        foreach(k; ["clockref", "timeref", "timesync", "settling"])
+            if(k in oldSettings) o[k] = oldSettings[k];
+        if(dir ~ "_int_n" in oldSettings) o["int_n"] = oldSettings[dir ~ "_int_n"];
+        if(dir == "rx" && "recv_align" in oldSettings) o["alignsize"] = oldSettings["recv_align"];
+
+        dst[dir] = JSONValue([JSONValue(o)]);
+    }
+
+    if("port" in oldSettings)   dst["port"] = oldSettings["port"];
+    if("otw" in oldSettings)    dst["otwfmt"] = oldSettings["otw"];
+    if("cpufmt" in oldSettings) dst["cpufmt"] = oldSettings["cpufmt"];
+    dst["version"] = 2;
+
+    return dst;
+}
+
+
+private
+bool isAddrKey(string k)
+{
+    return k.startsWith("addr") && k[4 .. $].all!isDigit;
+}
+
+// argsに書かれたaddr<数字>の値（ソート済み）
+private
+string[] addrValues(string args)
+{
+    string[] r;
+    foreach(tok; args.splitter(',')) {
+        auto kv = tok.findSplit("=");
+        if(isAddrKey(kv[0].strip)) r ~= kv[2].strip;
+    }
+    sort(r);
+    return r;
+}
+
+// マザーボードの数．UHDのseparate_device_addrと同じ決まりで，数字で終わるキーの添字の最大値+1（無ければ1）．
+// 古い書き方 addr=<空白区切りの複数のアドレス> は，空白で分けた数．
+private
+size_t countMotherboards(string args)
+{
+    size_t n = 1;
+    foreach(tok; args.splitter(',')) {
+        auto kv = tok.findSplit("=");
+        auto k = kv[0].strip;
+        auto v = kv[2].strip;
+        if(k == "addr" && v.length > 0) {
+            auto cnt = v.splitter(' ').array.length;
+            if(cnt > 1) return cnt;
+        }
+
+        size_t d = 0;
+        while(d < k.length && isDigit(k[k.length - 1 - d])) d++;
+        auto prefix = k[0 .. $ - d];
+        if(d == 0 || prefix.length < 2 || isDigit(prefix[0]))
+            continue;
+        // 正規表現 ^(\D+\d*\D+)(\d*)$ の前半：数字の連なりは高々1つ
+        size_t runs = 0;
+        foreach(i, c; prefix)
+            if(isDigit(c) && (i == 0 || !isDigit(prefix[i - 1]))) runs++;
+        if(runs > 1)
+            continue;
+
+        size_t idx;
+        try idx = k[$ - d .. $].to!size_t;
+        catch(Exception) continue;
+        if(idx + 1 > n) n = idx + 1;
+    }
+    return n;
+}
+
+
+// v2の設定をv3に変換する．対応の決まりは，docs/v3.mdの「v2の設定からの移行」を参照．
+JSONValue[string] convertSettingJSONFromV2ToV3(JSONValue[string] src, out string[] warnings)
+{
+    bool anyTimesync = false;
+
+    void need(bool cond, string loc, string msg) {
+        if(!cond)
+            throw new Exception("[EzSDR] Cannot convert the v2 config: " ~ (loc.length ? loc ~ ": " : "") ~ msg);
+    }
+    void warn(string loc, string msg) {
+        warnings ~= "[EzSDR][v2->v3] WARNING: " ~ (loc.length ? loc ~ ": " : "") ~ msg;
+    }
+    bool has(JSONValue[string] o, string k) {
+        return (k in o) !is null;
+    }
+    void checkKeys(JSONValue[string] o, string loc, string[] known) {
+        foreach(k; sort(o.keys))
+            if(!known.canFind(k))
+                warn(loc, format("unknown key '%s' is ignored.", k));
+    }
+    string getStr(JSONValue[string] o, string key, string loc) {
+        need(o[key].type == JSONType.string, loc ~ "." ~ key, "must be a string.");
+        return o[key].str;
+    }
+    JSONValue[] getList(string key) {
+        if(!has(src, key)) return null;
+        enum msg = "must be an array of objects.";
+        need(src[key].type == JSONType.array, "", format("'%s' %s", key, msg));
+        foreach(e; src[key].array)
+            need(e.type == JSONType.object, "", format("'%s' %s", key, msg));
+        return src[key].array;
+    }
+    JSONValue strArray(string s, size_t n) {
+        return JSONValue(repeat(JSONValue(s), n).array);
+    }
+    long[] parseChannels(JSONValue v, string loc) {
+        enum msg = "must be a non-empty list of channel numbers.";
+        long[] r;
+        if(v.type == JSONType.string) {
+            foreach(t; v.str.splitter(',')) {
+                try r ~= t.strip.to!uint;
+                catch(Exception) need(false, loc, msg);
+            }
+        } else {
+            need(v.type == JSONType.array, loc, msg);
+            foreach(x; v.array) {
+                need(x.type == JSONType.integer || x.type == JSONType.uinteger, loc, msg);
+                long c = x.type == JSONType.integer ? x.integer : cast(long)x.uinteger;
+                need(c >= 0, loc, msg);
+                r ~= c;
+            }
+        }
+        need(r.length > 0, loc, msg);
+        return r;
+    }
+
+    // args，clockref，timeref，timesync，settlingを読んでデバイスの骨組みを作る
+    JSONValue[string] makeDevice(JSONValue[string] e, string loc, string mode) {
+        need(has(e, "args"), loc, "'args' is required.");
+        auto args = getStr(e, "args", loc);
+        JSONValue[string] dev;
+        dev["type"] = JSONValue("MultiUSRP");
+        dev["mode"] = JSONValue(mode);
+        dev["args"] = JSONValue(args);
+        foreach(k; ["clockref", "timeref"])
+            if(has(e, k)) dev[k] = strArray(getStr(e, k, loc), countMotherboards(args));
+
+        if(has(e, "timesync")) {
+            need(e["timesync"].type == JSONType.true_ || e["timesync"].type == JSONType.false_, loc ~ ".timesync", "must be a boolean.");
+            if(e["timesync"].type == JSONType.true_) anyTimesync = true;
+        }
+        if(!has(e, "timesync") || e["timesync"].type != JSONType.true_)
+            warn(loc, "timesync is false, but SimpleClient.sync() always uses PPS in v3.");
+        if(has(e, "settling"))
+            warn("", loc ~ ".settling is ignored in v3.");
+        return dev;
+    }
+
+    // channels，subdev，rate，freq，gain，bw，ant，int_nを，チャネルごとの項目に直す
+    void convertDir(ref JSONValue[string] dev, JSONValue[string] d, string loc, string dir, string devfmt) {
+        need(has(d, "channels"), loc, "'channels' is required.");
+        need(has(d, "rate"), loc, "'rate' is required.");
+        need(has(d, "freq"), loc, "'freq' is required.");
+        auto chans = parseChannels(d["channels"], loc ~ ".channels");
+
+        static bool isNum(JSONValue v) {
+            return v.type == JSONType.integer || v.type == JSONType.uinteger || v.type == JSONType.float_;
+        }
+        static double numOf(JSONValue v) {
+            return v.type == JSONType.integer ? v.integer : (v.type == JSONType.uinteger ? v.uinteger : v.floating);
+        }
+        need(isNum(d["rate"]), loc ~ ".rate", "must be a number.");
+        foreach(k; ["freq", "gain", "bw", "int_n"]) {
+            if(!has(d, k)) continue;
+            auto isOk = (JSONValue v) => k == "int_n" ? (v.type == JSONType.true_ || v.type == JSONType.false_) : isNum(v);
+            auto what = k == "int_n" ? "a boolean" : "a number";
+            if(d[k].type == JSONType.array) {
+                need(d[k].array.length == chans.length, loc ~ "." ~ k,
+                     format("has %d values but 'channels' has %d.", d[k].array.length, chans.length));
+                foreach(j, v; d[k].array)
+                    need(isOk(v), format("%s.%s[%d]", loc, k, j), "must be " ~ what ~ ".");
+            } else {
+                need(isOk(d[k]), loc ~ "." ~ k, format("must be %s%s.", what, k == "int_n" ? " or an array of booleans" : " or an array of numbers"));
+            }
+        }
+        JSONValue pick(string k, size_t i) {
+            return d[k].type == JSONType.array ? d[k].array[i] : d[k];
+        }
+
+        JSONValue[] entries;
+        foreach(i, c; chans) {
+            JSONValue[string] ent;
+            ent["for-channels"] = JSONValue([JSONValue(c)]);
+            ent["rate"] = d["rate"];
+            ent["freq"] = pick("freq", i);
+            foreach(k; ["gain", "bw"])
+                if(has(d, k)) ent[k] = pick(k, i);
+            // v3は正のbwだけ設定する（v2は0でも設定していた）
+            // スカラーは全チャネル共通なので，注意は1回だけ
+            if(has(d, "bw") && numOf(pick("bw", i)) <= 0 && (d["bw"].type == JSONType.array || i == 0))
+                warn(d["bw"].type == JSONType.array ? format("%s.bw[%d]", loc, i) : loc ~ ".bw",
+                     format("%s is not applied in v3 (only positive values are set).", pick("bw", i).toString()));
+            if(has(d, "ant")) {
+                getStr(d, "ant", loc);
+                ent["ant"] = d["ant"];
+            }
+            // v3はキーがあるだけでinteger-Nにするので，trueのチャネルだけ書く
+            if(has(d, "int_n") && pick("int_n", i).type == JSONType.true_)
+                ent["int_n"] = JSONValue(true);
+            entries ~= JSONValue(ent);
+        }
+
+        if(!has(d, "gain"))
+            warn(loc, "'gain' is not specified. v3 sets 0 dB.");
+        if(has(d, "subdev"))
+            dev[dir ~ "-subdev"] = strArray(getStr(d, "subdev", loc), countMotherboards(dev["args"].str));
+
+        JSONValue[string] st;
+        st["channels"] = JSONValue(chans.map!(c => JSONValue(c)).array);
+        if(devfmt !is null) st["devfmt"] = JSONValue(devfmt);
+        dev[dir ~ "-channels"] = JSONValue(entries);
+        dev[dir ~ "-streamers"] = JSONValue([JSONValue(st)]);
+    }
+
+    void checkAlign(JSONValue[string] e, string loc) {
+        if(!has(e, "alignsize")) return;
+        auto v = e["alignsize"];
+        need((v.type == JSONType.integer && v.integer > 0) || (v.type == JSONType.uinteger && v.uinteger > 0),
+             loc ~ ".alignsize", "must be a positive integer.");
+    }
+
+    JSONValue[string] mkCtrl(string type, string streamer) {
+        JSONValue[string] c;
+        c["type"] = JSONValue(type);
+        c["streamers"] = JSONValue([JSONValue(streamer)]);
+        return c;
+    }
+
+    if(has(src, "cpufmt")) {
+        auto s = getStr(src, "cpufmt", "");
+        need(s == "fc32", "cpufmt", format("only \"fc32\" is supported, got \"%s\".", s));
+    }
+    string devfmt = null;
+    if(has(src, "otwfmt")) {
+        auto s = getStr(src, "otwfmt", "");
+        if(s == "sc8") devfmt = "ComplexInt8";
+        else need(s == "sc16", "otwfmt", format("only \"sc16\" and \"sc8\" can be converted, got \"%s\".", s));
+    }
+
+    auto xcvrs = getList("xcvr");
+    auto txs = getList("tx");
+    auto rxs = getList("rx");
+    need(xcvrs.length + txs.length + rxs.length > 0, "", "none of 'xcvr', 'tx', 'rx' is present.");
+    checkKeys(src, "", ["version", "xcvr", "tx", "rx", "port", "cpufmt", "otwfmt", "CONSTANTS"]);
+
+    enum txKeys = ["args", "timeref", "clockref", "channels", "subdev", "rate", "freq", "gain", "bw", "ant", "int_n", "timesync", "settling"];
+    enum dirKeys = ["channels", "subdev", "rate", "freq", "gain", "bw", "ant", "int_n"];
+
+    JSONValue[string] devices, ctrls;
+    const nX = xcvrs.length, nT = txs.length;
+
+    foreach(i, ex; xcvrs) {
+        auto loc = format("xcvr[%d]", i);
+        auto e = ex.object;
+        checkKeys(e, loc, ["args", "timeref", "clockref", "timesync", "settling", "alignsize", "tx", "rx"]);
+        checkAlign(e, loc);
+        auto dev = makeDevice(e, loc, "TRX");
+        foreach(dir; ["tx", "rx"]) {
+            need(has(e, dir), loc, format("'%s' is required.", dir));
+            need(e[dir].type == JSONType.object, loc ~ "." ~ dir, "must be an object.");
+            checkKeys(e[dir].object, loc ~ "." ~ dir, dirKeys);
+            convertDir(dev, e[dir].object, loc ~ "." ~ dir, dir, devfmt);
+        }
+        auto name = format("USRP%d", i);
+        devices[name] = JSONValue(dev);
+        ctrls[format("TX%d", i)] = JSONValue(mkCtrl("CyclicTX", name ~ ":TX:0"));
+        auto rc = mkCtrl("CyclicRX", name ~ ":RX:0");
+        if(has(e, "alignsize")) rc["alignSize"] = e["alignsize"];
+        ctrls[format("RX%d", i)] = JSONValue(rc);
+    }
+
+    foreach(j, ex; txs) {
+        auto loc = format("tx[%d]", j);
+        auto e = ex.object;
+        checkKeys(e, loc, txKeys);
+        auto dev = makeDevice(e, loc, "TX");
+        convertDir(dev, e, loc, "tx", devfmt);
+        auto name = format("USRP%d", nX + j);
+        devices[name] = JSONValue(dev);
+        ctrls[format("TX%d", nX + j)] = JSONValue(mkCtrl("CyclicTX", name ~ ":TX:0"));
+    }
+
+    foreach(k, ex; rxs) {
+        auto loc = format("rx[%d]", k);
+        auto e = ex.object;
+        checkKeys(e, loc, txKeys ~ "alignsize");
+        checkAlign(e, loc);
+        auto dev = makeDevice(e, loc, "RX");
+        convertDir(dev, e, loc, "rx", devfmt);
+        auto name = format("USRP%d", nX + nT + k);
+        devices[name] = JSONValue(dev);
+        auto rc = mkCtrl("CyclicRX", name ~ ":RX:0");
+        if(has(e, "alignsize")) rc["alignSize"] = e["alignsize"];
+        ctrls[format("RX%d", nX + k)] = JSONValue(rc);
+    }
+
+    // txとrxが同じアドレスを指すとき，TRXにまとめることを勧める
+    foreach(j, tj; txs) foreach(k, rk; rxs) {
+        auto a = addrValues(tj.object["args"].str);
+        if(a.length > 0 && a == addrValues(rk.object["args"].str))
+            warn("", format("USRP%d and USRP%d have the same address. Consider merging them into one \"TRX\" device (see config_examples/x310_UBX_TXRX_v3.json).", nX + j, nX + nT + k));
+    }
+    if(anyTimesync)
+        warn("", "timesync: v3 does not synchronize at startup. Call SimpleClient.sync() from the client.");
+
+    JSONValue[string] dst;
+    dst["version"] = JSONValue(3);
+    dst["devices"] = JSONValue(devices);
+    dst["controllers"] = JSONValue(ctrls);
+    if(has(src, "port")) dst["port"] = src["port"];
+    return dst;
+}
+
+
+JSONValue[] getListOrAAFromJSON(JSONValue json, string nameKey = "name")
+{
+    JSONValue[] dst;
+
+    if(json.type == JSONType.array) {
+        foreach(e; json.array) {
+            enforce(nameKey in e.object, format("Each element must have the key '%s'.", nameKey));
+            enforce(e.type == JSONType.object, "Each element must be an object.");
+
+            dst ~= e;
+        }
+
+        return dst;
+    } else {
+        // 連想配列形式なら，キーでソートして配列に変換する
+        auto keys = json.object.keys;
+        keys.sort();
+
+        foreach(string key; keys) {
+            auto e = json.object[key];
+            enforce(e.type == JSONType.object, "Each element must be an object.");
+            enforce(!(nameKey in e.object), format("Each element must not have the key '%s' when using associative array format.", nameKey));
+
+            e[nameKey] = key;
+            dst ~= e;
+        }
+    }
+
+    return dst;
+}
+
+
+version(unittest)
+{
+    private JSONValue[string] J(string s) { return parseJSON(s).object; }
+
+    private bool anyWarn(string[] w, string part) { return w.canFind!(x => x.canFind(part)); }
+
+    private string errorOf(string json) {
+        string[] w;
+        // dip1008のもとでは，catchの外に出した例外は解放されるので，catchの中でmsgを複製する
+        try convertSettingJSONToV3(J(json), w);
+        catch(Exception ex) return ex.msg.idup;
+        assert(false, "no exception: " ~ json);
+    }
+
+    private bool convertForTest(string json, out JSONValue[string] dst, out string[] w) {
+        dst = J(json);
+        return convertSettingJSONToV3(dst, w);
+    }
+}
+
+// x310_UBX_TXRX.json相当．出力を全文で比べる
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    assert(convertForTest(`{
+        "version": 2,
+        "tx": [{ "args": "addr0=192.168.41.31,send_frame_size=9000", "timesync": true,
+                 "__comment__timeref": "external", "__comment__clockref": "external",
+                 "rate": 20e6, "freq": 2.4e9, "gain": 30, "channels": "0", "subdev": "A:0", "ant": "TX/RX" }],
+        "rx": [{ "args": "addr0=192.168.41.31,recv_frame_size=9000", "timesync": true,
+                 "__comment__timeref": "external", "__comment__clockref": "external",
+                 "rate": 20e6, "freq": 2.4e9, "gain": 30, "channels": "0", "subdev": "A:0", "ant": "RX2" }],
+        "port": 8888 }`, dst, w));
+
+    auto expected = parseJSON(`{
+        "version": 3,
+        "devices": {
+            "USRP0": { "type": "MultiUSRP", "mode": "TX", "args": "addr0=192.168.41.31,send_frame_size=9000",
+                "tx-subdev": ["A:0"],
+                "tx-channels": [ { "for-channels": [0], "rate": 20e6, "freq": 2.4e9, "gain": 30, "ant": "TX/RX" } ],
+                "tx-streamers": [ { "channels": [0] } ] },
+            "USRP1": { "type": "MultiUSRP", "mode": "RX", "args": "addr0=192.168.41.31,recv_frame_size=9000",
+                "rx-subdev": ["A:0"],
+                "rx-channels": [ { "for-channels": [0], "rate": 20e6, "freq": 2.4e9, "gain": 30, "ant": "RX2" } ],
+                "rx-streamers": [ { "channels": [0] } ] }
+        },
+        "controllers": {
+            "TX0": { "type": "CyclicTX", "streamers": ["USRP0:TX:0"] },
+            "RX0": { "type": "CyclicRX", "streamers": ["USRP1:RX:0"] }
+        },
+        "port": 8888 }`);
+    assert(JSONValue(dst) == expected, JSONValue(dst).toPrettyString);
+
+    // 知らないキー4つ，同じアドレス，timesync
+    assert(w.length == 6, w.to!string);
+    assert(w.canFind!(x => x.canFind("tx[0]: unknown key '__comment__timeref' is ignored.")));
+    assert(anyWarn(w, "USRP0 and USRP1 have the same address"));
+    assert(anyWarn(w, "Call SimpleClient.sync()"));
+}
+
+// n210_XCVR2.json相当
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    convertForTest(`{ "version": 2, "xcvr": [
+        { "args": "addr0=192.168.10.211", "timesync": true, "timeref": "external", "clockref": "external",
+          "tx": { "rate": 10e6, "freq": 2.40e9, "gain": 30, "channels": "0", "ant": "J1" },
+          "rx": { "rate": 10e6, "freq": 2.40e9, "gain": 30, "channels": "0", "ant": "J1" } },
+        { "args": "addr0=192.168.10.212", "timesync": true, "timeref": "external", "clockref": "external",
+          "tx": { "rate": 10e6, "freq": 2.50e9, "gain": 30, "channels": "0", "ant": "J1" },
+          "rx": { "rate": 10e6, "freq": 2.50e9, "gain": 30, "channels": "0", "ant": "J1" } } ],
+        "port": 8888 }`, dst, w);
+    auto d = dst["devices"].object;
+    auto c = dst["controllers"].object;
+    assert(d.length == 2 && c.length == 4);
+    assert(d["USRP1"]["mode"].str == "TRX");
+    assert(d["USRP1"]["clockref"] == parseJSON(`["external"]`));
+    assert(d["USRP1"]["timeref"] == parseJSON(`["external"]`));
+    assert(d["USRP1"]["tx-channels"][0]["freq"].floating == 2.5e9);
+    assert(d["USRP1"]["rx-channels"][0]["ant"].str == "J1");
+    assert(c["TX1"]["streamers"][0].str == "USRP1:TX:0");
+    assert(c["RX0"]["streamers"][0].str == "USRP0:RX:0");
+    assert(c["RX0"]["type"].str == "CyclicRX" && c["TX0"]["type"].str == "CyclicTX");
+    assert(w.length == 1 && anyWarn(w, "Call SimpleClient.sync()"), w.to!string);
+}
+
+// xcvr 1つ + tx 1つ + rx 1つの番号
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    enum ch = `"rate": 1e6, "freq": 1e9, "gain": 0, "channels": [0]`;
+    convertForTest(`{ "version": 2,
+        "xcvr": [{ "args": "addr0=1.1.1.1", "tx": { ` ~ ch ~ ` }, "rx": { ` ~ ch ~ ` } }],
+        "tx": [{ "args": "addr0=1.1.1.2", ` ~ ch ~ ` }],
+        "rx": [{ "args": "addr0=1.1.1.3", ` ~ ch ~ ` }] }`, dst, w);
+    auto d = dst["devices"].object;
+    auto c = dst["controllers"].object;
+    assert(d.length == 3 && c.length == 4);
+    assert(d["USRP0"]["mode"].str == "TRX" && d["USRP1"]["mode"].str == "TX" && d["USRP2"]["mode"].str == "RX");
+    assert(c["TX0"]["streamers"][0].str == "USRP0:TX:0");
+    assert(c["TX1"]["streamers"][0].str == "USRP1:TX:0");
+    assert(c["RX0"]["streamers"][0].str == "USRP0:RX:0");
+    assert(c["RX1"]["streamers"][0].str == "USRP2:RX:0");
+    assert("port" !in dst);
+}
+
+// channels "0,1"，freq と int_n の配列
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    convertForTest(`{ "version": 2, "tx": [{ "args": "addr0=1.1.1.1", "rate": 1e6, "channels": "0,1",
+        "freq": [2.4e9, 2.5e9], "int_n": [true, false], "gain": [10, 20], "bw": 5e6 }] }`, dst, w);
+    auto d = dst["devices"]["USRP0"];
+    auto e = d["tx-channels"].array;
+    assert(e.length == 2);
+    assert(e[0]["for-channels"] == parseJSON(`[0]`) && e[1]["for-channels"] == parseJSON(`[1]`));
+    assert(e[0]["freq"].floating == 2.4e9 && e[1]["freq"].floating == 2.5e9);
+    assert(e[0]["gain"].integer == 10 && e[1]["gain"].integer == 20);
+    assert(e[0]["bw"].floating == 5e6 && e[1]["bw"].floating == 5e6);
+    assert("int_n" in e[0].object && e[0]["int_n"].type == JSONType.true_);
+    assert("int_n" !in e[1].object);
+    assert(d["tx-streamers"][0]["channels"] == parseJSON(`[0, 1]`));
+}
+
+// addr0, addr1 で clockref などが2要素になる
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    convertForTest(`{ "version": 2, "rx": [{ "args": "addr0=1.1.1.1,addr1=1.1.1.2", "clockref": "mimo", "timeref": "mimo",
+        "subdev": "A:0", "rate": 1e6, "freq": 1e9, "gain": 0, "channels": [0, 1] }] }`, dst, w);
+    auto d = dst["devices"]["USRP0"];
+    assert(d["clockref"] == parseJSON(`["mimo", "mimo"]`));
+    assert(d["timeref"] == parseJSON(`["mimo", "mimo"]`));
+    assert(d["rx-subdev"] == parseJSON(`["A:0", "A:0"]`));
+    // addr0が2回書かれていても1台として数える
+    assert(countMotherboards("addr0=1.1.1.1,addr0=1.1.1.2") == 1);
+    assert(countMotherboards("type=x300") == 1);
+}
+
+// alignsize と otwfmt
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    enum ch = `"rate": 1e6, "freq": 1e9, "gain": 0, "channels": [0]`;
+    convertForTest(`{ "version": 2, "otwfmt": "sc8", "cpufmt": "fc32",
+        "xcvr": [{ "args": "addr0=1.1.1.1", "alignsize": 8192, "tx": { ` ~ ch ~ ` }, "rx": { ` ~ ch ~ ` } }],
+        "rx": [{ "args": "addr0=1.1.1.2", "alignsize": 1024, ` ~ ch ~ ` }] }`, dst, w);
+    auto c = dst["controllers"];
+    assert(c["RX0"]["alignSize"].integer == 8192);
+    assert(c["RX1"]["alignSize"].integer == 1024);
+    assert("alignSize" !in c["TX0"].object);
+    assert(dst["devices"]["USRP0"]["tx-streamers"][0]["devfmt"].str == "ComplexInt8");
+    assert(dst["devices"]["USRP1"]["rx-streamers"][0]["devfmt"].str == "ComplexInt8");
+
+    convertForTest(`{ "version": 2, "otwfmt": "sc16", "tx": [{ "args": "a=b", ` ~ ch ~ ` }] }`, dst, w);
+    assert("devfmt" !in dst["devices"]["USRP0"]["tx-streamers"][0].object);
+}
+
+// v1 (x300_1G_TXRX.json相当) が v1 -> v2 -> v3 と通る
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    assert(convertForTest(`{
+        "tx-args": "addr0=192.168.10.2", "rx-args": "addr0=192.168.10.2",
+        "tx-rate": 10e6, "rx-rate": 10e6, "tx-freq": 2.45e9, "rx-freq": 2.45e9, "tx-gain": 10, "rx-gain": 30,
+        "clockref": "internal", "timeref": "internal", "timesync": true,
+        "tx-channels": "0", "rx-channels": "0", "tx-subdev": "A:0", "rx-subdev": "B:0",
+        "tx-ant": "TX/RX", "rx-ant": "TX/RX", "recv_align": 2048, "port": 8888 }`, dst, w));
+    assert(dst["version"].integer == 3 && dst["port"].integer == 8888);
+    auto d = dst["devices"].object;
+    assert(d["USRP0"]["args"].str == "addr0=192.168.10.2" && d["USRP0"]["mode"].str == "TX");
+    assert(d["USRP1"]["args"].str == "addr0=192.168.10.2" && d["USRP1"]["mode"].str == "RX");
+    assert(d["USRP0"]["clockref"] == parseJSON(`["internal"]`) && d["USRP1"]["timeref"] == parseJSON(`["internal"]`));
+    assert(d["USRP0"]["tx-subdev"] == parseJSON(`["A:0"]`) && d["USRP1"]["rx-subdev"] == parseJSON(`["B:0"]`));
+    assert(dst["controllers"]["RX0"]["alignSize"].integer == 2048);
+    // timesync: true は v1 でも失われない
+    assert(!anyWarn(w, "timesync is false"));
+    assert(anyWarn(w, "same address"));
+
+    // v3 はそのまま通る
+    assert(!convertForTest(`{ "version": 3, "devices": {}, "controllers": {} }`, dst, w));
+    assert(w.length == 0 && dst["version"].integer == 3);
+}
+
+// 断る場面．メッセージにキーの場所が入る
+unittest
+{
+    enum ch = `"rate": 1e6, "freq": 1e9, "gain": 0, "channels": [0]`;
+    string tx(string extra) { return `{ "version": 2, "tx": [{ "args": "a=b", ` ~ extra ~ ` }] }`; }
+
+    assert(errorOf(`{ "version": 4 }`) == "[EzSDR] Unsupported config version 4 (supported: 2 and 3).");
+    assert(errorOf(`{ "version": 2 }`).canFind("none of 'xcvr', 'tx', 'rx' is present."));
+    assert(errorOf(`{ "version": 2, "tx": {} }`).canFind("'tx' must be an array of objects."));
+    assert(errorOf(`{ "version": 2, "rx": [1] }`).canFind("'rx' must be an array of objects."));
+    assert(errorOf(`{ "version": 2, "rx": [{ ` ~ ch ~ ` }] }`).canFind("rx[0]: 'args' is required."));
+    assert(errorOf(tx(`"rate": 1e6, "freq": 1e9`)).canFind("tx[0]: 'channels' is required."));
+    assert(errorOf(tx(`"freq": 1e9, "channels": [0]`)).canFind("tx[0]: 'rate' is required."));
+    assert(errorOf(tx(`"rate": 1e6, "channels": [0]`)).canFind("tx[0]: 'freq' is required."));
+    assert(errorOf(`{ "version": 2, "xcvr": [{ "args": "a=b", "tx": { ` ~ ch ~ ` } }] }`).canFind("xcvr[0]: 'rx' is required."));
+    assert(errorOf(tx(`"rate": 1e6, "freq": 1e9, "channels": []`)).canFind("tx[0].channels: must be a non-empty list of channel numbers."));
+    assert(errorOf(tx(`"rate": 1e6, "freq": 1e9, "channels": "a"`)).canFind("tx[0].channels: must be a non-empty list"));
+    assert(errorOf(tx(`"rate": 1e6, "freq": [1e9], "channels": [0, 1]`)).canFind("tx[0].freq: has 1 values but 'channels' has 2."));
+    assert(errorOf(`{ "version": 2, "cpufmt": "sc16", "tx": [{ "args": "a=b", ` ~ ch ~ ` }] }`).canFind(`cpufmt: only "fc32" is supported, got "sc16".`));
+    assert(errorOf(`{ "version": 2, "otwfmt": "sc12", "tx": [{ "args": "a=b", ` ~ ch ~ ` }] }`).canFind(`otwfmt: only "sc16" and "sc8" can be converted, got "sc12".`));
+    assert(errorOf(tx(ch ~ `, "clockref": 1`)).canFind("tx[0].clockref: must be a string."));
+    assert(errorOf(`{ "tx-args": "a=b" }`).canFind("tx[0]: 'channels' is required."));
+    assert(errorOf(`{ "port": 1 }`).canFind("none of 'xcvr', 'tx', 'rx' is present."));
+}
+
+// 値の型の検査，argsのtrim，bw<=0の注意
+unittest
+{
+    enum base = `"args": "a=b", "rate": 1e6, "channels": [0]`;
+    string tx(string extra) { return `{ "version": 2, "tx": [{ ` ~ base ~ `, ` ~ extra ~ ` }] }`; }
+
+    assert(errorOf(tx(`"freq": 1e9, "int_n": 1`)).canFind("tx[0].int_n: must be a boolean"));
+    assert(errorOf(tx(`"freq": 1e9, "int_n": [1]`)).canFind("tx[0].int_n[0]: must be a boolean."));
+    assert(errorOf(tx(`"freq": "1e9"`)).canFind("tx[0].freq: must be a number"));
+    assert(errorOf(tx(`"freq": 1e9, "gain": 30, "bw": "x"`)).canFind("tx[0].bw: must be a number"));
+    assert(errorOf(`{ "version": 2, "tx": [{ "args": "a=b", "rate": "1e6", "freq": 1e9, "channels": [0] }] }`).canFind("tx[0].rate: must be a number."));
+    assert(errorOf(`{ "version": 2, "tx": [{ "args": "a=b", "rate": 1e6, "freq": 1e9, "channels": [0, 1], "gain": [30, "x"] }] }`).canFind("tx[0].gain[1]: must be a number."));
+    assert(errorOf(`{ "version": 2, "rx": [{ ` ~ base ~ `, "freq": 1e9, "alignsize": 0 }] }`).canFind("rx[0].alignsize: must be a positive integer."));
+    assert(errorOf(`{ "version": 2, "rx": [{ ` ~ base ~ `, "freq": 1e9, "alignsize": "4096" }] }`).canFind("rx[0].alignsize: must be a positive integer."));
+    assert(errorOf(tx(`"freq": 1e9, "ant": 1`)).canFind("tx[0].ant: must be a string."));
+    assert(errorOf(tx(`"freq": 1e9, "subdev": 1`)).canFind("tx[0].subdev: must be a string."));
+
+    JSONValue[string] dst;
+    string[] w;
+    convertForTest(`{ "version": 2, "rx": [{ "args": "addr0=192.168.10.2,addr1 =192.168.10.3", "clockref": "external",
+        "channels": [0], "rate": 1e6, "freq": 1e9, "gain": 0, "bw": 0 }] }`, dst, w);
+    assert(dst["devices"]["USRP0"]["clockref"] == parseJSON(`["external", "external"]`));
+    assert(anyWarn(w, "rx[0].bw: 0 is not applied in v3 (only positive values are set)."), w.to!string);
+    assert(countMotherboards("addr0 = 1.1.1.1 , addr1=2.2.2.2") == 2);
+    // UHDのseparate_device_addrと同じ数え方
+    assert(countMotherboards("resource0=RIO0,resource1=RIO1") == 2);
+    assert(countMotherboards("addr=a b") == 2);
+    assert(countMotherboards("addr0=a,addr1=b") == 2);
+    assert(countMotherboards("addr0=a,addr1=b,send_frame_size=9000") == 2);
+    assert(countMotherboards("addr=a,send_frame_size=9000") == 1);
+    assert(countMotherboards("recv_offload_thread_0_cpu=1,type=x300") == 1);
+
+    // スカラーのbw: 0 は，複数チャネルでも注意は1行
+    convertForTest(`{ "version": 2, "tx": [{ "args": "a=b", "rate": 1e6, "freq": 1e9, "gain": 0, "bw": 0, "channels": [0, 1] }] }`, dst, w);
+    assert(w.count!(x => x.canFind(".bw: 0 is not applied")) == 1, w.to!string);
+    assert(addrValues("addr0 = 1.1.1.1") == ["1.1.1.1"]);
+}
+
+// 変換した結果が getListOrAAFromJSON に通る
+unittest
+{
+    JSONValue[string] dst;
+    string[] w;
+    convertForTest(`{ "version": 2, "tx": [{ "args": "a=b", "rate": 1e6, "freq": 1e9, "gain": 0, "channels": [0] }],
+        "rx": [{ "args": "a=b", "rate": 1e6, "freq": 1e9, "gain": 0, "channels": [0] }] }`, dst, w);
+    auto devs = getListOrAAFromJSON(dst["devices"]);
+    auto ctrls = getListOrAAFromJSON(dst["controllers"]);
+    assert(devs.length == 2 && devs[0]["name"].str == "USRP0" && devs[1]["name"].str == "USRP1");
+    assert(ctrls.length == 2 && ctrls[0]["name"].str == "RX0" && ctrls[1]["name"].str == "TX0");
 }

@@ -410,7 +410,7 @@ def _sync_reply(tag, body):
 
 
 def test_sync_raise_queries_all_then_raises_once():
-    srv = FakeServer(new=True, raw_reply=_sync_reply)
+    srv = FakeServer(new=True)      # sync() は応答を読まない（setParam だけ）
     try:
         sc = ezsdr.SimpleClient("127.0.0.1", srv.port, 1, 1)
         sc.client.errors = "raise"
@@ -422,7 +422,7 @@ def test_sync_raise_queries_all_then_raises_once():
                 assert False
             except ezsdr.EzSDRError as e:
                 assert [r.seq for r in e.records] == [1]
-            assert [q[1:] for q in srv.queries[n:]] == [(10000, "TX0"), (10000, "RX0")], srv.queries[n:]
+            assert [q[1:] for q in srv.queries[n:]] == [(0, ""), (10000, "TX0"), (10000, "RX0")], srv.queries[n:]
     finally:
         srv.close()
 
@@ -530,21 +530,69 @@ def test_multi_target_responses():
         srv.close()
 
 
-def test_sync_checks_each_controller():
-    def reply(tag, body):
-        return struct.pack("<Q", 0) if tag == "USRP0" else None
+def _labels(log):
+    """偽サーバの受信記録を，順序を調べるための印の列にする．"""
+    out = []
+    for tag, body in log:
+        if tag == "@server":
+            if body[0] == 5:
+                out.append(("q", struct.unpack_from("<Q", body, 1)[0]))
+        elif tag == "@alldevs" and body[0] == 0:       # setParam：種別，キー長，キー，値長，値
+            kl = struct.unpack_from("<Q", body, 1)[0]
+            key = body[9:9 + kl].decode()
+            vl = struct.unpack_from("<Q", body, 9 + kl)[0]
+            out.append(("set", key, body[17 + kl:17 + kl + vl].decode()))
+        elif tag == "USRP0" and body[0] == 1:          # getParam
+            out.append(("get", tag, body[9:].decode()))
+        else:
+            try:
+                out.append(("c", body[8 + struct.unpack_from("<Q", body, 0)[0]]))
+            except (struct.error, IndexError):
+                pass
+    return out
 
-    srv = FakeServer(new=True, raw_reply=reply)
+
+def test_sync_checks_each_controller():
+    srv = FakeServer(new=True)
     try:
         sc = ezsdr.SimpleClient("127.0.0.1", srv.port, 1, 1)
         with sc:
             n = len(srv.queries)
+            m = len(srv.log)
             sc.sync()
-            assert [q[1:] for q in srv.queries[n:]] == [(10000, "TX0"), (10000, "RX0")], srv.queries[n:]
-            srv.wait_for(lambda: srv.events[n:].count("q") == 2)
-            # 開始命令をすべて送ってから，問い合わせる
+            # wait の後の往復の問い合わせ（since が最大）と，コントローラごとの確認
+            assert [q[1:] for q in srv.queries[n:]] == [(0, ""), (10000, "TX0"), (10000, "RX0")], srv.queries[n:]
+            srv.wait_for(lambda: srv.events[n:].count("q") == 3)
+            ev = _labels(srv.log[m:])
+            assert not any(e[0] == "get" for e in ev), ev
+            i0 = ev.index(("set", "set_time_unknown_pps_to_zero", "[]"))
+            i1 = ev.index(("set", "wait_set_time_unknown_pps", "[]"))
+            i2 = next(i for i, e in enumerate(ev) if e[0] == "q")
+            i3 = ev.index(("c", 0x11))
+            assert i0 < i1 < i2 < i3, ev
+            assert ev[i2] == ("q", 2**64 - 1), ev
+            # 開始命令をすべて送ってから，コントローラごとに問い合わせる
             ev = [e for e in srv.events[n:] if e == "q" or (isinstance(e, tuple) and e[1] == 0x11)]
-            assert ev == [("c", 0x11), ("c", 0x11), "q", "q"], ev
+            assert ev == ["q", ("c", 0x11), ("c", 0x11), "q", "q"], ev
+    finally:
+        srv.close()
+
+
+def test_sync_errors_ignore_waits_for_usrp0():
+    srv = FakeServer(new=True, raw_reply=_sync_reply)
+    try:
+        sc = ezsdr.SimpleClient("127.0.0.1", srv.port, 1, 1)
+        sc.client.errors = "ignore"
+        with sc:
+            m = len(srv.log)
+            sc.sync()
+            srv.wait_for(lambda: _labels(srv.log[m:]).count(("c", 0x11)) == 2)
+            ev = _labels(srv.log[m:])
+            i1 = ev.index(("set", "wait_set_time_unknown_pps", "[]"))
+            i2 = ev.index(("get", "USRP0", "wait_set_time_unknown_pps"))
+            i3 = ev.index(("c", 0x11))
+            assert i1 < i2 < i3, ev
+            assert not any(e[0] == "q" for e in ev), ev
     finally:
         srv.close()
 

@@ -100,12 +100,13 @@ void main(string[] args)
     bool isUpdatedConfig = false;
     do {
         try {
-            if("version" !in settings)
-                settings = convertSettingJSONFromV1ToV2(settings);
-
-            if(settings["version"].integer == 2) {
-                settings = normalizeSettingJSONForV2(settings);
-                // settings = convertSettingJSONFromV2ToV3(settings);
+            string[] warnings;
+            if(convertSettingJSONToV3(settings, warnings)) {
+                writeln("[EzSDR] Converted the v2 config to v3 as follows. Save it to migrate:");
+                writeln(JSONValue(settings).toPrettyString(JSONOptions.doNotEscapeSlashes));
+                foreach(w; warnings)
+                    writeln(w);
+                stdout.flush();
             }
 
             if(tcpPort != -1)
@@ -215,153 +216,4 @@ void mainImpl(C)(JSONValue[string] settings)
     writefln("TCP/IP loop has ended.");
     writefln("Waiting for all threads to finish...");
     atomicStore(stop_signal_called, true);
-}
-
-
-
-JSONValue[string] convertSettingJSONFromV1ToV2(JSONValue[string] oldSettings)
-{
-    JSONValue[string] dst;
-    if("tx-args" in oldSettings) {
-        JSONValue txSettings;
-
-        if("tx-rate" in oldSettings)        txSettings["rate"] = oldSettings["tx-rate"];
-        if("tx-freq" in oldSettings)        txSettings["freq"] = oldSettings["tx-freq"];
-        if("tx-gain" in oldSettings)        txSettings["gain"] = oldSettings["tx-gain"];
-        if("tx-ant" in oldSettings)         txSettings["ant"] = oldSettings["tx-ant"];
-        if("tx-subdev" in oldSettings)      txSettings["subdev"] = oldSettings["tx-subdev"];
-        if("tx-bw" in oldSettings)          txSettings["bw"] = oldSettings["tx-bw"];
-        if("clockref" in oldSettings)       txSettings["clockref"] = oldSettings["clockref"];
-        if("timeref" in oldSettings)        txSettings["timeref"] = oldSettings["timeref"];
-        if("tx-channels" in oldSettings)    txSettings["channels"] = oldSettings["tx-channels"];
-        if("tx_int_n" in oldSettings)       txSettings["int_n"] = oldSettings["tx_int_n"];
-        if("settling" in oldSettings)       txSettings["settling"] = oldSettings["settling"];
-
-        dst["tx"] = [txSettings];
-    }
-
-    if("rx-args" in oldSettings) {
-        JSONValue rxSettings;
-
-        if("rx-rate" in oldSettings)        rxSettings["rate"] = oldSettings["rx-rate"];
-        if("rx-freq" in oldSettings)        rxSettings["freq"] = oldSettings["rx-freq"];
-        if("rx-gain" in oldSettings)        rxSettings["gain"] = oldSettings["rx-gain"];
-        if("rx-ant" in oldSettings)         rxSettings["ant"] = oldSettings["rx-ant"];
-        if("rx-subdev" in oldSettings)      rxSettings["subdev"] = oldSettings["rx-subdev"];
-        if("rx-bw" in oldSettings)          rxSettings["bw"] = oldSettings["rx-bw"];
-        if("clockref" in oldSettings)       rxSettings["clockref"] = oldSettings["clockref"];
-        if("timeref" in oldSettings)        rxSettings["timeref"] = oldSettings["timeref"];
-        if("rx-channels" in oldSettings)    rxSettings["channels"] = oldSettings["rx-channels"];
-        if("rx_int_n" in oldSettings)       rxSettings["int_n"] = oldSettings["rx_int_n"];
-        if("recv_align" in oldSettings)     rxSettings["align"] = oldSettings["recv_align"];
-        if("settling" in oldSettings)       rxSettings["settling"] = oldSettings["settling"];
-
-        dst["rx"] = [rxSettings];
-    }
-
-    if("port" in oldSettings)   dst["port"] = oldSettings["port"];
-    if("otw" in oldSettings)    dst["otwfmt"] = oldSettings["otw"];
-    if("cpufmt" in oldSettings) dst["cpufmt"] = oldSettings["cpufmt"];
-    dst["version"] = 2;
-
-    return dst;
-}
-
-
-JSONValue[string] convertSettingJSONFromV2ToV3(JSONValue[string] oldSettings)
-{
-    JSONValue[string] dst;
-    dst["version"] = 3;
-    if("port" in oldSettings)   dst["port"] = oldSettings["port"];
-    if("otw" in oldSettings)    dst["otwfmt"] = oldSettings["otw"];
-    if("cpufmt" in oldSettings) dst["cpufmt"] = oldSettings["cpufmt"];
-
-    JSONValue[string] devices;
-    if("tx" in oldSettings) {
-        JSONValue[string] newlist;
-        foreach(i, e; oldSettings["tx"].array) {
-            e["type"] = "LoopTX:USRP_TX";
-            devices[format("TX%d", i)] = e;
-        }
-    }
-
-    if("rx" in oldSettings) {
-        JSONValue[] newlist;
-        foreach(i, e; oldSettings["rx"].array) {
-            e["type"] = "LoopRX:USRP_RX";
-            devices[format("RX%d", i)] = e;
-        }
-    }
-
-    if("trx" in oldSettings) {
-        JSONValue[] newlist;
-        foreach(i, e; oldSettings["trx"].array) {
-            e["type"] = "LoopTRX:USRP_TRX";
-            devices[format("TRX%d", i)] = e;
-        }
-    }
-
-    dst["devices"] = JSONValue(devices);
-    return dst;
-}
-
-
-JSONValue[string] normalizeSettingJSONForV2(JSONValue[string] settings)
-{
-    void fixChannel(ref JSONValue[string] obj) {
-        if("channels" in obj && obj["channels"].type == JSONType.string) {
-            obj["channels"] = obj["channels"].get!string.splitter(',').map!(a => JSONValue(a.to!size_t)).array();
-        }
-    }
-
-    if("xcvr" in settings) {
-        foreach(ref e; settings["xcvr"].array)
-            foreach(trx; ["tx", "rx"]) {
-                if(trx in e)
-                    fixChannel(e[trx].object);
-            }
-    }
-
-    foreach(trx; ["tx", "rx"]) {
-        if(trx !in settings)
-            continue;
-        
-        foreach(ref e; settings[trx].array) {
-            fixChannel(e.object);
-        }
-    }
-
-    return settings;
-}
-
-
-JSONValue[] getListOrAAFromJSON(JSONValue json, string nameKey = "name")
-{
-    JSONValue[] dst;
-
-    if(json.type == JSONType.array) {
-        foreach(e; json.array) {
-            enforce(nameKey in e.object, format("Each element must have the key '%s'.", nameKey));
-            enforce(e.type == JSONType.object, "Each element must be an object.");
-
-            dst ~= e;
-        }
-
-        return dst;
-    } else {
-        // 連想配列形式なら，キーでソートして配列に変換する
-        auto keys = json.object.keys;
-        keys.sort();
-
-        foreach(string key; keys) {
-            auto e = json.object[key];
-            enforce(e.type == JSONType.object, "Each element must be an object.");
-            enforce(!(nameKey in e.object), format("Each element must not have the key '%s' when using associative array format.", nameKey));
-
-            e[nameKey] = key;
-            dst ~= e;
-        }
-    }
-
-    return dst;
 }
