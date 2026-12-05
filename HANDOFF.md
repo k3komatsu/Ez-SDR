@@ -2,7 +2,7 @@
 
 このファイルには、今どこまでできていて、次に何をするかだけを書く。終わった作業の詳しい記録は、issue とコミットに残す。作業の決まりは [AGENTS.md](AGENTS.md) にある。
 
-最終更新：2026-12-05
+最終更新：2026-12-06
 
 ## 1. 今の作業：Replay ブロックによる受信（issue #9）
 
@@ -78,7 +78,7 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 **12/7 の試験の決定（2026-12-06、オーナー決定）：** master のイメージは、当日の朝に master の最新から作り直す（`ezsdr-rxreplay:uhd4.11` は 5e624c4 の古いもの）。#16 の H1〜H7 は、#9 の T1〜T6 と E1〜E5 のあと、余裕があれば行う。さらに余裕があれば、#27 の B1、B3、B6 の「変更前」（置き換え前の LoopDRAM）の結果を、master のイメージで取っておく（手順は #27 のコメント）。master の未確認の直し（#26、#38、#16、#19〜#21、#25、#31、#33、#18）の手順書は `client/examples/master_bench/`（README の M1〜M12 と、台本 `master_bench.py`）。試す順番は README の冒頭にある（M1 の #26、M2 の #38 と #22、M3 の #16 を先に）。
 
-**2026-12-07 の実機試験はこの PC で行う。** 先に master のイメージで #9 の T1〜T6 を行い、その後 `work/err-uhd` の 5bf4862 から作ったイメージで E1〜E5 を行う。late command の予約し直し（bfef8e8、E2a〜E2g）は 12/7 には試さず、後の機会に試す。実機で確かめたら、`work/err-uhd` を master に載せ直して取り込み、worktree とブランチを消す。
+**2026-12-07 の実機試験はこの PC（usrp-lnx03）で、Claude が回す**（2026-12-06、オーナー決定）。オーナーは、配線とアッテネータの確認と、送信のたびの了承を担当する。当日の順番、道具、オーナーに打ってもらう 10 GbE の設定のコマンドは、リポジトリの外の `~/local_work/bench-2026-12-07/RUNBOOK.md` にある。Python の環境は `~/local_work/venv-ezsdr-bench`、master のイメージは `ezsdr-master:uhd4.11`（238cb6a）である。電波が消えたかは、HackRF One の 1 台を別の Ez-SDR サーバ（ポート 8889）で開いて見る。 先に master のイメージで #9 の T1〜T6 を行い、その後 `work/err-uhd` の 5bf4862 から作ったイメージで E1〜E5 を行う。late command の予約し直し（bfef8e8、E2a〜E2g）は 12/7 には試さず、後の機会に試す。実機で確かめたら、`work/err-uhd` を master に載せ直して取り込み、worktree とブランチを消す。
 
 段階 5（`default` 送信の underflow、seq error、time error）：**`work/err-uhd` にコミット済み（cbfac6c。Sol のレビューと Opus の確かめ直しを通した）。** 通知は 10 ms 以上の間隔で読む（B2xx では空の読み取りも重いため）。RFNoC でない装置は待ち行列を共有するので、出どころを装置（`USRP0:TX`）とチャネル番号にする。実機の手順は err_bench の E9（送信の速さは master のイメージと `U` の数で比べる）。
 
