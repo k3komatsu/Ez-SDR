@@ -17,7 +17,16 @@
 * `CyclicRX`の受信で，値の誤りでサーバが止まったりメモリーを使い尽くしたりしないよう，取得の最大数・最小数，受信要求の大きさ，alignSizeを検査するようにした．メモリーの上限は設定JSONの`"maxReceiveBytes"`で変えられる．長さ0の受信要求は断る（#21）
 * 設定JSONの不備（`"devices"`・`"port"`の欠落，`"type"`の綴りの誤り，`streamers`の参照先がないなど）を，装置を開く前に検査し，場所つきの文面を標準エラーに出して終了コード1で終わるようにした．以前は何も出さずに落ちる（終了コード139）ことがあった．あわせて`--port`が32767より大きい値を受けなかった不具合を直した（#31 段階1）
 * `CyclicRX`の受信結果の取得が，受信が始まっていない，装置からサンプルが届かない，などのときに永久に待ってサーバが止まる不具合を修正．今は，すぐ，または60秒で諦めて長さ0の結果を返す．Pythonクライアントの`receiveResponseOnly`の`assert`は`RuntimeError`にした（#16）
+* Pythonクライアントと使用例の不具合を修正（#29）．`test_jupyter_TX1_RX1.ipynb`の`dtype=`，`onTime`の負の時刻，`sigdatafmt.compress`の全部0の信号，`docs/v3.md`の生のソケットの例とバイト列の説明．使えなかった`SimpleClientWithTimeSeriesPlot`などを削除
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
+
+## Pythonクライアントと使用例の修正（#29）
+
+* `client/examples/test_jupyter_TX1_RX1.ipynb`が`dtype=complex_int8`を渡して`TypeError`になっていたのを，`dtype_wire=complex_int8, dtype_cpu=complex_int8`に直しました．
+* `onTime(t)`に負の時刻を渡すと`ValueError`になります．以前は，numpy 2では`OverflowError`，numpy 1では約584年先の時刻がサーバに送られていました．
+* `sigdatafmt.compress`と`compress_flac`が，全部0の信号と，実部が全部0の信号で`ValueError`になっていたのを直しました．目盛りを実部と虚部の両方から決めるので，圧縮したバイト列が以前と一致しないことがありますが，`decompress`の結果は正しく，以前のデータも今までどおり読めます．
+* `docs/v3.md`の「生のソケットで送る」Pythonの例を直しました．接続の直後に版数（`"3.0.11"`）を送っておらず，サーバに接続を切られていました．ほかに，`0b''`（構文エラー）を`b''`にし，`to_bytes`をリトルエンディアンにしました．例のすぐ上のバイト列の説明にも，版数，命令の長さ，オプションの長さが抜けていて，宛先も`TX0`と合っていなかったので，直して欄ごとの説明を添えました．
+* `SimpleClientWithTimeSeriesPlot`，`plotTimeSeries`，`SimpleMockClient.skipRx`を削除しました．どれも以前から必ず例外になっていました．
 
 ## 設定の不備を場所つきのエラーにする（#31 段階1）
 

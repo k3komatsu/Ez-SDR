@@ -107,19 +107,24 @@ def getMinStep(rsignal):
 def getMaxError(rsignal, scale):
     return np.max(np.abs(rsignal - (np.rint(rsignal * scale).astype(np.int16).astype(np.float32) / scale)))
 
+def _autoScale(signal):
+    # 実部と虚部の両方から目盛りを決める．0でない値が無ければ既定の32767
+    head = signal[:min(10000000, len(signal))]
+    ps = np.hstack((np.real(head), np.imag(head)))
+    if not np.any(ps):
+        return 32767
+    scale = 32767
+    minStep = getMinStep(ps)
+    if minStep < (1/32766) and minStep > (1/32768):
+        scale = 1/minStep
+    if getMaxError(ps, 32767) < getMaxError(ps, scale):
+        scale = 32767
+    return scale
+
 def compress(signal, scale=-1):
 
     if scale < 0:
-        scale = 32767
-        ps = np.real(signal[:min(10000000, len(signal))])
-        minStep = getMinStep(ps)
-        if minStep < (1/32766) and minStep > (1/32768):
-            scale = 1/minStep
-
-        e1 = getMaxError(ps, 32767)
-        e2 = getMaxError(ps, scale)
-        if e1 < e2:
-            scale = 32767
+        scale = _autoScale(signal)
 
     data = np.hstack((np.real(signal), np.imag(signal))).astype(np.float32)
     data *= scale
@@ -148,16 +153,7 @@ def decompress(data, scale=-1):
 
 def compress_flac(signal, scale=-1):
     if scale < 0:
-        scale = 32767
-        ps = np.real(signal[:min(10000000, len(signal))])
-        minStep = getMinStep(ps)
-        if minStep < (1/32766) and minStep > (1/32768):
-            scale = 1/minStep
-
-        e1 = getMaxError(ps, 32767)
-        e2 = getMaxError(ps, scale)
-        if e1 < e2:
-            scale = 32767
+        scale = _autoScale(signal)
 
     data = np.array([np.real(signal), np.imag(signal)]).astype(np.float32)
     data *= scale
