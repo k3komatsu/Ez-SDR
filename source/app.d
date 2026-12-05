@@ -128,7 +128,11 @@ void run(string[] args)
                 settings["port"] = tcpPort;
 
             // 装置を開く前に，設定の不備をすべて集めて断る
-            auto errs = validateSettingsV3(settings);
+            string[] checkWarnings;
+            auto errs = validateSettingsV3(settings, checkWarnings);
+            foreach(w; checkWarnings)
+                writeln(w);
+            stdout.flush();
             try parseMaxReceiveBytes(settings);
             catch(ConfigError ex) errs ~= ex.msg.idup;
             throwIfInvalid(errs, source, converted);

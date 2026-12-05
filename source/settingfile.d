@@ -3,7 +3,7 @@ module settingfile;
 import std.json;
 import std.exception : enforce;
 import std.algorithm : startsWith, endsWith, sort, canFind, map, all, splitter, findSplit, count;
-import std.array : array, split;
+import std.array : array, split, replace;
 import std.range : repeat;
 import std.format : format;
 import std.string : strip;
@@ -28,7 +28,7 @@ class ConfigError : Exception
 JSONValue[string] parseSettingFile(JSONValue[string] json)
 {
     static
-    JSONValue recursiveParse(JSONValue json, JSONValue[string] consts, ref bool updated)
+    JSONValue recursiveParse(JSONValue json, JSONValue[string] consts, ref bool updated, string loc)
     {
         if(json.type == JSONType.string) {
             auto str = json.str;
@@ -36,7 +36,9 @@ JSONValue[string] parseSettingFile(JSONValue[string] json)
                 auto expr = str[9 .. $ - 1];
                 
                 bool allConstsEvaluated;
-                double evalResult = evaluateExpression(expr, consts, allConstsEvaluated);
+                double evalResult;
+                try evalResult = evaluateExpression(expr, consts, allConstsEvaluated);
+                catch(ConfigError ex) throw new ConfigError(loc ~ ": " ~ ex.msg.idup);
                 if(!allConstsEvaluated) {
                     // 定数の中にまだ評価されていないものがある場合は今回は諦めてスキップする
                     return json;
@@ -58,7 +60,7 @@ JSONValue[string] parseSettingFile(JSONValue[string] json)
                         return consts[key];
                     }
                 } else {
-                    throw new Exception("Undefined constant: " ~ key);
+                    throw new ConfigError(format("[EzSDR] Invalid config: %s: undefined constant '%s' (not in \"CONSTANTS\").", loc, key));
                 }
             }
 
@@ -67,14 +69,15 @@ JSONValue[string] parseSettingFile(JSONValue[string] json)
         else if(json.type == JSONType.object) {
             JSONValue[string] result;
             foreach(k, v; json.object) {
-                result[k] = recursiveParse(v, consts, updated);
+                // "__"で始まるキーはコメントなので，値の定数は展開しない
+                result[k] = k.startsWith("__") ? v : recursiveParse(v, consts, updated, loc.length ? loc ~ "." ~ k : k);
             }
             return JSONValue(result);
         }
         else if(json.type == JSONType.array) {
             JSONValue[] result;
-            foreach(v; json.array) {
-                result ~= recursiveParse(v, consts, updated);
+            foreach(i, v; json.array) {
+                result ~= recursiveParse(v, consts, updated, format("%s[%s]", loc, i));
             }
             return JSONValue(result);
         }
@@ -89,13 +92,13 @@ JSONValue[string] parseSettingFile(JSONValue[string] json)
         // もちろん"CONSTANTS"自体も展開されるので，ループの度に更新された定数を取得し直す
         JSONValue[string] consts;
         if("CONSTANTS" in json) {
-            enforce(json["CONSTANTS"].type == JSONType.object, "In the setting file, 'CONSTANTS' must be an object");
+            enforce!ConfigError(json["CONSTANTS"].type == JSONType.object, "[EzSDR] Invalid config: CONSTANTS: must be an object, got " ~ jsonGot(json["CONSTANTS"]) ~ ".");
             consts = json["CONSTANTS"].object;
         }
 
         // 更新があったかどうかを記録して，もし更新がなければループを抜ける
         bool updated = false;
-        json = recursiveParse(JSONValue(json), consts, updated).object;
+        json = recursiveParse(JSONValue(json), consts, updated, "").object;
         if(!updated) break;
     }
 
@@ -236,7 +239,7 @@ double parseFactor(ref string expr, JSONValue[string] consts, ref bool allConsts
 
             return consts[key].get!double;
         } else {
-            throw new Exception("Undefined constant: " ~ key);
+            throw new ConfigError(format("undefined constant '%s' in the expression (not in \"CONSTANTS\").", key));
         }
     }
 }
@@ -629,6 +632,7 @@ JSONValue[] getListOrAAFromJSON(JSONValue json, string nameKey = "name")
         keys.sort();
 
         foreach(string key; keys) {
+            if(key.startsWith("__")) continue;      // コメント
             auto e = json.object[key];
             enforce(e.type == JSONType.object, "Each element must be an object.");
             enforce(!(nameKey in e.object), format("Each element must not have the key '%s' when using associative array format.", nameKey));
@@ -696,11 +700,207 @@ int parseIndex(string s)
 }
 
 
+// ---- 型ごとのキーの表（#31 段階2）．今のコード（D と cpp/）が実際に読むキーだけを載せる ----
+
+// 1つのストリーマーのチャネル数の上限．送信の LoopByBurst（device/package.d の maxSlot）と受信の cyclicrx.d の C[][32] が
+// これを超えるとリリースビルドでスタックを壊す（#30）
+enum size_t maxStreamerChannels = 32;
+
+private enum Kind { str, num, nonNegNum, nonNegInt, boolean, strArr, uintArr, numArr, flag, choice, objArr }
+
+// required：無ければエラー．sub：objArr の要素の表の名前．note：choice では値の呼び名，それ以外では欠落のときの補足
+private struct KeySpec
+{
+    string key;
+    Kind kind;
+    bool required;
+    string sub;
+    string[] choices;
+    string note;
+}
+
+private
+KeySpec[] specsOf(string tbl)
+{
+    alias K = Kind;
+    KeySpec s(string k, Kind kind, bool req = false, string note = null) { return KeySpec(k, kind, req, null, null, note); }
+    KeySpec fmt(string k) { return KeySpec(k, K.choice, false, null, controllerElemTypes.dup, "format"); }
+    KeySpec objs(string k, string sub) { return KeySpec(k, K.objArr, false, sub); }
+    KeySpec mode(string[] ch, bool req) { return KeySpec("mode", K.choice, req, null, ch, "mode"); }
+
+    switch(tbl) {
+    // デバイス（cpp/uhd_usrp/multiusrp.cpp:311-381，hackrf.d:63-135 など）
+    case "MultiUSRP":
+        return [mode(["TX", "RX", "TRX"], false), s("args", K.str), s("clockref", K.strArr), s("timeref", K.strArr),
+                s("tx-subdev", K.strArr), s("rx-subdev", K.strArr),
+                objs("tx-channels", "MultiUSRP.chan"), objs("rx-channels", "MultiUSRP.chan"),
+                objs("tx-streamers", "MultiUSRP.streamer"), objs("rx-streamers", "MultiUSRP.streamer")];
+    case "MultiUSRP.chan":
+        return [s("for-channels", K.uintArr, true), s("rate", K.nonNegNum, true, "sampling rate in Hz"), s("freq", K.nonNegNum, true, "center frequency in Hz"),
+                s("gain", K.num), s("bw", K.num), s("lo_offset", K.num), s("int_n", K.flag), s("ant", K.str)];
+    case "MultiUSRP.streamer":
+        return [s("channels", K.uintArr, true), fmt("srvfmt"), fmt("devfmt")];
+    case "UHD_RFNoC":
+        return [s("args", K.str), s("clockref", K.strArr), s("timeref", K.strArr), s("connections", K.strArr),
+                objs("tx-streamers", "RFNoC.tx"), objs("rx-streamers", "RFNoC.rx"), objs("radios", "RFNoC.radio")];
+    case "RFNoC.tx":
+    case "RFNoC.rx":
+        return [KeySpec("type", K.choice, false, null, ["default", "replay"], "streamer type"),
+                s(tbl == "RFNoC.tx" ? "connect_to" : "connect_from", K.strArr), fmt("srvfmt"), fmt("devfmt")];
+    case "RFNoC.radio":
+        return [s("for", K.strArr),
+                s("tx-args", K.str), s("tx-freq", K.num), s("tx-rate", K.num), s("tx-gain", K.num), s("tx-ant", K.str), s("tx-bw", K.num),
+                s("rx-args", K.str), s("rx-freq", K.num), s("rx-rate", K.num), s("rx-gain", K.num), s("rx-ant", K.str), s("rx-bw", K.num)];
+    case "USRP_TX_LoopDRAM":
+        return [s("args", K.str), s("clockref", K.strArr), s("timeref", K.strArr), objs("tx-streamers", "LoopDRAM.streamer")];
+    case "LoopDRAM.streamer":
+        return [s("tx_args", K.strArr, true, "one USRP args string per channel"), s("radio_id", K.uintArr), s("radio_ch", K.uintArr),
+                s("replay_id", K.uintArr), s("replay_ch", K.uintArr), s("freq", K.numArr), s("rate", K.numArr), s("gain", K.numArr),
+                s("ant", K.strArr), s("bw", K.numArr)];
+    case "HackRF":
+        return [mode(["TX", "RX"], true), s("serial", K.str, true), s("rate", K.num, true, "sampling rate in Hz"), s("freq", K.num, true, "center frequency in Hz"),
+                s("bw", K.num), s("HW_sync", K.boolean), s("useRFAmp", K.boolean), s("useANTPwr", K.boolean), s("clkout", K.boolean),
+                s("gain", K.nonNegInt), s("bufferSize", K.nonNegInt)];
+    // コントローラ（cyclictx.d:125，cyclicrx.d:431-443）．CyclicTX に alignSize は無い
+    case "CyclicTX":
+        return [s("singleThread", K.boolean)];
+    case "CyclicRX":
+        return [s("singleThread", K.boolean), s("alignSize", K.nonNegInt), s("initStreaming", K.boolean)];
+    default:
+        return null;
+    }
+}
+
+// 設定の最上位で読まれるキー（app.d，settingfile.d，cyclicrx.d の parseMaxReceiveBytes）
+enum string[] topKeys = ["version", "devices", "controllers", "port", "CONSTANTS", "maxReceiveBytes"];
+
+
+private
+double numOf(JSONValue v)
+{
+    return v.type == JSONType.integer ? cast(double) v.integer : (v.type == JSONType.uinteger ? cast(double) v.uinteger : v.floating);
+}
+
+private
+bool isNumber(JSONValue v)
+{
+    return v.type == JSONType.integer || v.type == JSONType.uinteger || v.type == JSONType.float_;
+}
+
+private
+bool isNonNegInt(JSONValue v)
+{
+    return v.type == JSONType.uinteger || (v.type == JSONType.integer && v.integer >= 0);
+}
+
+// 整数の配列を C++ は nlohmann の get<std::vector<int>> などで読み，実数は static_cast で受ける
+// （/usr/include/nlohmann/detail/conversions/from_json.hpp:67）．!COMPUTE の結果は必ず実数になるので，0以上で整数の値の実数も受ける
+private
+bool isNonNegWhole(JSONValue v)
+{
+    import std.math : floor;
+    return isNonNegInt(v) || (v.type == JSONType.float_ && v.floating >= 0 && v.floating == floor(v.floating) && v.floating < 4294967296.0);
+}
+
+// 値が表の形に合わなければ，直し方を添えた文面を返す．合えば空
+private
+string kindProblem(JSONValue v, KeySpec sp)
+{
+    const got = jsonGot(v);
+    // 文字列で書かれた数・真偽値には，引用符を外すよう添える
+    string unquote() {
+        if(v.type != JSONType.string) return "";
+        auto t = v.str.strip;
+        bool ok = t == "true" || t == "false";
+        if(!ok) { try { t.to!double; ok = true; } catch(Exception) {} }
+        return ok ? " Write it without quotes: " ~ t ~ "." : "";
+    }
+    // 配列であるべき所の単一の値には，配列で書くよう添える
+    string oneToArray(bool elemOk) { return elemOk ? " Write [" ~ v.toString ~ "]." : ""; }
+
+    // 配列の各要素．最初の不適合を返す
+    string elems(bool function(JSONValue) ok, string what) {
+        foreach(i, e; v.array)
+            if(!ok(e)) return format("must be an array of %s; element [%s] is %s.", what, i, jsonGot(e));
+        return "";
+    }
+
+    final switch(sp.kind) {
+    case Kind.str:
+        return v.type == JSONType.string ? "" : "must be a string, got " ~ got ~ ".";
+    case Kind.num:
+        return isNumber(v) ? "" : "must be a number, got " ~ got ~ "." ~ unquote();
+    case Kind.nonNegNum:
+        if(!isNumber(v)) return "must be a number, got " ~ got ~ "." ~ unquote();
+        return numOf(v) >= 0 ? "" : "must not be negative, got " ~ got ~ ".";
+    case Kind.nonNegInt:
+        return isNonNegInt(v) ? "" : "must be a non-negative integer, got " ~ got ~ "." ~ unquote();
+    case Kind.boolean:
+        return (v.type == JSONType.true_ || v.type == JSONType.false_) ? "" : "must be true or false, got " ~ got ~ "." ~ unquote();
+    case Kind.flag:
+        return "";
+    case Kind.choice:
+        if(v.type == JSONType.string && sp.choices.canFind(v.str)) return "";
+        const what = sp.note.length ? sp.note : "value";
+        if(v.type == JSONType.string && v.str == "TRX" && sp.key == "mode")
+            return `HackRF has no TRX mode; use "TX" or "RX".`;
+        if(v.type != JSONType.string) return format("must be a string, got %s. Use one of %s.", got, quoted(sp.choices));
+        return format("unknown %s '%s'.%s Use one of %s.", what, v.str, didYouMean(v.str, sp.choices), quoted(sp.choices));
+    case Kind.strArr:
+        if(v.type != JSONType.array) return "must be an array of strings, got " ~ got ~ "." ~ oneToArray(v.type == JSONType.string);
+        return elems(e => e.type == JSONType.string, "strings");
+    case Kind.uintArr:
+        if(v.type != JSONType.array) return "must be an array of non-negative integers, got " ~ got ~ "." ~ oneToArray(isNonNegWhole(v));
+        return elems(&isNonNegWhole, "non-negative integers");
+    case Kind.numArr:
+        if(v.type != JSONType.array) return "must be an array of numbers, got " ~ got ~ "." ~ oneToArray(isNumber(v));
+        return elems(&isNumber, "numbers");
+    case Kind.objArr:
+        return v.type == JSONType.array ? "" : "must be an array of objects, got " ~ got ~ ".";
+    }
+}
+
+
 // 設定（v3）の不備を「場所: 理由」の1行ずつで返す．設定は書き換えない．不備が無ければ空
-string[] validateSettingsV3(JSONValue[string] settings)
+// warningsには，起動はするが注意が要る点（読まれないキーなど）を，出力する形（"[EzSDR] WARNING: ..."）で1行ずつ入れる
+string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
 {
     string[] errs;
     void err(string loc, string msg) { errs ~= loc ~ ": " ~ msg; }
+    void warn(string loc, string msg) { warnings ~= "[EzSDR] WARNING: " ~ loc ~ ": " ~ msg; }
+    static string aN(string dir) { return dir == "TX" ? "a TX" : "an RX"; }
+
+    // 表のとおりに，オブジェクトのキーの有無と型を検査する．表に無いキーは警告（"__"で始まるキーはコメント）
+    // extra は表に無いが読まれるキー（呼び出し側で検査する）
+    void checkObj(string loc, JSONValue[string] o, string tbl, string[] extra = null) {
+        auto specs = specsOf(tbl);
+        string[] known = extra.dup;
+        foreach(sp; specs) {
+            if(!known.canFind(sp.key)) known ~= sp.key;
+            const kloc = loc ~ "." ~ sp.key;
+            auto p = sp.key in o;
+            if(p is null) {
+                if(sp.required)
+                    err(kloc, "required key is missing." ~ (sp.kind == Kind.choice ? format(" Use %s.", quoted(sp.choices)) : (sp.note.length ? " (" ~ sp.note ~ ")." : "")));
+                continue;
+            }
+            const m = kindProblem(*p, sp);
+            if(m.length) { err(kloc, m); continue; }
+            if(sp.kind == Kind.objArr)
+                foreach(i, e; p.array) {
+                    const eloc = format("%s[%s]", kloc, i);
+                    if(e.type == JSONType.object) checkObj(eloc, e.object, sp.sub);
+                    else err(eloc, "must be an object, got " ~ jsonGot(e) ~ ".");
+                }
+        }
+        auto keys = o.keys;
+        keys.sort();
+        foreach(k; keys) {
+            if(k.startsWith("__") || known.canFind(k)) continue;
+            const dym = didYouMean(k, known);
+            warn(loc, format("unknown key '%s' is ignored.%s", k, dym.length ? dym : " Known keys: " ~ quoted(known) ~ "."));
+        }
+    }
 
     static struct Elem { string loc; string name; JSONValue[string] obj; }
 
@@ -716,6 +916,7 @@ string[] validateSettingsV3(JSONValue[string] settings)
             auto keys = p.object.keys;
             keys.sort();
             foreach(k; keys) {
+                if(k.startsWith("__")) continue;    // コメント
                 auto e = p.object[k];
                 const loc = key ~ "." ~ k;
                 if(e.type != JSONType.object) { err(loc, "must be an object, got " ~ jsonGot(e) ~ "."); broken[k] = true; continue; }
@@ -747,6 +948,13 @@ string[] validateSettingsV3(JSONValue[string] settings)
         return true;
     }
 
+    // 最上位の未知のキー
+    foreach(k; settings.keys.sort) {
+        if(k.startsWith("__") || topKeys.canFind(k)) continue;
+        const dym = didYouMean(k, topKeys.dup);
+        warn("(top level)", format("unknown key '%s' is ignored.%s", k, dym.length ? dym : " Known keys: " ~ quoted(topKeys.dup) ~ "."));
+    }
+
     // port
     if(auto pp = "port" in settings) {
         const ok = (pp.type == JSONType.integer && pp.integer >= 1 && pp.integer <= 65535)
@@ -766,16 +974,69 @@ string[] validateSettingsV3(JSONValue[string] settings)
         devByName[d.name] = d;
         string t;
         if(!typeOk(d, "device", deviceTypes, quoted(deviceTypes), t)) continue;
-        if(!deviceTypes.canFind(t))
+        if(!deviceTypes.canFind(t)) {
             err(d.loc ~ ".type", format("unknown device type '%s'.%s Available: %s.", t, didYouMean(t, deviceTypes), quoted(deviceTypes)));
-        else
-            devType[d.name] = t;
+            continue;
+        }
+        devType[d.name] = t;
+        // setup が全要素を読むものだけを検査する．MultiUSRP の tx-channels・rx-channels は mode が使うほう（multiusrp.cpp:349-380），
+        // tx-streamers・rx-streamers は参照されたときに番号で読まれる（multiusrp.cpp:390，430）ので，参照された要素だけを checkStreamer で検査する
+        auto o = d.obj.dup;
+        string[] extra = ["type", "name"];
+        string mm = "TRX";
+        if(t == "MultiUSRP") {
+            auto mp = "mode" in d.obj;
+            mm = mp is null ? "TRX" : (mp.type == JSONType.string && ["TX", "RX", "TRX"].canFind(mp.str) ? mp.str : "");
+            string[] unread = ["tx-streamers", "rx-streamers"];
+            if(mm == "RX") unread ~= ["tx-channels", "tx-subdev"];
+            if(mm == "TX") unread ~= ["rx-channels", "rx-subdev"];
+            foreach(k; unread) { o.remove(k); extra ~= k; }
+        }
+        checkObj(d.loc, o, t, extra);
+
+        // mode は TX・RX・TRX のどれか．省くと TRX（multiusrp.cpp:323-329）．mode が不正なら，そちらで出しているので連鎖させない
+        if(t == "MultiUSRP" && mm.length) {
+            if(mm != "RX" && "tx-channels" !in d.obj)
+                err(d.loc ~ ".tx-channels", `required key is missing (needed when mode is "TX" or "TRX". Without "mode", the mode is "TRX"; write "mode": "RX" for a receive-only device).`);
+            if(mm != "TX" && "rx-channels" !in d.obj)
+                err(d.loc ~ ".rx-channels", `required key is missing (needed when mode is "RX" or "TRX". Without "mode", the mode is "TRX"; write "mode": "TX" for a transmit-only device).`);
+        }
+
+        // USRP_TX_LoopDRAM は setup（looptx_rfnoc_replay_block.cpp:353）が全要素を読み，配列の長さが揃わなければ断る（:104-129）
+        if(t == "USRP_TX_LoopDRAM") {
+            auto a = "tx-streamers" in d.obj;
+            if(a !is null && a.type == JSONType.array) foreach(i, e; a.array) {
+                if(e.type != JSONType.object) continue;
+                const sloc = format("%s.tx-streamers[%s]", d.loc, i);
+                auto r = "radio_id" in e.object;
+                if(r !is null && r.type != JSONType.array) continue;
+                const n = r is null ? 1 : r.array.length;
+                foreach(k; ["tx_args", "radio_ch", "replay_id", "replay_ch", "freq", "rate", "gain", "ant", "bw"]) {
+                    auto q = k in e.object;
+                    if(q is null && k == "tx_args") continue;       // 必須として出している
+                    if(q !is null && q.type != JSONType.array) continue;
+                    const len = q is null ? 1 : q.array.length;
+                    if(len != n)
+                        err(sloc ~ "." ~ k, q is null
+                            ? format("required key is missing (it needs %s entries, the same number as radio_id).", n)
+                            : format("has %s entries, but radio_id has %s.", len, n));
+                }
+            }
+        }
     }
     auto devNames = devByName.keys;
     devNames.sort();
 
+    // 1つのストリーマーのチャネル数は maxStreamerChannels まで（参照された要素だけ．参照されなければ今も壊れずに動く）
+    void tooMany(string loc, long n, string what) {
+        if(n > maxStreamerChannels)
+            err(loc, format("has %s entries, but a streamer can have at most %s channels (%s).", n, maxStreamerChannels, what));
+    }
+    bool[string] refChecked;
+
     // 参照先の検査．strはストリーマーの指定の全体
-    void checkStreamer(string sloc, string str) {
+    // cdir はコントローラが扱う向き（"TX"，"RX"，型が不明なら ""）
+    void checkStreamer(string sloc, string str, string cdir) {
         auto parts = str.split(":");
         const dev = parts.length ? parts[0] : "";
         if(dev.length == 0) {
@@ -815,18 +1076,51 @@ string[] validateSettingsV3(JSONValue[string] settings)
             }
             break;
         default:
-            return;     // HackRF：名前のあとは読まれない
+            // HackRF：名前のあとは読まれない．向きは mode が決める
+            auto hm = "mode" in devByName[dev].obj;
+            if(cdir.length && hm !is null && hm.type == JSONType.string && (hm.str == "TX" || hm.str == "RX") && hm.str != cdir)
+                err(sloc, format(`'%s' is %s streamer (%s.mode is "%s"), but this controller is %s and needs %s streamer.`, str, aN(hm.str), devByName[dev].loc, hm.str, cdir == "TX" ? "CyclicTX" : "CyclicRX", aN(cdir)));
+            return;
+        }
+
+        // 向きの食い違い：装置の mode と合わない／コントローラの型と合わない
+        const sdir = *ty == "USRP_TX_LoopDRAM" ? "TX" : rest[0];
+        auto dm = "mode" in devByName[dev].obj;
+        // getTxStreamer・getRxStreamer は mode を見ないので今は起動する．エラーにはせず警告にとどめる
+        if(*ty == "MultiUSRP" && dm !is null && dm.type == JSONType.string && (dm.str == "TX" || dm.str == "RX") && dm.str != sdir)
+            warn(sloc, format(`'%s' is %s streamer, but %s.mode is "%s"; the %s channels are not configured (rate, freq).`, str, aN(sdir), devByName[dev].loc, dm.str, sdir));
+        if(cdir.length && cdir != sdir) {
+            err(sloc, format("'%s' is %s streamer, but this controller is %s and needs %s streamer.", str, aN(sdir), cdir == "TX" ? "CyclicTX" : "CyclicRX", aN(cdir)));
+            return;
         }
 
         const aloc = devByName[dev].loc ~ "." ~ key;
         auto arr = key in devByName[dev].obj;
         if(arr is null)
             err(sloc, format("'%s' refers to %s[%s], but %s is missing.", str, key, idx, aloc));
-        else if(arr.type != JSONType.array)
-            err(sloc, format("'%s' refers to %s[%s], but %s must be an array, got %s.", str, key, idx, aloc, jsonGot(*arr)));
+        else if(arr.type != JSONType.array) {
+            if(*ty == "MultiUSRP")      // 参照されたときにだけ読む型．ほかの型は，デバイスの側で出している
+                err(sloc, format("'%s' refers to %s[%s], but %s must be an array, got %s.", str, key, idx, aloc, jsonGot(*arr)));
+        }
         else if(idx >= arr.array.length)
             err(sloc, format("'%s' refers to %s[%s], but %s has %s entries%s.", str, key, idx, aloc, arr.array.length,
                 arr.array.length ? format(" (valid index: 0 to %s)", arr.array.length - 1) : ""));
+        else if(*ty == "MultiUSRP" || *ty == "USRP_TX_LoopDRAM") {
+            // 参照されたときにだけ読まれる要素．形と，チャネル数の上限を検査する（UHD_RFNoC は setup が全部読むので検査済み）
+            const eloc = format("%s[%s]", aloc, idx);
+            if(eloc in refChecked) return;
+            refChecked[eloc] = true;
+            auto el = arr.array[idx];
+            if(el.type != JSONType.object) { err(eloc, "must be an object, got " ~ jsonGot(el) ~ "."); return; }
+            if(*ty == "MultiUSRP") {
+                checkObj(eloc, el.object, "MultiUSRP.streamer");
+                auto c = "channels" in el.object;
+                if(c !is null && c.type == JSONType.array) tooMany(eloc ~ ".channels", c.array.length, "the transmit and receive buffers hold up to 32 channels");
+            } else {
+                auto r = "radio_id" in el.object;
+                tooMany(eloc ~ ".radio_id", r is null ? 1 : (r.type == JSONType.array ? r.array.length : 0), "the transmit buffers hold up to 32 channels");
+            }
+        }
     }
 
     // controllers
@@ -834,8 +1128,19 @@ string[] validateSettingsV3(JSONValue[string] settings)
     bool ctrlsUnreadable;
     foreach(c; list("controllers", `Add "controllers": { "<name>": { "type": "CyclicTX", "streamers": ["<device>:TX:0"] } }.`, brokenCtrls, ctrlsUnreadable)) {
         string t;
+        string cdir;
         if(typeOk(c, "controller", controllerTypes, quoted(controllerTypes) ~ ", each optionally followed by ':ComplexFloat32', ':ComplexFloat64', ':ComplexInt16' or ':ComplexInt8'", t)) {
             auto tp = t.findSplit(":");
+            if(controllerTypes.canFind(tp[0])) {
+                cdir = tp[0] == "CyclicTX" ? "TX" : "RX";
+                auto o = c.obj.dup;
+                // CyclicTX は alignSize を読まない（Q5：黙って無視せず断る）
+                if(cdir == "TX" && "alignSize" in o) {
+                    err(c.loc ~ ".alignSize", "is only used by CyclicRX and is not applied to CyclicTX. Remove it.");
+                    o.remove("alignSize");
+                }
+                checkObj(c.loc, o, tp[0], ["type", "name", "streamers"]);
+            }
             if(!controllerTypes.canFind(tp[0]))
                 err(c.loc ~ ".type", format("unknown controller type '%s'.%s Available: %s, each optionally followed by ':ComplexFloat32', ':ComplexFloat64', ':ComplexInt16' or ':ComplexInt8'.",
                     t, didYouMean(tp[0], controllerTypes), quoted(controllerTypes)));
@@ -849,10 +1154,12 @@ string[] validateSettingsV3(JSONValue[string] settings)
         } else if(s.type != JSONType.array) {
             err(c.loc ~ ".streamers", "must be an array of strings, got " ~ jsonGot(*s) ~ ".");
         } else {
+            if(s.array.length == 0)
+                err(c.loc ~ ".streamers", `must not be empty. Add "streamers": ["<device>:TX:0"].`);
             foreach(i, e; s.array) {
                 const sloc = format("%s.streamers[%s]", c.loc, i);
                 if(e.type != JSONType.string) err(sloc, "must be a string, got " ~ jsonGot(e) ~ ".");
-                else checkStreamer(sloc, e.str);
+                else checkStreamer(sloc, e.str, cdir);
             }
         }
     }
@@ -1169,7 +1476,9 @@ unittest
 
 version(unittest)
 {
-    private string[] errorsOf3(string json) { return validateSettingsV3(J(json)); }
+    private string[] errorsOf3(string json) { string[] w; return validateSettingsV3(J(json), w); }
+
+    private string[] warningsOf3(string json) { string[] w; validateSettingsV3(J(json), w); return w; }
 
     private bool hasErr(string[] e, string part) { return anyWarn(e, part); }
 
@@ -1178,7 +1487,10 @@ version(unittest)
         return `{ "version": 3, "devices": ` ~ dev ~ `, "controllers": ` ~ ctrl ~ `, ` ~ tail ~ ` }`;
     }
 
-    enum okDev = `{ "U": { "type": "MultiUSRP", "tx-streamers": [{}, {}], "rx-streamers": [{}] } }`;
+    enum okDev = `{ "U": { "type": "MultiUSRP", "tx-channels": [], "rx-channels": [],
+        "tx-streamers": [{ "channels": [0] }, { "channels": [1] }], "rx-streamers": [{ "channels": [0] }] } }`;
+    enum hackrfBase = `"serial": "s", "rate": 1e6, "freq": 1e9`;
+    enum hackrf = `"mode": "RX", ` ~ hackrfBase;
     enum okCtrl = `{ "TX0": { "type": "CyclicTX", "streamers": ["U:TX:1"] } }`;
 }
 
@@ -1186,11 +1498,12 @@ unittest
 {
     assert(errorsOf3(cfg3(okDev, okCtrl)).length == 0);
     // 配列の形
-    assert(errorsOf3(cfg3(`[{ "name": "U", "type": "HackRF" }]`, `[{ "name": "C", "type": "CyclicRX:ComplexInt8", "streamers": ["U"] }]`)).length == 0);
+    assert(errorsOf3(cfg3(`[{ "name": "U", "type": "HackRF", ` ~ hackrf ~ ` }]`, `[{ "name": "C", "type": "CyclicRX:ComplexInt8", "streamers": ["U"] }]`)).length == 0);
     // 検査は設定を書き換えない
     auto s = J(cfg3(okDev, okCtrl));
     auto before = JSONValue(s).toString;
-    validateSettingsV3(s);
+    string[] w0;
+    validateSettingsV3(s, w0);
     assert(JSONValue(s).toString == before);
 }
 
@@ -1241,19 +1554,20 @@ unittest
 
     // 書式：MultiUSRP と UHD_RFNoC
     foreach(t; ["MultiUSRP", "UHD_RFNoC"]) {
-        string dev = `{ "U": { "type": "` ~ t ~ `", "tx-streamers": [{}], "rx-streamers": [{}] } }`;
-        string c(string s) { return `{ "C": { "type": "CyclicTX", "streamers": ["` ~ s ~ `"] } }`; }
+        string dev = `{ "U": { "type": "` ~ t ~ `", "tx-channels": [], "rx-channels": [], "tx-streamers": [{ "channels": [0] }], "rx-streamers": [{ "channels": [0] }] } }`;
+        string c(string s) { return `{ "C": { "type": "` ~ (s.canFind(":RX:") ? "CyclicRX" : "CyclicTX") ~ `", "streamers": ["` ~ s ~ `"] } }`; }
         assert(errorsOf3(cfg3(dev, c("U:TX:0"))).length == 0);
         assert(errorsOf3(cfg3(dev, c("U:RX:0"))).length == 0);
         foreach(bad; ["U", "U:tx:0", "U:TX:a", "U:TX:-1", "U:TX:0:1"])
             assert(hasErr(errorsOf3(cfg3(dev, c(bad))), format("'%s' must be '<device>:TX:<index>' or '<device>:RX:<index>' for a %s device, e.g. 'U:TX:0'.", bad, t)));
         assert(hasErr(errorsOf3(cfg3(dev, c("U:TX:3"))), "'U:TX:3' refers to tx-streamers[3], but devices.U.tx-streamers has 1 entries (valid index: 0 to 0)."));
         assert(hasErr(errorsOf3(cfg3(`{ "U": { "type": "` ~ t ~ `" } }`, c("U:RX:0"))), "but devices.U.rx-streamers is missing."));
-        assert(hasErr(errorsOf3(cfg3(`{ "U": { "type": "` ~ t ~ `", "rx-streamers": 1 } }`, c("U:RX:0"))), "devices.U.rx-streamers must be an array"));
+        assert(hasErr(errorsOf3(cfg3(`{ "U": { "type": "` ~ t ~ `", "rx-streamers": 1 } }`, c("U:RX:0"))),
+            t == "MultiUSRP" ? "devices.U.rx-streamers must be an array, got integer 1." : "devices.U.rx-streamers: must be an array of objects, got integer 1."));
     }
 
     // USRP_TX_LoopDRAM
-    string loop = `{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{}, {}] } }`;
+    string loop = `{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }, { "tx_args": [""] }] } }`;
     string lc(string s) { return `{ "C": { "type": "CyclicTX", "streamers": ["` ~ s ~ `"] } }`; }
     assert(errorsOf3(cfg3(loop, lc("D:1"))).length == 0);
     assert(hasErr(errorsOf3(cfg3(loop, lc("D"))), "'D' must be '<device>:<index>' for a USRP_TX_LoopDRAM device; use 'D:0'."));
@@ -1261,7 +1575,7 @@ unittest
     assert(hasErr(errorsOf3(cfg3(loop, lc("D:2"))), "'D:2' refers to tx-streamers[2], but devices.D.tx-streamers has 2 entries (valid index: 0 to 1)."));
 
     // HackRF は名前のあとを読まない
-    assert(errorsOf3(cfg3(`{ "H": { "type": "HackRF" } }`, lc("H:whatever"))).length == 0);
+    assert(errorsOf3(cfg3(`{ "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ ` } }`, lc("H:whatever"))).length == 0);
 
     // 配列の形の場所
     assert(hasErr(errorsOf3(cfg3(`[{ "name": "D", "type": "USRP_TX_LoopDRAM", "tx-streamers": [] }]`, `[{ "name": "C", "type": "CyclicTX", "streamers": ["D:0"] }]`)),
@@ -1271,8 +1585,8 @@ unittest
 unittest
 {
     // 不備はすべて集める．型の誤りのデバイスを指す参照では，行を増やさない
-    auto e = errorsOf3(cfg3(`{ "A": { "type": "Nope" }, "B": { "type": "HackRF" } }`,
-        `{ "C": { "type": "CyclicTX", "streamers": ["A:TX:0", "B", "Z"] } }`, `"port": "x"`));
+    auto e = errorsOf3(cfg3(`{ "A": { "type": "Nope" }, "B": { "type": "HackRF", ` ~ hackrf ~ ` } }`,
+        `{ "C": { "type": "CyclicRX", "streamers": ["A:TX:0", "B", "Z"] } }`, `"port": "x"`));
     assert(e.length == 3, e.to!string);
     assert(hasErr(e, "port: "));
     assert(hasErr(e, "devices.A.type: unknown device type 'Nope'."));
@@ -1340,7 +1654,7 @@ unittest
     assert(e.length == 1 && hasErr(e, "devices: must be an object"), e.to!string);
 
     // 名前の読めない要素があっても，ほかのデバイスを指す参照の書式は検査する
-    e = errorsOf3(`{"version":3,"port":8888,"devices":[{"type":"HackRF"},{"name":"U","type":"MultiUSRP","tx-streamers":[{}]}],"controllers":{"C":{"type":"CyclicTX","streamers":["U:tx:0"]}}}`);
+    e = errorsOf3(`{"version":3,"port":8888,"devices":[{"type":"HackRF"},{"name":"U","type":"MultiUSRP","mode":"TX","tx-channels":[],"tx-streamers":[{"channels":[0]}]}],"controllers":{"C":{"type":"CyclicTX","streamers":["U:tx:0"]}}}`);
     assert(e.length == 2 && hasErr(e, "devices[0].name: required key is missing") && hasErr(e, "'U:tx:0' must be '<device>:TX:<index>'"), e.to!string);
 
     e = errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX", "streamers": ["", ":TX:0"] } }`));
@@ -1356,10 +1670,11 @@ unittest
         foreach(f; dirEntries(dir, "*.json", SpanMode.depth)) {
             if(!f.isFile || f.name.canFind("old_v1v2")) continue;
             auto s = parseSettingFile(parseJSON(readText(f.name)).object);
-            string[] w;
+            string[] w, warns;
             convertSettingJSONToV3(s, w);
-            auto e = validateSettingsV3(s);
+            auto e = validateSettingsV3(s, warns);
             assert(e.length == 0, f.name ~ ": " ~ e.to!string);
+            assert(warns.length == 0, f.name ~ ": " ~ warns.to!string);
             ++n;
         }
     assert(n >= 19, "too few example configs were checked: " ~ n.to!string);
@@ -1371,6 +1686,303 @@ unittest
         "tx": [{ "args": "addr0=192.168.41.31", "rate": 20e6, "freq": 2.4e9, "gain": 30, "channels": "0" }],
         "rx": [{ "args": "addr0=192.168.41.31", "rate": 20e6, "freq": 2.4e9, "gain": 30, "channels": "0,1" }],
         "port": 8888 }`, dst, w);
-    auto e = validateSettingsV3(dst);
-    assert(e.length == 0, e.to!string);
+    string[] warns;
+    auto e = validateSettingsV3(dst, warns);
+    assert(e.length == 0 && warns.length == 0, e.to!string ~ warns.to!string);
+}
+
+
+// ---- 型ごとのキーの表の unittest（#31 段階2） ----
+
+version(unittest)
+{
+    // 表ごとの検査用の設定．ELEM の所に，その表のオブジェクトを入れる
+    private struct TblCase { string tbl, devs, ctrls, base, loc; }
+
+    private enum hackrfTX = `{ "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ ` } }`;
+    private enum hackrfRX = `{ "H": { "type": "HackRF", "mode": "RX", ` ~ hackrfBase ~ ` } }`;
+
+    private TblCase[] tblCases() {
+        const noCtrl = `{}`;
+        return [
+            TblCase("MultiUSRP", `{ "U": ELEM }`, noCtrl, `{ "type": "MultiUSRP", "mode": "TRX", "tx-channels": [], "rx-channels": [] }`, "devices.U"),
+            TblCase("MultiUSRP.chan", `{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [ELEM] } }`, noCtrl, `{ "for-channels": [0], "rate": 1e6, "freq": 1e9 }`, "devices.U.tx-channels[0]"),
+            TblCase("MultiUSRP.streamer", `{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "tx-streamers": [ELEM] } }`, `{ "C": { "type": "CyclicTX", "streamers": ["U:TX:0"] } }`, `{ "channels": [0] }`, "devices.U.tx-streamers[0]"),
+            TblCase("UHD_RFNoC", `{ "R": ELEM }`, noCtrl, `{ "type": "UHD_RFNoC" }`, "devices.R"),
+            TblCase("RFNoC.tx", `{ "R": { "type": "UHD_RFNoC", "tx-streamers": [ELEM] } }`, noCtrl, `{}`, "devices.R.tx-streamers[0]"),
+            TblCase("RFNoC.rx", `{ "R": { "type": "UHD_RFNoC", "rx-streamers": [ELEM] } }`, noCtrl, `{}`, "devices.R.rx-streamers[0]"),
+            TblCase("RFNoC.radio", `{ "R": { "type": "UHD_RFNoC", "radios": [ELEM] } }`, noCtrl, `{}`, "devices.R.radios[0]"),
+            TblCase("USRP_TX_LoopDRAM", `{ "D": ELEM }`, noCtrl, `{ "type": "USRP_TX_LoopDRAM" }`, "devices.D"),
+            TblCase("LoopDRAM.streamer", `{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [ELEM] } }`, noCtrl, `{ "tx_args": [""] }`, "devices.D.tx-streamers[0]"),
+            TblCase("HackRF", `{ "H": ELEM }`, noCtrl, `{ "type": "HackRF", "mode": "RX", ` ~ hackrfBase ~ ` }`, "devices.H"),
+            TblCase("CyclicTX", hackrfTX, `{ "C": ELEM }`, `{ "type": "CyclicTX", "streamers": ["H"] }`, "controllers.C"),
+            TblCase("CyclicRX", hackrfRX, `{ "C": ELEM }`, `{ "type": "CyclicRX", "streamers": ["H"] }`, "controllers.C"),
+        ];
+    }
+
+    private string tblConfig(TblCase t, JSONValue[string] elem) {
+        const e = JSONValue(elem).toString;
+        return cfg3(t.devs.replace("ELEM", e), t.ctrls.replace("ELEM", e));
+    }
+}
+
+// 表の 1 キーにつき，型違いの例を 1 件（表を回して作る）．必須キーは，欠落の例も 1 件
+unittest
+{
+    JSONValue bad(Kind k) {
+        final switch(k) {
+        case Kind.str:       return JSONValue(5);
+        case Kind.num:
+        case Kind.nonNegNum: return JSONValue("1e6");
+        case Kind.nonNegInt: return JSONValue("1");
+        case Kind.boolean:   return JSONValue(1);
+        case Kind.strArr:    return JSONValue(5);
+        case Kind.uintArr:   return JSONValue("x");
+        case Kind.numArr:    return JSONValue("x");
+        case Kind.flag:      return JSONValue(null);
+        case Kind.choice:    return JSONValue(5);
+        case Kind.objArr:    return JSONValue(5);
+        }
+    }
+
+    size_t checked = 0;
+    foreach(t; tblCases()) {
+        // 土台の設定は，エラーも警告も無い
+        string[] w;
+        auto base = parseJSON(t.base).object;
+        auto e0 = validateSettingsV3(J(tblConfig(t, base)), w);
+        assert(e0.length == 0 && w.length == 0, t.tbl ~ ": " ~ e0.to!string ~ w.to!string);
+
+        foreach(sp; specsOf(t.tbl)) {
+            const kloc = t.loc ~ "." ~ sp.key;
+            // MultiUSRP のストリーマーは，参照されたときにだけ検査する（MultiUSRP.streamer の表で確かめる）
+            if(sp.kind != Kind.flag && !(t.tbl == "MultiUSRP" && sp.key.endsWith("-streamers"))) {
+                auto o = base.dup;
+                o[sp.key] = bad(sp.kind);
+                auto e = errorsOf3(tblConfig(t, o));
+                assert(hasErr(e, kloc ~ ": "), kloc ~ " (" ~ t.tbl ~ "): " ~ e.to!string);
+                ++checked;
+            }
+            if(sp.required) {
+                auto o = base.dup;
+                o.remove(sp.key);
+                auto e = errorsOf3(tblConfig(t, o));
+                assert(hasErr(e, kloc ~ ": required key is missing."), kloc ~ " (" ~ t.tbl ~ "): " ~ e.to!string);
+            }
+        }
+        // 表に無いキーは警告で，エラーにはならない
+        auto o = base.dup;
+        o["zzz_unknown"] = JSONValue(1);
+        assert(errorsOf3(tblConfig(t, o)).length == 0);
+        assert(hasErr(warningsOf3(tblConfig(t, o)), t.loc ~ ": unknown key 'zzz_unknown' is ignored."), t.tbl);
+    }
+    assert(checked >= 60, checked.to!string);
+}
+
+// 直し方の文面
+unittest
+{
+    string dev(string chan) { return `{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [ ` ~ chan ~ ` ] } }`; }
+    enum ok = `"for-channels": [0], "rate": 1e6, "freq": 1e9`;
+    auto e = errorsOf3(cfg3(dev(`{ "for-channels": [0], "rate": 1e6, "freq": "2.4e9" }`), `{}`));
+    assert(hasErr(e, `devices.U.tx-channels[0].freq: must be a number, got string "2.4e9". Write it without quotes: 2.4e9.`), e.to!string);
+    e = errorsOf3(cfg3(dev(`{ "for-channels": 0, "rate": 1e6, "freq": 1e9 }`), `{}`));
+    assert(hasErr(e, `devices.U.tx-channels[0].for-channels: must be an array of non-negative integers, got integer 0. Write [0].`), e.to!string);
+    e = errorsOf3(cfg3(dev(`{ "for-channels": [0, -1, 2], "rate": 1e6, "freq": 1e9 }`), `{}`));
+    assert(hasErr(e, `for-channels: must be an array of non-negative integers; element [1] is integer -1.`), e.to!string);
+    e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "clockref": "external" } }`, `{}`));
+    assert(hasErr(e, `devices.U.clockref: must be an array of strings, got string "external". Write ["external"].`), e.to!string);
+    e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "args": 5 } }`, `{}`));
+    assert(hasErr(e, `devices.U.args: must be a string, got integer 5.`), e.to!string);
+    // 負の rate と freq は，C++ が断る
+    e = errorsOf3(cfg3(dev(`{ "for-channels": [0], "rate": -1, "freq": -2.0 }`), `{}`));
+    assert(hasErr(e, `tx-channels[0].rate: must not be negative, got integer -1.`) && hasErr(e, `tx-channels[0].freq: must not be negative, got number -2`), e.to!string);
+    assert(errorsOf3(cfg3(dev(`{ ` ~ ok ~ `, "rate": 0 }`), `{}`)).length == 0);
+    // srvfmt，devfmt
+    e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "tx-streamers": [{ "channels": [0], "srvfmt": "fc32", "devfmt": "ComplexInt16" }] } }`, `{ "C": { "type": "CyclicTX", "streamers": ["U:TX:0"] } }`));
+    assert(e.length == 1 && hasErr(e, `devices.U.tx-streamers[0].srvfmt: unknown format 'fc32'. Use one of 'ComplexFloat32', 'ComplexFloat64', 'ComplexInt16', 'ComplexInt8'.`), e.to!string);
+    // RFNoC のストリーマーの type
+    e = errorsOf3(cfg3(`{ "R": { "type": "UHD_RFNoC", "tx-streamers": [{ "type": "Replay" }, { "type": "replay" }, {}] } }`, `{}`));
+    assert(e.length == 1 && hasErr(e, `devices.R.tx-streamers[0].type: unknown streamer type 'Replay'. Did you mean 'replay'? Use one of 'default', 'replay'.`), e.to!string);
+    // alignSize は非負の整数．0 は今までどおり許す（4096 になる）
+    string rx(string extra) { return cfg3(hackrfRX, `{ "C": { "type": "CyclicRX", "streamers": ["H"], ` ~ extra ~ ` } }`); }
+    assert(errorsOf3(rx(`"alignSize": 0`)).length == 0 && errorsOf3(rx(`"alignSize": 8192`)).length == 0);
+    assert(hasErr(errorsOf3(rx(`"alignSize": -1`)), `controllers.C.alignSize: must be a non-negative integer, got integer -1.`));
+    assert(hasErr(errorsOf3(rx(`"alignSize": 4096.0`)), `controllers.C.alignSize: must be a non-negative integer, got number 4096`));
+    assert(hasErr(errorsOf3(rx(`"alignSize": "4096"`)), `Write it without quotes: 4096.`));
+    // モードごとの必須
+    e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX" } }`, `{}`));
+    assert(e.length == 1 && hasErr(e, `devices.U.tx-channels: required key is missing`), e.to!string);
+    e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP" } }`, `{}`));
+    assert(e.length == 2 && hasErr(e, `devices.U.tx-channels: required`) && hasErr(e, `devices.U.rx-channels: required`), e.to!string);
+    assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [] } }`, `{}`)).length == 0);
+}
+
+// Q5：今まで別の値として動いていた 4 つは，断る
+unittest
+{
+    foreach(m; [`"tx"`, `"Both"`, `5`]) {
+        auto e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": ` ~ m ~ `, "tx-channels": [], "rx-channels": [] } }`, `{}`));
+        assert(e.length == 1 && hasErr(e, "devices.U.mode: "), m ~ e.to!string);
+    }
+    assert(hasErr(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "tx", "tx-channels": [] } }`, `{}`)), `devices.U.mode: unknown mode 'tx'. Did you mean 'TX'? Use one of 'TX', 'RX', 'TRX'.`));
+    foreach(m; ["TX", "RX", "TRX"])
+        assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "` ~ m ~ `", "tx-channels": [], "rx-channels": [] } }`, `{}`)).length == 0);
+
+    auto e = errorsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX", "streamers": ["H"], "alignSize": 4096 } }`));
+    assert(e.length == 1 && hasErr(e, "controllers.C.alignSize: is only used by CyclicRX"), e.to!string);
+    assert(warningsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX", "streamers": ["H"], "alignSize": 4096 } }`)).length == 0);
+
+    e = errorsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX", "streamers": [] } }`));
+    assert(e.length == 1 && hasErr(e, `controllers.C.streamers: must not be empty.`), e.to!string);
+
+    e = errorsOf3(cfg3(`{ "H": { "type": "HackRF", "mode": "TRX", ` ~ hackrfBase ~ ` } }`, `{}`));
+    assert(e.length == 1 && hasErr(e, `devices.H.mode: HackRF has no TRX mode; use "TX" or "RX".`), e.to!string);
+    e = errorsOf3(cfg3(`{ "H": { "type": "HackRF", ` ~ hackrfBase ~ ` } }`, `{}`));
+    assert(e.length == 1 && hasErr(e, `devices.H.mode: required key is missing. Use 'TX', 'RX'.`), e.to!string);
+}
+
+// 未知のキーの警告．"__" で始まるキーはどの階層でも黙って読み飛ばす．"syncmode" も未知のキー
+unittest
+{
+    // コメント
+    enum cm = `"__comment": "x"`;
+    auto s = `{ ` ~ cm ~ `, "version": 3, "port": 8888,
+        "devices": { "U": { ` ~ cm ~ `, "type": "MultiUSRP", "mode": "TX",
+            "tx-channels": [{ ` ~ cm ~ `, "for-channels": [0], "rate": 1e6, "freq": 1e9 }],
+            "tx-streamers": [{ ` ~ cm ~ `, "channels": [0] }] } },
+        "controllers": { "C": { ` ~ cm ~ `, "type": "CyclicTX", "streamers": ["U:TX:0"] } } }`;
+    assert(errorsOf3(s).length == 0);
+    assert(warningsOf3(s).length == 0, warningsOf3(s).to!string);
+
+    // syncmode は特別扱いしない
+    auto w = warningsOf3(cfg3(hackrfTX, `{ "TX0": { "type": "CyclicTX", "streamers": ["H"], "syncmode": "x" } }`));
+    assert(w.length == 1 && w[0].startsWith("[EzSDR] WARNING: controllers.TX0: unknown key 'syncmode' is ignored. Known keys: "), w.to!string);
+
+    // 近いキーがあれば Did you mean
+    w = warningsOf3(cfg3(hackrfRX, `{ "RX0": { "type": "CyclicRX", "streamers": ["H"], "alignsize": 4096 } }`));
+    assert(w == ["[EzSDR] WARNING: controllers.RX0: unknown key 'alignsize' is ignored. Did you mean 'alignSize'?"], w.to!string);
+    w = warningsOf3(cfg3(`{ "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ `, "foo": 1 } }`, `{}`));
+    assert(w.length == 1 && w[0].startsWith("[EzSDR] WARNING: devices.H: unknown key 'foo' is ignored. Known keys: 'type', 'name', 'mode', 'serial'"), w.to!string);
+    // 配列の形の場所
+    w = warningsOf3(cfg3(`[{ "name": "H", "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ `, "serail": 1 }]`, `{}`));
+    assert(w.length == 1 && w[0].canFind("devices[0]: unknown key 'serail' is ignored. Did you mean 'serial'?"), w.to!string);
+
+    // 最上位．maxReceiveBytes と CONSTANTS は読まれるので警告しない
+    w = warningsOf3(cfg3(`{}`, `{}`, `"port": 8888, "maxReceiveBytes": 1000, "CONSTANTS": {}, "prot": 1`));
+    assert(w.length == 1 && w[0].canFind("(top level): unknown key 'prot' is ignored."), w.to!string);
+}
+
+// 向きの食い違い，チャネル数の上限，LoopDRAM の配列の長さ
+unittest
+{
+    import std.range : iota;
+    // コントローラの型と，ストリーマーの向き
+    auto e = errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicRX", "streamers": ["U:TX:0"] } }`));
+    assert(e.length == 1 && hasErr(e, `controllers.C.streamers[0]: 'U:TX:0' is a TX streamer, but this controller is CyclicRX and needs an RX streamer.`), e.to!string);
+    e = errorsOf3(cfg3(hackrfRX, `{ "C": { "type": "CyclicTX", "streamers": ["H"] } }`));
+    assert(e.length == 1 && hasErr(e, `'H' is an RX streamer (devices.H.mode is "RX"), but this controller is CyclicTX`), e.to!string);
+    // 装置の mode と，ストリーマーの向き
+    // 装置の mode と合わないストリーマーは，今も起動するので警告
+    auto modeMismatch = cfg3(`{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [], "tx-streamers": [{ "channels": [0] }] } }`, `{ "C": { "type": "CyclicTX", "streamers": ["U:TX:0"] } }`);
+    assert(errorsOf3(modeMismatch).length == 0);
+    assert(warningsOf3(modeMismatch) == [`[EzSDR] WARNING: controllers.C.streamers[0]: 'U:TX:0' is a TX streamer, but devices.U.mode is "RX"; the TX channels are not configured (rate, freq).`], warningsOf3(modeMismatch).to!string);
+    // LoopDRAM は送信だけ
+    e = errorsOf3(cfg3(`{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }] } }`, `{ "C": { "type": "CyclicRX", "streamers": ["D:0"] } }`));
+    assert(e.length == 1 && hasErr(e, `'D:0' is a TX streamer, but this controller is CyclicRX`), e.to!string);
+
+    // チャネル数：MultiUSRP
+    string chans(size_t n) { return JSONValue(iota(n).map!(i => JSONValue(i)).array).toString; }
+    string mu(size_t n) { return `{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [], "rx-streamers": [{ "channels": ` ~ chans(n) ~ ` }] } }`; }
+    enum refRX = `{ "C": { "type": "CyclicRX", "streamers": ["U:RX:0"] } }`;
+    assert(errorsOf3(cfg3(mu(32), refRX)).length == 0);
+    assert(errorsOf3(cfg3(mu(33), `{}`)).length == 0);       // 参照されない要素は，今も壊れずに動く
+    e = errorsOf3(cfg3(mu(33), refRX));
+    assert(e.length == 1 && hasErr(e, `devices.U.rx-streamers[0].channels: has 33 entries, but a streamer can have at most 32 channels`), e.to!string);
+    // LoopDRAM は radio_id の長さ．ほかの配列は同じ長さでなければならない
+    string ld(size_t n) {
+        const args = JSONValue(iota(n).map!(i => JSONValue("")).array).toString;
+        return `{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "radio_id": ` ~ chans(n) ~ `, "tx_args": ` ~ args ~ ` }] } }`;
+    }
+    assert(!hasErr(errorsOf3(cfg3(ld(32), `{ "C": { "type": "CyclicTX", "streamers": ["D:0"] } }`)), "at most 32 channels"));
+    assert(!hasErr(errorsOf3(cfg3(ld(33), `{}`)), "at most 32 channels"));      // 参照されない要素は数えない
+    e = errorsOf3(cfg3(ld(33), `{ "C": { "type": "CyclicTX", "streamers": ["D:0"] } }`));
+    assert(hasErr(e, `devices.D.tx-streamers[0].radio_id: has 33 entries, but a streamer can have at most 32 channels`), e.to!string);
+    assert(hasErr(e, `tx-streamers[0].radio_ch: required key is missing (it needs 33 entries, the same number as radio_id).`), e.to!string);
+    e = errorsOf3(cfg3(`{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "radio_id": [0, 1], "tx_args": ["", ""], "freq": [1e9], "radio_ch": [0, 0], "replay_id": [0, 0], "replay_ch": [0, 1], "rate": [1e6, 1e6], "gain": [0, 0], "ant": ["", ""], "bw": [0, 0] }] } }`, `{}`));
+    assert(e.length == 1 && hasErr(e, `tx-streamers[0].freq: has 1 entries, but radio_id has 2.`), e.to!string);
+}
+
+// 参照されたときにだけ読まれるストリーマーの要素は，参照されなければ検査しない（今動いている設定を断らない）
+unittest
+{
+    string dev(string second) { return `{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [],
+        "tx-streamers": [{ "channels": [0] }, ` ~ second ~ `] } }`; }
+    string ref0 = `{ "C": { "type": "CyclicTX", "streamers": ["U:TX:0"] } }`;
+    string ref1 = `{ "C": { "type": "CyclicTX", "streamers": ["U:TX:1"] } }`;
+    foreach(second; [`{}`, `{ "channels": "0", "srvfmt": "fc32", "foo": 1 }`, `5`])
+        assert(errorsOf3(cfg3(dev(second), ref0)).length == 0 && warningsOf3(cfg3(dev(second), ref0)).length == 0, second);
+    auto e = errorsOf3(cfg3(dev(`{}`), ref1));
+    assert(e.length == 1 && hasErr(e, "devices.U.tx-streamers[1].channels: required key is missing."), e.to!string);
+    e = errorsOf3(cfg3(dev(`5`), ref1));
+    assert(e.length == 1 && hasErr(e, "devices.U.tx-streamers[1]: must be an object, got integer 5."), e.to!string);
+    // 2 つのコントローラが同じ要素を参照しても，行は 1 つ
+    e = errorsOf3(cfg3(dev(`{}`), `{ "A": { "type": "CyclicTX", "streamers": ["U:TX:1"] }, "B": { "type": "CyclicTX", "streamers": ["U:TX:1"] } }`));
+    assert(e.length == 1, e.to!string);
+    // 使われないほうの channels は，mode が使わなければ読まれない
+    assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [], "tx-channels": 5 } }`, `{}`)).length == 0);
+}
+
+// 定数の展開に場所が付く
+unittest
+{
+    void expect(string json, string part) {
+        try parseSettingFile(J(json));
+        catch(ConfigError ex) { assert(ex.msg.canFind(part), ex.msg); return; }
+        assert(false, "no exception: " ~ json);
+    }
+    expect(`{ "devices": { "H": { "mode": "!FOO" } } }`, `devices.H.mode: undefined constant 'FOO' (not in "CONSTANTS").`);
+    expect(`{ "devices": [ { "a": ["x", "!FOO"] } ] }`, `devices[0].a[1]: undefined constant 'FOO'`);
+    expect(`{ "CONSTANTS": { "A": 1 }, "devices": { "H": { "rate": "!COMPUTE(A * FOO)" } } }`, `devices.H.rate: undefined constant 'FOO' in the expression`);
+    expect(`{ "CONSTANTS": 5 }`, `CONSTANTS: must be an object, got integer 5.`);
+}
+
+
+// レビューの指摘の直し
+unittest
+{
+    // !COMPUTE の結果（実数）で書いたチャネル番号は，C++ が受けるので断らない
+    auto s = `{ "version": 3, "port": 8888, "CONSTANTS": { "CH": "!COMPUTE(0+1)" },
+        "devices": {
+            "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [{ "for-channels": ["!CH"], "rate": 1e6, "freq": 1e9 }],
+                   "tx-streamers": [{ "channels": ["!CH", 0] }] },
+            "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "radio_id": ["!CH"], "radio_ch": ["!CH"], "replay_id": ["!CH"], "replay_ch": ["!CH"], "tx_args": [""] }] } },
+        "controllers": { "A": { "type": "CyclicTX", "streamers": ["U:TX:0"] }, "B": { "type": "CyclicTX", "streamers": ["D:0"] } } }`;
+    auto expanded = parseSettingFile(J(s));
+    assert(expanded["devices"]["U"]["tx-streamers"][0]["channels"][0].type == JSONType.float_);
+    string[] w;
+    auto e = validateSettingsV3(expanded, w);
+    assert(e.length == 0 && w.length == 0, e.to!string ~ w.to!string);
+    // 小数と負の数は断る．gain などの D が読む整数は，実数を断るまま
+    assert(hasErr(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [{ "for-channels": [0.5], "rate": 1e6, "freq": 1e9 }] } }`, `{}`)), "for-channels: must be an array of non-negative integers; element [0] is number 0.5."));
+    assert(hasErr(errorsOf3(cfg3(`{ "H": { "type": "HackRF", "gain": 30.0, ` ~ hackrf ~ ` } }`, `{}`)), "devices.H.gain: must be a non-negative integer"));
+
+    // MultiUSRP の subdev は，mode が使わない向きは読まれない
+    assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [], "tx-subdev": 5 } }`, `{}`)).length == 0);
+    assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "rx-subdev": 5 } }`, `{}`)).length == 0);
+    assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "tx-subdev": 5 } }`, `{}`)).length == 1);
+
+    // "__" のキーは，連想配列の形の devices・controllers の直下でも読み飛ばす
+    auto c = cfg3(`{ "__comment": "x", "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ ` } }`, `{ "__c": 1, "C": { "type": "CyclicTX", "streamers": ["H"] } }`);
+    assert(errorsOf3(c).length == 0 && warningsOf3(c).length == 0);
+    auto devs = getListOrAAFromJSON(J(c)["devices"]);
+    assert(devs.length == 1 && devs[0]["name"].str == "H");
+    assert(getListOrAAFromJSON(J(c)["controllers"]).length == 1);
+    // "__" のキーの値は，定数の展開をしない
+    auto kept = parseSettingFile(J(`{ "CONSTANTS": { "A": 1 }, "__note": "!Nothing here", "x": { "__n": ["!Nope"], "y": "!A" } }`));
+    assert(kept["__note"].str == "!Nothing here" && kept["x"]["__n"][0].str == "!Nope" && kept["x"]["y"].integer == 1);
+
+    // Known keys に同じキーを二度出さない
+    auto w2 = warningsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "foo": 1 } }`, `{}`));
+    assert(w2.length == 1 && w2[0].count("'tx-streamers'") == 1 && w2[0].count("'type'") == 1, w2.to!string);
 }

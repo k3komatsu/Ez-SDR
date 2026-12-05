@@ -40,13 +40,11 @@
     "controllers": {
         "TX0": {
             "type": "CyclicTX",
-            "streamers": ["USRP0:TX:0"],
-            "syncmode": "USRP"
+            "streamers": ["USRP0:TX:0"]
         },
         "RX0": {
             "type": "CyclicRX",
-            "streamers": ["USRP0:RX:0"],
-            "syncmode": "USRP"
+            "streamers": ["USRP0:RX:0"]
         }
     },
     "port": 8888
