@@ -159,12 +159,29 @@ struct TxReplayStreamer : Streamer
 
     std::vector<uint32_t> replay_buff_addr;
     std::vector<uint32_t> replay_buff_size;
+    std::vector<uint64_t> replay_region_size;   // 各ポートの領域の大きさ [byte]
 
     uhd::time_spec_t time_spec;
 
 
     uint64_t setTransmitSignal(void const* const* signals, uint64_t sample_size, uint64_t num_samples)
     {
+        // 領域を超えると隣のポート（受信のReplay）の領域を壊すので断る
+        for(uint32_t i = 0; i < this->num_channels; ++i) {
+            if(num_samples * sample_size > this->replay_region_size[i]) {
+                std::cout << "[uhd_rfnoc.cpp] Replay TX signal is too large: " << num_samples * sample_size
+                    << " bytes > region " << this->replay_region_size[i] << " bytes (channel " << i << ")" << std::endl;
+                return 0;
+            }
+            // 語の倍数でないとrecord()が例外を投げる．詰め物をすると繰り返しの周期が変わるので断る
+            const size_t word = this->replay_ctrl[i]->get_word_size();
+            if((num_samples * sample_size) % word != 0) {
+                std::cout << "[uhd_rfnoc.cpp] Replay TX signal length must be a multiple of the Replay word: " << num_samples * sample_size
+                    << " bytes is not a multiple of " << word << " bytes (channel " << i << ")" << std::endl;
+                return 0;
+            }
+        }
+
         for(uint32_t i = 0; i < this->num_channels; ++i) {
             const size_t replay_word_size = this->replay_ctrl[i]->get_word_size(); // Size of words used by replay block
 
@@ -510,12 +527,53 @@ struct RxReplayStreamer : Streamer
     }
 
 
+    // Replayの1語に入るサンプル数（shortcut: 全チャネル同じとみなす）
+    uint64_t wordSamples()
+    {
+        return this->replay_ctrl[0]->get_word_size() / this->replay_ctrl[0]->get_record_item_size(this->replay_chan[0]);
+    }
+
+
+    // DDCはend-of-burstのたびにリセットされ，録り始めに過渡応答が出るので，DDCがあるときは格子の時刻より前から録る（出力サンプル数）
+    // 読み出しの開始位置が語の境界に揃うよう，語のサンプル数の倍数にする
+    uint64_t preRoll()
+    {
+        return this->ddc_ctrl[0] ? 512 * this->wordSamples() : 0;
+    }
+
+
+    // 要求できる最大のサンプル数：領域からpre-rollを引き，語の単位に切り下げる
     uint64_t maxSamples()
     {
+        const uint64_t ws = this->wordSamples();
         uint64_t n = UINT64_MAX;
         for(size_t i = 0; i < this->numChannel; ++i)
             n = std::min<uint64_t>(n, this->replay_buff_size[i] / this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]));
-        return n;
+        const uint64_t pre = this->preRoll();
+        return n <= pre ? 0 : (n - pre) / ws * ws;
+    }
+
+
+    // 失敗したときの後始末：radioとReplayを止め，読み出しの途中の残りを捨てる
+    void cleanup()
+    {
+        uhd::rx_metadata_t md;
+        // 各段階を別々に守り，一つ失敗しても残りを続ける
+        for(size_t i = 0; i < this->numChannel; ++i) {
+            try { this->radio_ctrl[i]->issue_stream_cmd(uhd::stream_cmd_t(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS), this->radio_chan[i]); } catch(...) {}
+            try { this->replay_ctrl[i]->stop(this->replay_chan[i]); } catch(...) {}
+        }
+        try {
+            std::vector<std::complex<double>> rembuf(1024 * this->numChannel);     // どのホスト側の型でも足りる大きさ
+            std::vector<void*> remptrs(this->numChannel);
+            for(size_t i = 0; i < this->numChannel; ++i)
+                remptrs[i] = rembuf.data() + i * 1024;
+            // タイムアウト（または他のエラー）になるまで捨てる．shortcut: 暴走を避けるため回数に上限を置く
+            for(int n = 0; n < 100000; ++n) {
+                this->streamer->recv(remptrs, 1024, md, 0.1);
+                if(md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE) break;
+            }
+        } catch(...) {}
     }
 
 
@@ -527,39 +585,37 @@ struct RxReplayStreamer : Streamer
         uhd::rx_metadata_t md;
         auto fail = [&](std::string const& msg) {
             std::cout << "[uhd_rfnoc.cpp] Replay capture failed: " << msg << std::endl;
-            for(size_t i = 0; i < this->numChannel; ++i) {
-                this->radio_ctrl[i]->issue_stream_cmd(uhd::stream_cmd_t(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS), this->radio_chan[i]);
-                this->replay_ctrl[i]->stop(this->replay_chan[i]);
-            }
-            // 読み出しの途中で失敗したときの残りを捨てる
-            std::vector<std::complex<double>> rembuf(1024 * this->numChannel);     // どのホスト側の型でも足りる大きさ
-            std::vector<void*> remptrs(this->numChannel);
-            for(size_t i = 0; i < this->numChannel; ++i)
-                remptrs[i] = rembuf.data() + i * 1024;
-            while(this->streamer->recv(remptrs, 1024, md, 0.1) != 0) {}
+            this->cleanup();
             return false;
         };
+
+        // Replayは語の単位でしか録れず読めないので，語の整数倍に切り上げて録る．余りは読み出して捨てる
+        const uint64_t ws = this->wordSamples();
+        const uint64_t pre = this->preRoll();
+        const uint64_t readSamples = (numSamples + ws - 1) / ws * ws;      // 読み出すサンプル数
+        const uint64_t recSamples = pre + readSamples;                      // 録るサンプル数
 
         // shortcut: 全チャネルのレートは0番目と同じとみなす．チャネルごとに違うレートを使うなら個別に計算する
         const double radio_rate = this->radio_ctrl[0]->get_rate();
         const double out_rate = this->ddc_ctrl[0] ? this->ddc_ctrl[0]->get_output_rate(this->ddc_chan[0]) : radio_rate;
         const int64_t ratio = std::llround(radio_rate / out_rate);     // DDCの間引き比
         const int64_t step = alignSize * ratio;                          // 格子の間隔（radioのサンプル数）
+        const int64_t preTicks = pre * ratio;                            // pre-rollのradioのサンプル数
 
         for(size_t i = 0; i < this->numChannel; ++i) {
             while(this->replay_ctrl[i]->get_record_async_metadata(md, 0.0)) {}     // 前回の通知を捨てる
-            this->replay_ctrl[i]->record(this->replay_buff_addr[i], numSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]), this->replay_chan[i]);
+            this->replay_ctrl[i]->record(this->replay_buff_addr[i], recSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]), this->replay_chan[i]);
         }
 
-        // 命令が間に合うよう0.1秒先以降で，原点からstepの倍数の時刻に録り始める
+        // 命令が間に合うよう0.1秒先以降（pre-rollの分だけ早い録り始めの時刻で）で，原点からstepの倍数の時刻が先頭になるようにする
         auto timekeeper = this->graph->get_mb_controller(0)->get_timekeeper(0);
         const int64_t earliest = (timekeeper->get_time_now() + uhd::time_spec_t(0.1)).to_ticks(radio_rate);
         const int64_t org = this->origin.to_ticks(radio_rate);
-        const int64_t k = earliest <= org ? 0 : (earliest - org + step - 1) / step;
-        const uhd::time_spec_t start = uhd::time_spec_t::from_ticks(org + k * step, radio_rate);
+        const int64_t k = earliest + preTicks <= org ? 0 : (earliest + preTicks - org + step - 1) / step;
+        const uhd::time_spec_t start = uhd::time_spec_t::from_ticks(org + k * step - preTicks, radio_rate);
 
         uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
-        cmd.num_samps = numSamples * ratio;
+        cmd.num_samps = recSamples * ratio;
         cmd.stream_now = false;
         cmd.time_spec = start;
         for(size_t i = 0; i < this->numChannel; ++i)
@@ -568,35 +624,42 @@ struct RxReplayStreamer : Streamer
         // 録り終わるのを待つ
         const auto deadline = std::chrono::steady_clock::now()
             + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(
-                (start - timekeeper->get_time_now()).get_real_secs() + numSamples / out_rate + 1.0));
+                (start - timekeeper->get_time_now()).get_real_secs() + recSamples / out_rate + 1.0));
         for(size_t i = 0; i < this->numChannel; ++i) {
-            const uint64_t bytes = numSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]);
+            const uint64_t bytes = recSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]);
             while(this->replay_ctrl[i]->get_record_fullness(this->replay_chan[i]) < bytes) {
+                // Replayの録音のエラー通知はポートごとではなくブロックで1本なので，チャネルは示さない
                 if(this->replay_ctrl[i]->get_record_async_metadata(md, 0.0) && md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE)
-                    return fail("record error on channel " + std::to_string(i) + ": " + md.to_pp_string());
+                    return fail("record error: " + md.to_pp_string());
                 if(std::chrono::steady_clock::now() > deadline)
                     return fail("timeout while recording on channel " + std::to_string(i));
                 std::this_thread::sleep_for(1ms);
             }
         }
 
-        // ホストへ読み出す（UHDのreplay_capture.pyと同じく，複数チャネルを揃えるため時刻0を指定する）
-        for(size_t i = 0; i < this->numChannel; ++i)
-            this->replay_ctrl[i]->config_play(this->replay_buff_addr[i], numSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]), this->replay_chan[i]);
+        // ホストへ読み出す（UHDのreplay_capture.pyと同じく，複数チャネルを揃えるため時刻0を指定する）．先頭のpre-rollは読まない
+        for(size_t i = 0; i < this->numChannel; ++i) {
+            const uint64_t item = this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]);
+            this->replay_ctrl[i]->config_play(this->replay_buff_addr[i] + pre * item, readSamples * item, this->replay_chan[i]);
+        }
 
         uhd::stream_cmd_t play(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
-        play.num_samps = numSamples;
+        play.num_samps = readSamples;
         play.stream_now = false;
         play.time_spec = uhd::time_spec_t(0.0);
         this->streamer->issue_stream_cmd(play);
 
+        // 先頭のnumSamplesサンプルは呼び出し側のバッファへ，切り上げの余りは捨て場へ
+        const uint64_t extra = readSamples - numSamples;
+        std::vector<char> scratch(this->numChannel * extra * sizeofElement);
         std::vector<void*> ptrs(this->numChannel);
         uint64_t got = 0;
-        while(got < numSamples) {
+        while(got < readSamples) {
             for(size_t i = 0; i < this->numChannel; ++i)
-                ptrs[i] = static_cast<char*>(buffptr[i]) + got * sizeofElement;
+                ptrs[i] = got < numSamples ? static_cast<char*>(buffptr[i]) + got * sizeofElement
+                                           : scratch.data() + (i * extra + (got - numSamples)) * sizeofElement;
 
-            got += this->streamer->recv(ptrs, numSamples - got, md, 1.0);
+            got += this->streamer->recv(ptrs, (got < numSamples ? numSamples : readSamples) - got, md, 1.0);
             if(md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE)
                 return fail("readout error: " + md.to_pp_string());
         }
@@ -724,6 +787,7 @@ struct Device
                     auto [mem_addr, mem_stride] = getReplayRegion(graph, reply_ctrl, baps[i]);
                     tx_replay_streamer->replay_buff_addr.push_back(mem_addr);
                     tx_replay_streamer->replay_buff_size.push_back(0);
+                    tx_replay_streamer->replay_region_size.push_back(mem_stride);
 
                     std::cout << "Using Replay Block: " << baps[i].id << ", channel " << baps[i].port
                     << ", Memory Address: " << tx_replay_streamer->replay_buff_addr.back()
@@ -797,6 +861,10 @@ struct Device
             }
             else if(type == "replay")
             {
+                // Replayは無線が出す値をそのまま録るので，装置側の型はsc16に限る
+                if(devfmt != ezsdr::StreamerElementTypeString::ComplexInt16)
+                    throw std::runtime_error(std::format("RX Streamer type 'replay' requires devfmt = '{}', but '{}' is given.", ezsdr::StreamerElementTypeString::ComplexInt16, devfmt));
+
                 auto rx_streamer = graph->create_rx_streamer(baps.size(), stream_args);
 
                 auto s = new RxReplayStreamer{};
@@ -1258,24 +1326,41 @@ void getTimeLastPPS(DeviceHandler handler, int64_t& fullsecs, double& fracsecs)
 
 uint64_t setTransmitSignal(TxReplayStreamerHandler handler, void const* const* signals, uint64_t sample_size, uint64_t num_samples)
 {
-    return handler.streamer->setTransmitSignal(signals, sample_size, num_samples);
+    try {
+        return handler.streamer->setTransmitSignal(signals, sample_size, num_samples);
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay setTransmitSignal failed: " << e.what() << std::endl; }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay setTransmitSignal failed: unknown exception" << std::endl; }
+    return 0;
 }
 
 
 void startTransmit(TxReplayStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
 {
-    handler.streamer->startTransmit(optArgs, optArgsLength);
+    try {
+        handler.streamer->startTransmit(optArgs, optArgsLength);
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay startTransmit failed: " << e.what() << std::endl; }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay startTransmit failed: unknown exception" << std::endl; }
 }
 
 void stopTransmit(TxReplayStreamerHandler handler)
 {
-    handler.streamer->stopTransmit();
+    try {
+        handler.streamer->stopTransmit();
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: " << e.what() << std::endl; }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: unknown exception" << std::endl; }
 }
 
 
 void checkTransmitError(TxReplayStreamerHandler handler)
 {
-    handler.streamer->checkError();
+    try {
+        handler.streamer->checkError();
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay checkTransmitError failed: " << e.what() << std::endl; }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay checkTransmitError failed: unknown exception" << std::endl; }
 }
 
 
@@ -1341,7 +1426,18 @@ void setCaptureOrigin(RxReplayStreamerHandler handler, uint8_t const* optArgs, u
 
 uint64_t alignedCapture(RxReplayStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize)
 {
-    return handler.streamer->capture(buffptr, sizeofElement, numSamples, alignSize) ? numSamples : 0;
+    // D側はnothrowなので，例外は必ずここで止める
+    try {
+        return handler.streamer->capture(buffptr, sizeofElement, numSamples, alignSize) ? numSamples : 0;
+    }
+    catch(std::exception const& e) {
+        std::cout << "[uhd_rfnoc.cpp] Replay capture failed: " << e.what() << std::endl;
+    }
+    catch(...) {
+        std::cout << "[uhd_rfnoc.cpp] Replay capture failed: unknown exception" << std::endl;
+    }
+    try { handler.streamer->cleanup(); } catch(...) {}
+    return 0;
 }
 
 

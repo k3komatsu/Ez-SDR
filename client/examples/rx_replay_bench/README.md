@@ -51,14 +51,18 @@ python3 rx_replay_bench.py compare results/<名前>.json ...
 
 | # | 確かめること | 設定ファイル（`CONSTANTS`） | コマンド | 合格の基準 |
 |---|---|---|---|---|
-| T1 | 受信の先頭の時刻が`"default"`と一致するか | `cfg_default_1ch.json`と`cfg_replay_1ch.json`（どちらも`RATE: 200e6`） | それぞれ`capture --label t1_default`，`capture --label t1_replay`の後，`compare results/t1_default.json results/t1_replay.json` | 両方とも`lags`が1種類で，同じ値 |
+| T1 | 受信の先頭の時刻が`"default"`と一致するか | `cfg_default_1ch.json`と`cfg_replay_1ch.json`で`RATE`を`200e6`，`50e6`，`10e6`（後の二つはDDCが間引く） | それぞれ`capture --label t1_default_200M`，`capture --label t1_replay_200M`の後，`compare results/t1_default_200M.json results/t1_replay_200M.json`（`50M`，`10M`も同様） | 両方とも`lags`が1種類で，同じ値 |
 | T2 | 録るたびに先頭が同じか（DDCで間引くときを含む） | `cfg_replay_1ch.json`で`RATE`を`200e6`，`50e6`，`10e6` | `capture --label t2_200M --reps 100`（`t2_50M`，`t2_10M`も同様） | `failures=0`．`lags`が1種類．`phase std`が小さい（0.1 rad程度以下） |
-| T3 | 1 channel 200 MS/sで録音領域いっぱいまで，欠落なく録れるか | `cfg_replay_1ch.json`（`RATE: 200e6`） | `capture --label t3_full1ch --n 134217728 --reps 3 --continuity` | `failures=0`．`blocks with a different lag`がすべて0 |
-| T3' | 録音領域を超える要求が断られるか | 同上 | `capture --label t3_over --n 134217729 --reps 1` | `RuntimeError: Unexpected response: 70`（`'F'`）で止まる |
-| T4 | 2 channel × 200 MS/sで録り切れるか | `cfg_replay_2ch.json`で`RATE: 200e6` | `capture --label t4_full2ch --n 134217728 --reps 3 --no-tx` | `failures=0` |
+| T3 | 1 channel 200 MS/sで録れる最大の長さまで，欠落なく録れるか | `cfg_replay_1ch.json`（`RATE: 200e6`） | `capture --label t3_full1ch --n 134216704 --reps 3 --continuity` | `failures=0`．`blocks with a different lag`がすべて0 |
+| T3' | 最大を超える要求が断られるか | 同上 | `capture --label t3_over --n 134216705 --reps 1` | `RuntimeError: Unexpected response: 70`（`'F'`）で止まる |
+| T4 | 2 channel × 200 MS/sで録り切れるか | `cfg_replay_2ch.json`で`RATE: 200e6` | `capture --label t4_full2ch --n 134216704 --reps 3 --no-tx` | `failures=0` |
 | T5 | 送信のReplayと同時に使えるか | T2，T3の実行中 | サーバのログを`grep -E "Transmit error\|Replay capture failed" server_*.log` | 該当なし |
 | T6 | 2 channelの読み出しでチャネル間がずれないか | `cfg_replay_2ch.json`（`RATE: 10e6`，送信はPCから） | `capture --label t6_2ch --reps 100` | `failures=0`．`ch1 - ch0 lag`が1種類 |
 
+- T1の`"default"`は，200 MS/sでは10 GbEの帯域の都合で，それ自身がサンプルを落とすことがあります．200e6だけで`lags`が食い違っても，`"replay"`の不具合とは言えません．50e6と10e6の結果も合わせて判断します．
+- 最大の`N`は，Replayの領域（送信と受信でポートを2つ使うので512 MiB = 134,217,728サンプル）からpre-rollの1024サンプルを引いた134,216,704サンプルです（Replayの語は8 byte = 2サンプルなので，2の倍数に切り下げます）．T3，T3'，T4はこの値に合わせています．DDCが無い構成では134,217,728サンプルまで録れます．
+- DDCがつながっているときは，どの受信もDDCの過渡応答を避けるため，格子の時刻より1024サンプル（出力側）早く録り始め，その分を読み出さずに捨てます．返る信号の先頭は格子の時刻です．
+- T4の2 channel構成でもReplayのポートを2つ使うので，領域は512 MiBで，最大の`N`はT3と同じです．200e6ではDDCは間引きませんが，ブロックがつながっていればpre-rollは掛かります．サーバのログに`DDC Decim`の行があれば，DDCがつながっています．
 - T3とT4は，1回の受信でPCへ1 GiB（T4は2 GiB）を送ります．PCとサーバのメモリに余裕があることを確かめてください．
 - T4では送信しないので，波形は調べず，録り切れたかどうか（`failures`）だけを見ます．
 - `elapsed`は，受信要求から結果がPCに届くまでの時間です．録る時間と0.1秒の余裕のほか，読み出しの時間を含みます．

@@ -79,6 +79,8 @@ def sync_and_start(client, args, tx, rx, ref):
 
 def cmd_capture(args):
     assert args.align % PERIOD == 0, f"--align must be a multiple of {PERIOD}"
+    if args.n < PERIOD and not args.no_tx:
+        sys.exit(f"--n must be at least {PERIOD} (one period) unless --no-tx")
     if not args.no_tx and not args.yes:
         ans = input("送信します．ループバックにアッテネータが入っていることを確認しましたか？ [y/N] ")
         if ans.strip().lower() != "y":
@@ -86,34 +88,42 @@ def cmd_capture(args):
 
     ref = make_waveform()
     records = []
+    err = None
     with ezsdr.EzSDRClient(args.host, args.port) as client:
         tx = ezsdr.CyclicTransmitter(client, args.tx)
         rx = ezsdr.CyclicReceiver(client, args.rx)
-        sync_and_start(client, args, tx, rx, ref)
-
-        for i in range(args.reps):
-            t = time.monotonic()
-            sig = rx.receive(args.n)
-            elapsed = time.monotonic() - t
-            rec = {"rep": i, "elapsed": elapsed, "ok": bool(sig.ndim == 2 and sig.shape[1] == args.n), "channels": []}
-            if rec["ok"] and not args.no_tx:
-                for ch in sig:
-                    lags, phases, quals = analyze(ch, ref, whole=args.continuity)
-                    c = {"lag": int(lags[0]), "phase": float(phases[0]), "quality": float(quals[0])}
-                    if args.continuity:
-                        c["blocks"] = int(len(lags))
-                        c["blocks_lag_mismatch"] = int(np.count_nonzero(lags != lags[0]))
-                        c["min_quality"] = float(quals.min())
-                    rec["channels"].append(c)
-            records.append(rec)
-            print(f"[{i + 1}/{args.reps}] ok={rec['ok']} elapsed={elapsed:.2f}s "
-                  + " ".join(f"ch{k}: lag={c['lag']} phase={c['phase']:+.3f} q={c['quality']:.2f}"
-                             + (f" mismatch={c['blocks_lag_mismatch']}/{c['blocks']}" if args.continuity else "")
-                             for k, c in enumerate(rec["channels"])), flush=True)
-
-        rx.stopReceiveLoop()
-        if not args.no_tx:
-            tx.stopTransmitLoop()
+        try:
+            sync_and_start(client, args, tx, rx, ref)
+            for i in range(args.reps):
+                t = time.monotonic()
+                sig = rx.receive(args.n)
+                elapsed = time.monotonic() - t
+                rec = {"rep": i, "elapsed": elapsed, "ok": bool(sig.ndim == 2 and sig.shape[1] == args.n), "channels": []}
+                if rec["ok"] and not args.no_tx:
+                    for ch in sig:
+                        lags, phases, quals = analyze(ch, ref, whole=args.continuity)
+                        c = {"lag": int(lags[0]), "phase": float(phases[0]), "quality": float(quals[0])}
+                        if args.continuity:
+                            c["blocks"] = int(len(lags))
+                            c["blocks_lag_mismatch"] = int(np.count_nonzero(lags != lags[0]))
+                            c["min_quality"] = float(quals.min())
+                        rec["channels"].append(c)
+                records.append(rec)
+                print(f"[{i + 1}/{args.reps}] ok={rec['ok']} elapsed={elapsed:.2f}s "
+                      + " ".join(f"ch{k}: lag={c['lag']} phase={c['phase']:+.3f} q={c['quality']:.2f}"
+                                 + (f" mismatch={c['blocks_lag_mismatch']}/{c['blocks']}" if args.continuity else "")
+                                 for k, c in enumerate(rec["channels"])), flush=True)
+        except BaseException as e:
+            err = e     # 結果を保存してから投げ直す
+            print(f"capture aborted: {e!r}", file=sys.stderr)
+        finally:
+            # receive が例外で止まっても，送受信を止め，ここまでの結果を残す
+            for stop in (rx.stopReceiveLoop, tx.stopTransmitLoop if not args.no_tx else None):
+                try:
+                    if stop:
+                        stop()
+                except Exception as e:
+                    print(f"stop failed: {e}", file=sys.stderr)
 
     result = {"label": args.label, "time": datetime.datetime.now().isoformat(timespec="seconds"),
               "commit": git_commit(), "note": args.note, "n": args.n, "align": args.align, "period": PERIOD,
@@ -123,7 +133,10 @@ def cmd_capture(args):
     with open(path, "w") as f:
         json.dump(result, f, indent=1)
     print(f"saved: {path}")
-    summarize(result)
+    if records:
+        summarize(result)
+    if err:
+        raise err
 
 
 def summarize(result):
