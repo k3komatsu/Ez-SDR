@@ -17,6 +17,7 @@ import utils;
 import msgqueue;
 import controller;
 import dispatcher;
+import errlog;
 
 
 immutable string ifaceVersion = "3.0.11";
@@ -305,7 +306,13 @@ void eventIOLoop(C, Alloc)(
                             scope(exit) alloc.deallocate(msgbuf);
                             if(client.rawReadBuffer(msgbuf) != msglen) throw new ProtocolError("Failed to read message buffer");
 
-                            dispatcher.dispatch(tag, msgbuf, (scope const(ubyte)[] buf){ client.rawWriteBuffer(buf); });
+                            // 例外の理由を記録簿に残してから投げ直す．接続は今までどおり切る（#15 Q7）
+                            try {
+                                dispatcher.dispatch(tag, msgbuf, (scope const(ubyte)[] buf){ client.rawWriteBuffer(buf); });
+                            } catch(Exception ex) {
+                                errlog.report(errlog.ErrType.COMMAND_REJECTED, tag, ex.msg);
+                                throw ex;
+                            }
 
                             dbg.writefln("Message dispatched: tag = %s, msglen = %s", tag, msglen);
                             console.writefln("waiting for next message...");
@@ -396,6 +403,13 @@ version(unittest)
         override void spawnDeviceThreads() {}
     }
 
+    // processMessage が D の例外を投げるコントローラ
+    class ThrowController : ControllerImpl!IControllerThread
+    {
+        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) writer) { throw new Exception("boom from controller"); }
+        override void spawnDeviceThreads() {}
+    }
+
     class ErrTestThread : ControllerThreadImpl!IStreamer
     {
         override void onInit() @nogc {}
@@ -429,6 +443,7 @@ version(unittest)
         TcpSocket client;
         ErrTestController ctrl;
         ErrThreadController thrCtrl, thr2Ctrl;   // スレッド 1 本／2 本
+        IController txCtrl;     // 入れておくと "TXC" で届く
 
         void start(ushort port, string version_)
         {
@@ -439,7 +454,9 @@ version(unittest)
             thr2Ctrl.numThreads = 2;
             thr2Ctrl.spawnDeviceThreads();
             th = new Thread({
-                auto dispatcher = new MessageDispatcher(null, ["TEST": cast(IController) ctrl, "THR": cast(IController) thrCtrl, "THR2": cast(IController) thr2Ctrl]);
+                IController[string] cs = ["TEST": cast(IController) ctrl, "THR": cast(IController) thrCtrl, "THR2": cast(IController) thr2Ctrl, "THROW": cast(IController) new ThrowController()];
+                if(txCtrl !is null) cs["TXC"] = txCtrl;
+                auto dispatcher = new MessageDispatcher(null, cs);
                 eventIOLoop!(Complex!float)(stop, port, theAllocator, dispatcher);
             }).start();
             Thread.sleep(500.msecs);
@@ -810,4 +827,75 @@ T rawReadValue(T)(scope void delegate(scope ubyte[]) reader)
     T dst;
     reader((cast(ubyte*)&dst)[0 .. T.sizeof]);
     return dst;
+}
+
+
+unittest // 例外でコマンドが失敗したら COMMAND_REJECTED を記録し，接続は今までどおり切る（#15 Q7）
+{
+    ErrTestServer srv;
+    srv.start(8085, ifaceVersionErr1);
+    scope(exit) srv.stopAndJoin();
+    ubyte[1] s;
+    assert(srv.client.receive(s[]) == 1 && s[0] == 'S');
+
+    errlog.resetForTest();
+    srv.send("THROW", [cast(ubyte)1]);
+    ubyte[1] b;
+    assert(srv.client.receive(b[]) == 0);    // サーバが接続を閉じた
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "THROW", "boom from controller") == 1);
+}
+
+
+unittest // 本数の足りない送信信号は断られるが，接続は切れず，同じ接続の次の命令が正しく答えられる（#15 Q8）
+{
+    import controller.cyclictx;
+    import device : ILoopTransmitter, IDevice;
+    import types : StreamerElementType;
+    import std.complex : Complex;
+    alias C = Complex!float;
+
+    class MiniTx : ILoopTransmitter!C
+    {
+        size_t cntSet;
+        string nameImpl() shared const @nogc { return "MiniTx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 2; }
+        void setLoopTransmitSignal(scope const C[][] signal, scope const(ubyte)[] q) { ++cntSet; }
+        void startLoopTransmit(scope const(ubyte)[] q) {}
+        void stopLoopTransmit(scope const(ubyte)[] q) {}
+        void performLoopTransmit(scope const(ubyte)[] q) { Thread.sleep(1.msecs); }
+    }
+
+    auto tx = new CyclicTXController!C();
+    auto mini = new MiniTx;
+    tx.setup("TXC", [cast(IStreamer) mini], null);
+    tx.spawnDeviceThreads();
+    scope(exit) tx.killDeviceThreads(2.seconds);
+
+    ErrTestServer srv;
+    srv.txCtrl = tx;
+    srv.start(8086, ifaceVersionErr1);
+    scope(exit) srv.stopAndJoin();
+    ubyte[1] s;
+    assert(srv.client.receive(s[]) == 1 && s[0] == 'S');
+
+    errlog.resetForTest();
+    // 2 チャネルのストリーマに信号を 1 本
+    ubyte[] m = new ubyte[8];
+    m ~= [cast(ubyte)0b00010000];
+    ulong[1] one = [1];
+    m ~= cast(ubyte[]) one[];
+    C[1] sig = [C(1, 1)];
+    m ~= cast(ubyte[]) sig[];
+    srv.send("TXC", m);
+    // 同じ接続で，サンプル型の取得
+    srv.send("TXC", new ubyte[8] ~ [cast(ubyte)0b00010110]);
+    auto n = srv.client.rawReadValue!ulong().get;
+    assert(n == "ComplexFloat32".length);
+    auto str = new ubyte[cast(size_t)n];
+    assert(srv.client.rawReadBuffer(str) == n);
+    assert(cast(char[]) str == "ComplexFloat32");
+    assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, "TXC", "expected 2 signals, got 1") == 1);
+    assert(mini.cntSet == 0);
 }

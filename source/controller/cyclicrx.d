@@ -15,6 +15,7 @@ import device;
 import multithread;
 import utils;
 import types;
+import errlog;
 
 
 class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
@@ -163,6 +164,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         }
 
         req.failed = !_capture.alignedCapture(cast(C[][]) req.buffer, _alignSize);
+        // 記録は結果を積む前に，同じスレッドで行う．結果を読んだ直後の確認に，その結果に効いたエラーが必ず入る
+        if(req.failed) report(ErrType.CAPTURE_FAILED, this.sourceName, "Capture failed; a zero-length result is returned");
         immutable pushed = _requestDoneQueue.push(req);   // 完了キューへ積むのはこのスレッドだけで，空きは上で確かめた
         assert(pushed);
     }
@@ -311,24 +314,24 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         
         case 0b00010001:        // ループ受信の開始
             foreach(size_t i, ThreadType t; this.threadList) {
-                t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query){
+                if(!t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query){
                     if(!thread._isStreaming) {
                         thread._isStreaming = true;
                         thread._startWithQuery(query.array);
                     }
-                }, query.dup);
+                }, query.dup)) this.reportQueueFull();
             }
             break;
 
         case 0b00010010:        // ループ受信の終了
             foreach(size_t i, ThreadType t; this.threadList) {
-                t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query){
+                if(!t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query){
                     if(thread._isStreaming) {
                         thread._isStreaming = false;
                         foreach(thread.StreamerType s; thread.streamers)
                             s.stopContinuousReceive(query.array);
                     }
-                }, query.dup);
+                }, query.dup)) this.reportQueueFull();
             }
             break;
 
@@ -338,11 +341,11 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
             this._alignSize = newAlignSize;
 
             foreach(size_t i, ThreadType t; this.threadList) {
-                t.invoke(function(CyclicRXControllerThread!C thread, ulong newAlignSize){
+                if(!t.invoke(function(CyclicRXControllerThread!C thread, ulong newAlignSize){
                     thread._alignSize = newAlignSize;
                     thread.alloc.disposeMultidimensionalArray(thread._receiveBuffers);
                     thread._receiveBuffers = alloc.makeMultidimensionalArray!C((cast(shared) thread)._numTotalStream, thread._alignSize);
-                }, newAlignSize);
+                }, newAlignSize)) this.reportQueueFull();
             }
             break;
 
@@ -384,6 +387,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
 
         default:
             dbg.writefln("Unsupported msgtype %X", msgbin[0]);
+            reportf(ErrType.COMMAND_REJECTED, name, "Unknown msgtype %u", cast(uint) msgtype);
             break;
         }
     }
@@ -414,6 +418,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         if(numRecvSamples > _maxCaptureSamples) {
             writer(cast(ubyte[1])['F']);
             dbg.writefln("Cannot push receive request: %s samples exceed the device's capture size %s.", numRecvSamples, _maxCaptureSamples);
+            reportf(ErrType.COMMAND_REJECTED, name, "Capture area exceeded: %llu samples requested, device capacity %llu", cast(ulong) numRecvSamples, cast(ulong) _maxCaptureSamples);
             return;
         }
 
@@ -430,6 +435,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         if(!allNotFilled) {
             writer(cast(ubyte[1])['F']);    // Failure
             dbg.writefln("Cannot push receive request: all queues are filled.");
+            reportf(ErrType.COMMAND_REJECTED, name, "Receive request queue full");
             return;
         }
 
@@ -682,13 +688,52 @@ unittest
     assert(reader.readArray!C(30).equal(iota(30).map!(j => C(j, 0))));
     assert(dev.lastAlignSize == 16);
 
-    // 失敗した受信は長さ0で返る
-    reader = BinaryReader(request(50));
-    assert(reader.read!ubyte == 'S');
-    assert(reader.read!ulong == 1);
-    assert(reader.read!ulong == 1);
-    assert(reader.read!ulong == 0);
+    // 失敗した受信は長さ0で返る．記録は，その長さ0の結果が見えるより前に入っている
+    import errlog;
+    import core.thread : Thread;
+    errlog.resetForTest();
+    {
+        ulong[1] num = [50];
+        immutable(ubyte)[] resp;
+        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ resp ~= buf; });
+        assert(resp == [cast(ubyte)'S']);
+        while(ctrl.threadList[0]._requestDoneQueue.length == 0) Thread.yield();    // 結果が見えた
+        assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController", "Capture failed") == 1);
+        ulong[2] minmax = [1, 1];
+        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmax[], (const(ubyte)[] buf){ resp ~= buf; });
+        reader = BinaryReader(resp);
+        assert(reader.read!ubyte == 'S');
+        assert(reader.read!ulong == 1);
+        assert(reader.read!ulong == 1);
+        assert(reader.read!ulong == 0);
+    }
+    assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController") == 1);
 
     // 録音領域を超える要求は断る
+    errlog.resetForTest();   // 同じ種類と出どころは件数にまとめられ，メッセージは最初のものが残る
     assert(request(101) == [cast(ubyte)'F']);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCaptureController", "Capture area exceeded") == 1);
+    assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController") == 0);    // 録音は始まっていない
+
+    // 知らないコマンド
+    errlog.resetForTest();
+    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0xEE], (const(ubyte)[] buf){});
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCaptureController", "Unknown msgtype 238") == 1);
+
+    // 待ち行列が満杯のとき（デバイススレッドを止めて，要求を積み続ける）
+    ctrl.pauseDeviceThreads();
+    scope(exit) ctrl.resumeDeviceThreads();    // killDeviceThreads より先に動く
+    while(ctrl.threadList[0].state != IControllerThread.State.PAUSE) Thread.yield();
+    errlog.resetForTest();
+    size_t accepted;
+    ubyte[] r1;
+    foreach(i; 0 .. 5000) {
+        ulong[1] num = [1];
+        r1 = null;
+        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ r1 ~= buf; });
+        if(r1 == [cast(ubyte)'F']) break;
+        ++accepted;
+    }
+    assert(r1 == [cast(ubyte)'F'] && accepted >= 1000);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCaptureController", "Receive request queue full") == 1);
 }

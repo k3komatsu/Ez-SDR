@@ -69,7 +69,12 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 1. 記録簿（`source/errlog.d`、`cpp/errlog.hpp`）。挙動は変えない。**済み**（a6be6d0）
 2. 問い合わせのコマンド、接続時の版数（`"3.0.11+err1"`）、デバイススレッドの処理を待つ処理。**済み**（Sol のレビューを 5 回通した。TCP の仕様は `docs/v3.md` の「エラーの通知（TCPの仕様）」）
 3. Python クライアント（`errors="warn"` が既定。接続を切られたら `ConnectionError`）。**済み**（Sol のレビューを 4 回通した。自己試験は `client/test_ezsdr_errors.py`。実行は `docker run --rm -v "$PWD":/w -w /w python:3.12-slim sh -c 'pip install -q numpy scipy matplotlib soundfile && python3 client/test_ezsdr_errors.py'`）。実際に記録が入る場合は偽のサーバでしか確かめていない。段階 4 の後に本物のサーバで確かめる
-4. **次はここ。** コントローラとディスパッチャ、UHD_RFNoC、MultiUSRP での記録
+4. 記録する側。
+   - 4a（コントローラ、ディスパッチャ、TCP。チャネル数の足りない送信信号を断る Q8）：**済み**（Sol のレビューを 2 回通した）。
+   - 4b（UHD_RFNoC）と 4c（MultiUSRP）：**ブランチ `work/err-uhd`（worktree `~/local_work/Ez-SDR-err-uhd`）で、レビュー（Opus）を通した。未コミット。** master へ載せ直すときに、録音の失敗の記録が 2 重になる件（4a のコントローラ側の `CAPTURE_FAILED` を外し、理由つきの C++ 側を残す）と、`docs/v3/usrp.md` の食い違いを片づける。実機で確かめてから master に取り込む（オーナー決定）。試験の手順は、そのブランチの `client/examples/err_bench/README.md`（E1〜E5）。
+5. **次はここ。** 受信の late command の後、alignSize の格子の上で受信を予約し直す（Q5 を改めた。設計と Q-1〜Q-6 の決定は #15 のコメント 7433597086）。`work/err-uhd` に実装する。MultiUSRP の捨て読みのバグ #17 を含める。
+
+**2026-12-07 の実機試験はこの PC で行う。** 先に master のイメージで #9 の T1〜T6 を行い、その後 `work/err-uhd` のコミットから作ったイメージで E1〜E5 を行う。
 
 後に回すもの：HackRF と USRP_TX_LoopDRAM（段階 4d）、`default` 送信の underflow（段階 5）、受信が流れてこないときの待ち方（#16）。
 

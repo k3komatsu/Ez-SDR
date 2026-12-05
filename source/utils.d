@@ -169,7 +169,7 @@ struct BinaryReader
 
     bool canReadArray(E)(size_t n)
     {
-        return buffer.length >= E.sizeof * n;
+        return n <= buffer.length / E.sizeof;   // 掛け算は桁あふれするので，割り算で比べる
     }
 
 

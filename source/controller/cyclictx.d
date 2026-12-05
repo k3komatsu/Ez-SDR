@@ -21,6 +21,7 @@ import msgqueue;
 import utils;
 import multithread;
 import types;
+import errlog;
 
 
 
@@ -188,17 +189,35 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
         case 0b00010000:        // 送信信号の設定
             size_t totStream = 0;
             foreach(e; _streamers) totStream += e.numChannel();
+
+            // 本数が足りない信号は，何も積まずに断る（#15 Q8）．メッセージは外側の枠で区切られているので，
+            // 例外を投げずに戻れば TCP の読み出しはずれない（投げると接続が切れる）
+            {
+                auto probe = reader;
+                size_t got = 0;
+                while(got < totStream && probe.canRead!size_t) {
+                    immutable n = probe.read!size_t;
+                    if(!probe.canReadArray!C(n)) break;
+                    probe.readArray!C(n);
+                    ++got;
+                }
+                if(got < totStream) {
+                    reportf(ErrType.TX_SIGNAL_REJECTED, name, "expected %llu signals, got %llu", cast(ulong) totStream, cast(ulong) got);
+                    break;
+                }
+            }
+
             if(_singleThread) {
                 UniqueArray!(C, 2) buffer = makeUniqueArray!(C, 2)(totStream);
                 foreach(i; 0 .. totStream) buffer[i] = parseAndAllocArray!C();
 
-                this.threadList[0].invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf, ref UniqueArray!ubyte query) {
+                if(!this.threadList[0].invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf, ref UniqueArray!ubyte query) {
                     size_t idx;
                     foreach(thread.StreamerType e; thread.streamers) {
                         e.setLoopTransmitSignal(buf.array[idx .. idx + e.numChannel], query.array);
                         idx += e.numChannel;
                     }
-                }, move(buffer), move(query));
+                }, move(buffer), move(query))) this.reportQueueFull();
             } else {
                 foreach(size_t i, this.ThreadType t; this.threadList) {
                     assert(t.streamers.length == 1);
@@ -209,30 +228,30 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                         buffer[j] = parseAndAllocArray!C();
                     }
 
-                    t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf) {
+                    if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf) {
                         thread.streamers[0].setLoopTransmitSignal(buf.array, null);
-                    }, move(buffer));
+                    }, move(buffer))) this.reportQueueFull();
                 }
             }
             break;
 
         case 0b00010001:     // ループ送信の開始
             foreach(ThreadType t; this.threadList)
-                t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
+                if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
                     if(!thread.isStreaming) {
                         foreach(thread.StreamerType e; thread.streamers) e.startLoopTransmit(query.array);
                         thread.isStreaming = true;
                     }
-                }, query.dup);
+                }, query.dup)) this.reportQueueFull();
             break;
         case 0b00010010:     // ループ送信の終了
             foreach(ThreadType t; this.threadList)
-                t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
+                if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
                     if(thread.isStreaming) {
                         foreach(thread.StreamerType e; thread.streamers) e.stopLoopTransmit(query.array);
                         thread.isStreaming = false;
                     }
-                }, query.dup);
+                }, query.dup)) this.reportQueueFull();
             break;
 
         case 0b00010110:        // サンプルの型の取得
@@ -255,6 +274,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
         
         default:
             dbg.writefln("Unsupported msgtype %s", msgtype);
+            reportf(ErrType.COMMAND_REJECTED, name, "Unknown msgtype %u", cast(uint) msgtype);
         }
     }
 
@@ -285,6 +305,7 @@ unittest
         UniqueArray!(C, 2) _buffer;
         string state = "init";
         size_t cntPerf;
+        shared size_t cntSet;
 
         this(size_t n) { _numTxStream = n; }
 
@@ -295,6 +316,7 @@ unittest
         void setLoopTransmitSignal(scope const C[][] signal, scope const(ubyte)[] q) {
             import core.lifetime : move;
 
+            atomicOp!"+="(cntSet, 1);
             auto newbuf = makeUniqueArray!(C, 2)(signal.length);
             foreach(i; 0 .. signal.length) {
                 auto e = makeUniqueArray!C(signal[i].length);
@@ -332,7 +354,58 @@ unittest
         txmsg ~= cast(ubyte[])e;
     }
     assert(txmsg.length == 8 + 1 + (8 + 8) * 6);
-    
+
+    // 本数が足りない信号（途中で切れたもの，長さが桁あふれするものを含む）は，何も積まずに断る．
+    // 例外は投げない（投げると接続が切れる）．スレッドが一本の構成と，ストリーマごとの構成の両方で確かめる
+    {
+        import errlog;
+        auto single = new CyclicTXController!C();
+        TestTransmitter[] devs1 = [new TestTransmitter(2), new TestTransmitter(1)];
+        single.setup("TestTX1T", devs1.map!(a => cast(IStreamer) a).array(), ["singleThread": JSONValue(true)]);
+        single.spawnDeviceThreads();
+        scope(exit) single.killDeviceThreads();
+
+        ulong pushed(CyclicTXController!C c) {
+            ulong n;
+            foreach(k; 0 .. c.threadList.length) n += c.threadList[k].tasksPushed;
+            return n;
+        }
+
+        void rejects(CyclicTXController!C c, string nm, TestTransmitter[] ds, size_t need) {
+            immutable before = pushed(c);
+            ubyte[] hdr = subargsLengthBinary ~ [cast(ubyte)0b0010000];
+
+            // 2 本だけ
+            errlog.resetForTest();
+            ubyte[] shortmsg = hdr.dup;
+            foreach(e; [[C(0, 0)], [C(1, 1)]]) {
+                size_t[] len = [e.length];
+                shortmsg ~= cast(ubyte[])len;
+                shortmsg ~= cast(ubyte[])e;
+            }
+            c.processMessage(shortmsg, (scope const(ubyte)[] buf){});
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 2", need)) == 1);
+
+            // 最後の配列が途中で切れている
+            errlog.resetForTest();
+            c.processMessage(shortmsg[0 .. $ - 3], (scope const(ubyte)[] buf){});
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 1", need)) == 1);
+
+            // 長さ * 8 が 2^64 を越えて 8 に戻る
+            errlog.resetForTest();
+            size_t[] wrap = [(size_t(1) << 61) + 1];
+            c.processMessage(hdr ~ cast(ubyte[]) wrap ~ new ubyte[8], (scope const(ubyte)[] buf){});
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 0", need)) == 1);
+
+            Thread.sleep(20.msecs);
+            assert(pushed(c) == before);     // 何も積まれていない
+            foreach(d; ds) assert(atomicLoad(d.cntSet) == 0);
+        }
+
+        rejects(ctrl, "TestTXController", devs, 6);
+        rejects(single, "TestTX1T", devs1, 3);
+    }
+
     // 信号の設定
     ctrl.processMessage(txmsg, (scope const(ubyte)[] buf){});
 
@@ -344,6 +417,7 @@ unittest
     foreach(id, d; devs) {
         assert(devs[id].state == "start");
         assert(devs[id]._buffer.array.length == d.numChannel);
+        assert(atomicLoad(d.cntSet) == 1);
 
         foreach(istream; 0 .. d.numChannel) {
             assert(devs[id]._buffer.array[istream][0] == C(cnt, cnt));
@@ -392,4 +466,29 @@ unittest
         assert(respbuf[i] == 0);
 
     assert(cast(char[])respbuf[8 .. $] == "ComplexFloat32");
+
+    // 知らないコマンド
+    {
+        import errlog;
+        errlog.resetForTest();
+        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0xEE], (scope const(ubyte)[] buf){});
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController", "Unknown msgtype 238") == 1);
+    }
+
+    // デバイススレッドのタスクが満杯のとき，捨てた命令は記録簿に入る
+    {
+        import errlog;
+        ctrl.pauseDeviceThreads();
+        scope(exit) ctrl.resumeDeviceThreads();
+        foreach(i; 0 .. ctrl.threadList.length) {
+            auto t = ctrl.threadList[i];
+            while(t.state != IControllerThread.State.PAUSE) Thread.yield();
+            while(t.invoke(function(CyclicTXControllerThread!C th) @nogc {})) {}
+        }
+        errlog.resetForTest();
+        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010001], (scope const(ubyte)[] buf){});
+        // 3 本のスレッドがそれぞれ 1 回断るので，まとめられた 1 件の件数は 3
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController", "task queue full; command dropped") == 3);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController") == 3);
+    }
 }

@@ -31,6 +31,7 @@ class MessageDispatcher
         scope msgtypeid = reader.tryDeserialize!ubyte;
         if(msgtypeid.isNull) {
             dbg.writefln("[Error] cannot read msgtypeid");
+            report(ErrType.COMMAND_REJECTED, "@server", "Empty message (no msgtype)");
             return;
         }
 
@@ -74,6 +75,7 @@ class MessageDispatcher
             break;
         default:
             dbg.writefln("msgtype = %s is not supported.", msgbuf[0]);
+            reportf(ErrType.COMMAND_REJECTED, "@server", "Unknown msgtype %u", cast(uint) msgtypeid.get);
             break;
         }
     }
@@ -147,21 +149,29 @@ class MessageDispatcher
             c.processMessage(msgbuf, writer);
         else if(auto d = tag in devs)
         {
-            if(msgbuf.length == 0) return;
+            if(msgbuf.length == 0) {
+                report(ErrType.COMMAND_REJECTED, tag, "Empty message (no msgtype)");
+                return;
+            }
             switch(msgbuf[0]) {
             case 0b00000010:    // SetParam
                 writefln("[WARNIGN] SetParam does not implemented yet.");
+                report(ErrType.COMMAND_REJECTED, tag, "SetParam via a /device target is not implemented");
                 break;
             case 0b00000011:    // GetParam
                 writefln("[WARNIGN] GetParam does not implemented yet.");
+                report(ErrType.COMMAND_REJECTED, tag, "GetParam via a /device target is not implemented");
                 break;
             default:
                 dbg.writefln("msgtype = %s is not supported.", msgbuf[0]);
+                reportf(ErrType.COMMAND_REJECTED, tag, "Unknown msgtype %u", cast(uint) msgbuf[0]);
                 break;
             }
         }
-        else
+        else {
             writefln("[WARNIGN] cannot find tag '%s'", tag);
+            reportf(ErrType.COMMAND_REJECTED, "@server", "Invalid target %.*s", cast(int) tag.length, tag.ptr);
+        }
     }
 
 
@@ -169,7 +179,10 @@ class MessageDispatcher
     {
         // writeln("[WARNIGN] dispatchToDevice is not implemented yet.");
         dbg.writefln("msgbuf.length = %s", msgbuf.length);
-        if(msgbuf.length == 0) return;
+        if(msgbuf.length == 0) {
+            report(ErrType.COMMAND_REJECTED, dev.get.name, "Empty message (no msgtype)");
+            return;
+        }
 
         auto reader = BinaryReader(msgbuf[1 .. $]);
         dbg.writefln("msgbuf = %s", msgbuf);
@@ -177,21 +190,16 @@ class MessageDispatcher
 
         switch(msgbuf[0]) {
         case 0b00000000:        // setParam
-            size_t keylen = reader.read!ulong;
-            dbg.writefln("keylen = %s", keylen);
-            const(char)[] key = reader.readArray!char(keylen);
+            // 短いメッセージは Error（範囲外）ではなく Exception にして，TCP 層で記録と切断を行う
+            const(char)[] key = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize key.").get;
             dbg.writefln("key = %s", key);
-            size_t valuelen = reader.read!ulong;
-            dbg.writefln("valuelen = %s", valuelen);
-            const(char)[] value = reader.readArray!char(valuelen);
+            const(char)[] value = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize value.").get;
             dbg.writefln("value = %s", value);
             
             dev.get.setParam(key, value, null);
             break;
         case 0b00000001:        // getParam
-            size_t keylen = reader.read!ulong;
-            dbg.writefln("keylen = %s", keylen);
-            const(char)[] key = reader.readArray!char(keylen);
+            const(char)[] key = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize key.").get;
             dbg.writefln("key = %s", key);
 
             UniqueArray!char ret = dev.get.getParam(key, null);
@@ -202,15 +210,14 @@ class MessageDispatcher
             writer(cast(ubyte[]) ret.array);
             break;
         case 0b00000010:        // query
-            size_t qslen = reader.read!ulong;
-            dbg.writefln("qslen = %s", qslen);
-            const(char)[] qs = reader.readArray!char(qslen);
+            const(char)[] qs = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize query string.").get;
             dbg.writefln("qs = %s", qs);
 
             dev.get.query(cast(ubyte[]) qs, writer);
             break;
         default:
             dbg.writefln("msgtype = %s is not supported.", msgbuf[0]);
+            reportf(ErrType.COMMAND_REJECTED, dev.get.name, "Unknown msgtype %u", cast(uint) msgbuf[0]);
             break;
         }
     }
@@ -235,6 +242,7 @@ class MessageDispatcher
             pctrl.processMessage(msgbuf, writer);
         } else {
             writefln("Invalid target '%s'", target);
+            reportf(ErrType.COMMAND_REJECTED, "@server", "Invalid target %.*s", cast(int) target.length, target.ptr);
         }
     }
 
@@ -281,4 +289,67 @@ private struct RespWriter
         buf[pos .. pos + b.length] = b[];
         pos += b.length;
     }
+}
+
+
+unittest // 宛先なしと未知のコマンドは記録簿に入る（#15）
+{
+    auto d = new MessageDispatcher(null, null);
+    errlog.resetForTest();
+    d.dispatch("NOSUCH", [cast(ubyte) 1], (scope const(ubyte)[] b){});
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "@server", "Invalid target NOSUCH") == 1);
+    errlog.resetForTest();   // 同じ種類と出どころは件数にまとめられ，メッセージは最初のものが残る
+    d.dispatch("@server", [cast(ubyte) 0xFF], (scope const(ubyte)[] b){});
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "@server", "Unknown msgtype 255") == 1);
+}
+
+
+unittest // デバイスへの短いメッセージは Exception になり，空のメッセージなどは記録簿に入る（#15）
+{
+    import std.exception : assertThrown;
+    import std.json : JSONValue;
+
+    class TestDev : IDevice
+    {
+        shared size_t cntSet;
+        void construct() {}
+        void destruct() {}
+        void setup(string, JSONValue[string]) {}
+        string nameImpl() shared const @nogc { return "DEV"; }
+        IStreamer makeStreamer(string[] args) shared { return null; }
+        void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] optArgs) shared @nogc { import core.atomic : atomicOp; atomicOp!"+="(cntSet, 1); }
+        UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] optArgs) shared @nogc { return typeof(return).init; }
+        void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
+    }
+
+    auto dev = new TestDev;
+    LocalRef!(shared(IDevice))[string] devs;
+    devs["DEV"] = localRef(cast(shared(IDevice)) dev);
+    auto d = new MessageDispatcher(devs, null);
+    void delegate(scope const(ubyte)[]) w = (scope const(ubyte)[] b){};
+    immutable ubyte[] none = [];
+
+    // 長さだけあって中身が足りない（setParam，getParam，query）
+    ubyte[8] big = [200, 0, 0, 0, 0, 0, 0, 0];
+    ubyte[8] one = [1, 0, 0, 0, 0, 0, 0, 0];
+    foreach(t; [0, 1, 2]) {
+        assertThrown!Exception(d.dispatch("DEV", [cast(ubyte) t] ~ big[], w));
+        assertThrown!Exception(d.dispatch("DEV", [cast(ubyte) t], w));      // 長さも無い
+    }
+    assertThrown!Exception(d.dispatch("DEV", [cast(ubyte) 0] ~ one[] ~ cast(ubyte[]) "k" ~ big[], w));   // value が短い
+    { import core.atomic : atomicLoad; assert(atomicLoad(dev.cntSet) == 0); }
+
+    // 空のメッセージ，/device への SetParam と GetParam
+    errlog.resetForTest();
+    d.dispatch("@server", none, w);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "@server", "Empty message") == 1);
+    errlog.resetForTest();
+    d.dispatch("DEV", none, w);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "DEV", "Empty message") == 1);
+    errlog.resetForTest();
+    d.dispatch("/DEV", cast(ubyte[]) [2], w);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "DEV", "SetParam") == 1);
+    errlog.resetForTest();
+    d.dispatch("/DEV", cast(ubyte[]) [3], w);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "DEV", "GetParam") == 1);
 }

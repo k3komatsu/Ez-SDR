@@ -3,6 +3,7 @@
 module errlog;
 
 import core.sys.posix.time : clock_gettime, timespec, CLOCK_REALTIME;
+import core.stdc.stdio : snprintf;
 
 import multithread : SpinLock;
 
@@ -122,6 +123,16 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
     r.messageBuf[0 .. message.length] = message[];
 }
 
+/// `report` with a printf-style message built on the stack (no GC). `fmt` must be a string literal;
+/// pass a string as `cast(int)s.length, s.ptr` for `%.*s`. The message is truncated by `report`.
+void reportf(Args...)(uint type, const(char)[] source, const(char)* fmt, Args args) @nogc nothrow
+{
+    char[1024] b = void;   // messageMax より大きくして，切り詰めは report が UTF-8 の境界で行う
+    immutable n = snprintf(b.ptr, b.length, fmt, args);
+    immutable len = n < 0 ? 0 : (cast(size_t)n < b.length ? cast(size_t)n : b.length - 1);
+    report(type, source, b[0 .. len]);
+}
+
 /// Copy all records with seq > since into `buf` (oldest first), under the lock. `buf.length` must be
 /// >= ringSize so one call always copies everything after `since`. The caller serializes `buf[0 .. n]`
 /// outside the lock. Returns n.
@@ -180,6 +191,23 @@ version(unittest)
         ring_[] = ErrRecord.init;
         nextSeq_ = 1;
         lastRead_ = 0;
+    }
+
+    /// Sum of `count` over the retained records with this type and source whose message starts with
+    /// `msgPrefix`. Does not mark anything read. Tests in other modules use it to avoid a big buffer.
+    ulong testCount(uint type, const(char)[] source, const(char)[] msgPrefix = null) @nogc nothrow
+    {
+        lock_.lock();
+        scope(exit) lock_.unlock();
+        immutable oldest = nextSeq_ > ringSize ? nextSeq_ - ringSize : 1;
+        ulong sum = 0;
+        foreach(s; oldest .. nextSeq_) {
+            auto r = &ring_[cast(size_t)((s - 1) % ringSize)];
+            auto m = r.message;
+            if(r.type == type && r.source == source && m.length >= msgPrefix.length && m[0 .. msgPrefix.length] == msgPrefix)
+                sum += r.count;
+        }
+        return sum;
     }
 
     private __gshared ErrRecord[ringSize] tbuf_;   // too big for a thread stack; tests run one at a time
@@ -280,6 +308,26 @@ unittest // sources sharing a 64-byte prefix stay distinct; UTF-8 is not cut
     char[63] pre = 'x';
     report(1, (pre[] ~ "あ"), "m");   // GC concat is fine in a test
     assert(readSince(0, tbuf_[], latest, lost) == 1 && tbuf_[0].source == pre[]);
+}
+
+unittest // reportf formats on the stack
+{
+    resetForTest();
+    reportf(ErrType.COMMAND_REJECTED, "src", "n=%llu s=%.*s", 7UL, 3, "abcdef".ptr);
+    assert(testCount(ErrType.COMMAND_REJECTED, "src", "n=7 s=abc") == 1);
+}
+
+unittest // reportf leaves the truncation to report: a multibyte character across the limit is not cut
+{
+    resetForTest();
+    char[300] s = 'a';
+    s[messageMax - 2 .. messageMax + 1] = "あ"[];     // 3 バイトが 254..256 を占め，限界 256 をまたぐ
+    reportf(ErrType.COMMAND_REJECTED, "u8", "%.*s", cast(int) s.length, s.ptr);
+    ErrRecord[] buf = new ErrRecord[ringSize];
+    ulong latest; bool lost;
+    assert(readSince(0, buf, latest, lost) == 1);
+    assert(buf[0].messageLen == messageMax - 2);     // 「あ」の手前で切れている
+    foreach(c; buf[0].message[0 .. messageMax - 2]) assert(c == 'a');
 }
 
 unittest // truncation and C entry

@@ -113,7 +113,8 @@ interface IControllerThread
     void kill() shared;
 
     /// このスレッドの操作を一時停止する
-    void pause() shared;
+    /// 一時停止のタスクを積めたら true（待ち行列が満杯なら false）
+    bool pause() shared;
 
     /// このスレッドの動作を再開する
     void resume() shared;
@@ -162,11 +163,20 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     }
 
 
+    /// 所属するコントローラの名前（ControllerImpl.registerThread が start の前に入れる）．記録の出どころに使う
+    string ctrlName;
+
+    /// 記録の出どころ．名前が入っていなければ汎用の文字列
+    const(char)[] sourceName() @nogc { return ctrlName.length ? ctrlName : "device thread"; }
+
+
     void run()
     {
         Thread.getThis.priority = Thread.PRIORITY_MAX;
 
-        () @nogc {
+        // 例外でスレッドが終わっても誰も join しないので，ここで記録簿に残してから投げ直す
+        try {
+          () @nogc {
             this.onInit();
             _state = State.PAUSE;
 
@@ -181,7 +191,12 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
             }
             this.onFinish();
             _state = State.FINISH;
-        }();
+          }();
+        } catch(Throwable e) {   // Error も記録してから投げ直す（report は nothrow @nogc）
+            import errlog : report, ErrType;
+            report(ErrType.DEVICE_EXCEPTION, this.sourceName, e.msg);
+            throw e;
+        }
     }
 
 
@@ -234,10 +249,10 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     }
 
 
-    void pause() shared @nogc
+    bool pause() shared @nogc
     {
         (cast()_resumeEvent).reset();
-        this.invoke(function(ControllerThreadImpl _this){
+        return this.invoke(function(ControllerThreadImpl _this){
             _this.onPause();
             _this._state = State.PAUSE;
             (cast()_this._resumeEvent).wait();
@@ -301,8 +316,21 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
     }
 
 
+    string name() const pure nothrow @safe @nogc { return _name; }
+
+
+    /// デバイススレッドへ積むタスクが満杯で，invoke が false を返したときに呼ぶ
+    void reportQueueFull() const @nogc nothrow
+    {
+        import errlog : report, ErrType;
+        report(ErrType.COMMAND_REJECTED, _name, "task queue full; command dropped");
+    }
+
+
     void registerThread(CtrlThread thread)
     {
+        static if(is(typeof(thread.ctrlName = _name)))
+            thread.ctrlName = _name;
         _threads ~= cast(shared)thread;
     }
 
@@ -341,7 +369,8 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
 
     void pauseDeviceThreads()
     {
-        foreach(t; _threads) t.pause();
+        foreach(t; _threads)
+            if(!t.pause()) this.reportQueueFull();
     }
 
 
@@ -606,6 +635,46 @@ unittest
         assert(MonoTime.currTime - t0 >= 100.msecs);
         assert(MonoTime.currTime - t0 < 2.seconds);
     }
+}
+
+
+unittest // 例外でデバイススレッドが終わるとき，記録簿に DEVICE_EXCEPTION が入り，例外は投げ直される（#15）
+{
+    import errlog;
+    static __gshared Exception boom;
+    boom = new Exception("boom in tick");
+
+    class DyingThread : ControllerThreadImpl!IStreamer
+    {
+        override void onInit() @nogc {}
+        override void onRunTick() @nogc { throw boom; }
+        override void onStart() @nogc {}
+        override void onFinish() @nogc {}
+        override void onPause() @nogc {}
+        override void onResume() @nogc {}
+    }
+
+    errlog.resetForTest();
+    auto t = new DyingThread();
+    t.ctrlName = "DyingCtrl";
+    t.start(true);
+    auto thrown = t.getThread.join(false);
+    assert(thrown is boom);
+    assert(errlog.testCount(ErrType.DEVICE_EXCEPTION, "DyingCtrl", "boom in tick") == 1);
+
+    // Error（Exception でないもの）も記録して投げ直す
+    static __gshared Throwable boomErr;
+    boomErr = new Error("error in tick");
+    class DyingErrThread : DyingThread
+    {
+        override void onRunTick() @nogc { throw boomErr; }
+    }
+    errlog.resetForTest();
+    auto t2 = new DyingErrThread();
+    t2.ctrlName = "DyingErrCtrl";
+    t2.start(true);
+    assert(t2.getThread.join(false) is boomErr);
+    assert(errlog.testCount(ErrType.DEVICE_EXCEPTION, "DyingErrCtrl", "error in tick") == 1);
 }
 
 
