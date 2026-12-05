@@ -37,7 +37,7 @@ Ez-SDR は複数の SDR を管理する実験用ランタイムで、系統が�
 | `client/examples/` | 使用例。`client/old_v1v2/` は v1/v2 時代のもので、変更しない |
 | `config_examples/` | v3 の設定例。`config_examples/old/` は v2 以前の設定例 |
 | `docs/v3.md`、`docs/v3/` | v3 の利用者向け文書（日本語）。`docs/v2.md` は v2 の文書 |
-| `changelog/v3.0.N.md` | 利用者に見える機能を追加したリリースの説明（日本語） |
+| `changelog/v3.0.N.md`、`changelog/unreleased.md` | リリースごとの変更の説明（日本語）。`unreleased.md` は、まだリリースしていない変更 |
 | `docker/v3_prebuild/` | 配布イメージの Dockerfile（CI が使う） |
 | `docker/devenv_uhd4.7/`、`docker/v2_ubuntu1804/` | 開発環境のイメージと、v2 のイメージ |
 
@@ -63,7 +63,7 @@ Ez-SDR は複数の SDR を管理する実験用ランタイムで、系統が�
 
 - `.github/workflows/ezsdr-build.yml` は、GitHub Release の公開（または手動実行）をきっかけに、UHD のバージョンごとのイメージをビルドし、`ghcr.io/k3komatsu/ezsdr` に push する。タグは `uhd<X>`、`<tag>_uhd<X>` で、`DEFAULT_UHD`（現在は 4.7）のイメージは `:latest` と `:<tag>` にもなる。
 - リリースの単位はタグ `v3.0.N` である。バージョン番号を上げる、タグを作る、Release を公開する、の三つはオーナーが頼んだときだけ行う。
-- 利用者に見える機能を追加したリリースには、`changelog/v3.0.N.md` を既存のファイルと同じ形（Summary と、設定例を添えた説明）で書く。
+- 利用者に見える変更（機能の追加、挙動の変更、不具合の修正）をコミットするときは、同じコミットで `changelog/unreleased.md` に追記する。形は既存のファイルと同じにする（Summary と、設定例を添えた説明）。作業用のブランチのコミットでは、そのブランチの `unreleased.md` に書く。リリースするときに、`unreleased.md` を `changelog/v3.0.N.md` に改名して版数に合わせて書き直し、空の `unreleased.md` を置き直す（2026-12-05、オーナー決定）。
 - 利用者に見える挙動を変えたときは、同じコミットで `docs/v3.md`（または `docs/v3/`）と `config_examples/` を更新する。
 
 ## 6. Git の習慣
