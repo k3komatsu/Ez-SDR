@@ -60,6 +60,19 @@ interface IContinuousReceiver(C) : IStreamer
 }
 
 
+/**
+要求ごとに，受信開始の時刻（原点）からalignSizeサンプルの倍数の時刻から録る受信器（装置のDRAMに録るものなど）．
+startContinuousReceiveは原点を決めるだけで，singleReceiveは使わない．
+*/
+interface IAlignedCaptureReceiver(C) : IContinuousReceiver!C
+{
+    size_t maxCaptureSamples() @nogc;
+
+    /// buffersの長さ分を録って書き込む．失敗したらfalse
+    bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc;
+}
+
+
 interface ILoopTransmitter(C) : IStreamer
 {
     void setLoopTransmitSignal(scope const C[][], scope const(ubyte)[] optArgs) @nogc;

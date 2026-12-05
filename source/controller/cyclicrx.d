@@ -81,6 +81,11 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     {
         // dbg.writefln("isStreaming=%s, alignSize=%s, _receiveBuffers.ptr=%s, _request.hasRequest=%s", _isStreaming, _alignSize, _receiveBuffers.ptr, _request.hasRequest);
 
+        if(_capture !is null) {
+            if(_isStreaming) this._captureTick();
+            return;
+        }
+
         if(_isStreaming) {
             size_t idx;
             foreach(StreamerType s; this.streamers){
@@ -145,6 +150,24 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
+    // 装置に録る受信器では，要求ごとに格子に揃えて録る
+    private void _captureTick() @nogc
+    {
+        import core.thread : Thread;
+        import core.time : msecs;
+
+        ReceiveRequest req;
+        if(_requestDoneQueue.filled || !_requestWaitQueue.pop(req)) {
+            Thread.sleep(1.msecs);
+            return;
+        }
+
+        req.failed = !_capture.alignedCapture(cast(C[][]) req.buffer, _alignSize);
+        immutable pushed = _requestDoneQueue.push(req);   // 完了キューへ積むのはこのスレッドだけで，空きは上で確かめた
+        assert(pushed);
+    }
+
+
     override
     void onPause()
     {
@@ -165,6 +188,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
   private:
     bool _isStreaming;
     size_t _alignSize;
+    IAlignedCaptureReceiver!C _capture;     // 装置に録る受信器のときだけ非null
     C[][] _receiveBuffers;
     size_t[] _receiveDoneSamples;
     // ReceiveRequest _request;
@@ -180,6 +204,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     static struct ReceiveRequest {
         // shared(NotifiedLazy!bool)* pdone;
         shared(C[][]) buffer;
+        bool failed;
         // size_t remain;
         // bool hasRequest = false;
     }
@@ -217,6 +242,11 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
             assert(e.numChannel > 0);
             enforce(isSameStreamerElementType!C(e.elementType), "The streamer#%s is not a %s type.".format(i));
             _streamers_tmp ~= enforce(cast(IContinuousReceiver!C) e, "The streamer#%s is not a IContinuousReceiver.".format(i));
+
+            if(auto cap = cast(IAlignedCaptureReceiver!C) e) {
+                enforce(rxs.length == 1, "The streamer#%s records on the device, so it must be the only streamer of the controller.".format(i));
+                _maxCaptureSamples = cap.maxCaptureSamples;
+            }
         }
 
         if("singleThread" in settings && settings["singleThread"].get!bool)
@@ -241,6 +271,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
             auto thread = new CyclicRXControllerThread!C(this._alignSize, this._initStreaming);
             foreach(ref d; _streamers_tmp)
                 thread.registerStreamer(d);
+            if(_streamers_tmp.length == 1) thread._capture = cast(IAlignedCaptureReceiver!C) _streamers_tmp[0];
 
             this.registerThread(thread);
             thread.start();
@@ -248,6 +279,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
             foreach(d; _streamers_tmp) {
                 auto thread = new CyclicRXControllerThread!C(this._alignSize, this._initStreaming);
                 thread.registerStreamer(d);
+                thread._capture = cast(IAlignedCaptureReceiver!C) d;
 
                 this.registerThread(thread);
                 thread.start();
@@ -378,6 +410,13 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
 
     void pushReceiveRequest(size_t numRecvSamples, scope void delegate(scope const(ubyte)[]) writer)
     {
+        // 装置の録音領域を超える要求は断る
+        if(numRecvSamples > _maxCaptureSamples) {
+            writer(cast(ubyte[1])['F']);
+            dbg.writefln("Cannot push receive request: %s samples exceed the device's capture size %s.", numRecvSamples, _maxCaptureSamples);
+            return;
+        }
+
         // まずは全てのスレッドのキューに空きがあるかを確認する
         bool allNotFilled = true;
         foreach(size_t i, ThreadType t; this.threadList) {
@@ -436,8 +475,9 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
                 scope(exit) this.disposeReceiveRequest(req);    // 受信要求を破棄する
 
                 foreach(i, C[] e; cast(C[][]) req.buffer) {
-                    rawWriteValue!ulong(writer, e.length);
-                    writer(cast(ubyte[])e);
+                    immutable len = req.failed ? 0 : e.length;     // 失敗した受信は長さ0で返す
+                    rawWriteValue!ulong(writer, len);
+                    writer(cast(ubyte[])e[0 .. len]);
                 }
             }
         }
@@ -448,6 +488,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
     bool _singleThread = false;
     size_t _alignSize = 4096;
     bool _initStreaming = true;
+    size_t _maxCaptureSamples = size_t.max;
     IContinuousReceiver!C[] _streamers_tmp;
 
 
@@ -583,4 +624,71 @@ unittest
         assert(respbuf[i] == 0);
 
     assert(cast(char[])respbuf[8 .. $] == "ComplexFloat32");
+}
+
+
+// 装置に録る受信器（IAlignedCaptureReceiver）を使うとき
+unittest
+{
+    import std;
+    alias C = Complex!float;
+
+    class TestCapture : IAlignedCaptureReceiver!C
+    {
+        size_t lastAlignSize;
+
+        string nameImpl() shared const @nogc { return "TestCapture"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void singleReceive(scope C[][], scope const(ubyte)[], scope size_t[]) @nogc { assert(0); }
+        void startContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
+        size_t maxCaptureSamples() @nogc { return 100; }
+
+        bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc {
+            lastAlignSize = alignSize;
+            if(buffers[0].length == 50) return false;   // 50サンプルの要求は失敗させる
+            foreach(j, ref e; buffers[0]) e = C(j, 0);
+            return true;
+        }
+    }
+
+    auto dev = new TestCapture;
+    auto ctrl = new CyclicRXController!C();
+    ctrl.setup("TestCaptureController", [cast(IStreamer) dev], ["alignSize": JSONValue(16)]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) ctrl.killDeviceThreads();
+
+    // 受信要求を出し，受け付けられたら結果を1つ取り出す
+    ubyte[8] subargsLengthBinary = 0;
+    immutable(ubyte)[] request(ulong n) {
+        immutable(ubyte)[] resp;
+        ulong[1] num = [n];
+        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ resp ~= buf; });
+        if(resp == [cast(ubyte)'S']) {
+            ulong[2] minmax = [1, 1];
+            ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmax[], (const(ubyte)[] buf){ resp ~= buf; });
+        }
+        return resp;
+    }
+
+    // 録れた分が返り，alignSizeが受信器に渡る
+    auto reader = BinaryReader(request(30));
+    assert(reader.read!ubyte == 'S');
+    assert(reader.read!ulong == 1);     // 受信結果の数
+    assert(reader.read!ulong == 1);     // 受信ストリームの数
+    assert(reader.read!ulong == 30);    // 受信サンプル数
+    assert(reader.readArray!C(30).equal(iota(30).map!(j => C(j, 0))));
+    assert(dev.lastAlignSize == 16);
+
+    // 失敗した受信は長さ0で返る
+    reader = BinaryReader(request(50));
+    assert(reader.read!ubyte == 'S');
+    assert(reader.read!ulong == 1);
+    assert(reader.read!ulong == 1);
+    assert(reader.read!ulong == 0);
+
+    // 録音領域を超える要求は断る
+    assert(request(101) == [cast(ubyte)'F']);
 }

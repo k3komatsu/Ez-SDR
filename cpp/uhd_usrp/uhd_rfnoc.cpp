@@ -132,6 +132,15 @@ std::optional<uhd::rfnoc::block_id_t> find_block(
 }
 
 
+// Replayブロックのメモリを使用中のポート数で等分し，指定ポートの領域（先頭アドレスと大きさ）を返す
+std::pair<uint64_t, uint64_t> getReplayRegion(uhd::rfnoc::rfnoc_graph::sptr graph, uhd::rfnoc::replay_block_control::sptr ctrl, BlockAndPort const& bap)
+{
+    auto port_to_index = getUsedPortToIndex(graph, bap.id);
+    uint64_t stride = ctrl->get_mem_size() / port_to_index.size();
+    return {stride * port_to_index[bap.port], stride};
+}
+
+
 
 
 struct Streamer
@@ -468,6 +477,135 @@ struct RxDefaultStreamer : Streamer
 };
 
 
+// Replayブロック（装置のDRAM）に録ってからホストへ読み出す受信ストリーマー
+// 要求ごとに，原点からalignSizeサンプルの倍数の時刻から録る
+struct RxReplayStreamer : Streamer
+{
+    int numChannel;
+    ezsdr::StreamerElementType elementType;
+    uhd::rfnoc::rfnoc_graph::sptr graph;
+    uhd::rx_streamer::sptr streamer;
+    std::vector<uhd::rfnoc::replay_block_control::sptr> replay_ctrl;
+    std::vector<uint32_t> replay_chan;
+    std::vector<uint64_t> replay_buff_addr;
+    std::vector<uint64_t> replay_buff_size;
+    std::vector<uhd::rfnoc::radio_control::sptr> radio_ctrl;
+    std::vector<size_t> radio_chan;
+    std::vector<uhd::rfnoc::ddc_block_control::sptr> ddc_ctrl;     // DDCが無ければnullptr
+    std::vector<size_t> ddc_chan;
+
+    uhd::time_spec_t origin;    // 格子の原点
+
+
+    void setOrigin(uint8_t const* optArgs, uint64_t optArgsLength)
+    {
+        this->origin = uhd::time_spec_t(0.0);
+        forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
+            if(tag == CommandTimeInfo::tag) {
+                assert(plen == 8 && sizeof(CommandTimeInfo) == 8);
+                CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
+                this->origin = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
+            }
+        });
+    }
+
+
+    uint64_t maxSamples()
+    {
+        uint64_t n = UINT64_MAX;
+        for(size_t i = 0; i < this->numChannel; ++i)
+            n = std::min<uint64_t>(n, this->replay_buff_size[i] / this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]));
+        return n;
+    }
+
+
+    bool capture(void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize)
+    {
+        if(numSamples == 0 || alignSize == 0 || numSamples > this->maxSamples())
+            return false;
+
+        uhd::rx_metadata_t md;
+        auto fail = [&](std::string const& msg) {
+            std::cout << "[uhd_rfnoc.cpp] Replay capture failed: " << msg << std::endl;
+            for(size_t i = 0; i < this->numChannel; ++i) {
+                this->radio_ctrl[i]->issue_stream_cmd(uhd::stream_cmd_t(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS), this->radio_chan[i]);
+                this->replay_ctrl[i]->stop(this->replay_chan[i]);
+            }
+            // 読み出しの途中で失敗したときの残りを捨てる
+            std::vector<std::complex<double>> rembuf(1024 * this->numChannel);     // どのホスト側の型でも足りる大きさ
+            std::vector<void*> remptrs(this->numChannel);
+            for(size_t i = 0; i < this->numChannel; ++i)
+                remptrs[i] = rembuf.data() + i * 1024;
+            while(this->streamer->recv(remptrs, 1024, md, 0.1) != 0) {}
+            return false;
+        };
+
+        // shortcut: 全チャネルのレートは0番目と同じとみなす．チャネルごとに違うレートを使うなら個別に計算する
+        const double radio_rate = this->radio_ctrl[0]->get_rate();
+        const double out_rate = this->ddc_ctrl[0] ? this->ddc_ctrl[0]->get_output_rate(this->ddc_chan[0]) : radio_rate;
+        const int64_t ratio = std::llround(radio_rate / out_rate);     // DDCの間引き比
+        const int64_t step = alignSize * ratio;                          // 格子の間隔（radioのサンプル数）
+
+        for(size_t i = 0; i < this->numChannel; ++i) {
+            while(this->replay_ctrl[i]->get_record_async_metadata(md, 0.0)) {}     // 前回の通知を捨てる
+            this->replay_ctrl[i]->record(this->replay_buff_addr[i], numSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]), this->replay_chan[i]);
+        }
+
+        // 命令が間に合うよう0.1秒先以降で，原点からstepの倍数の時刻に録り始める
+        auto timekeeper = this->graph->get_mb_controller(0)->get_timekeeper(0);
+        const int64_t earliest = (timekeeper->get_time_now() + uhd::time_spec_t(0.1)).to_ticks(radio_rate);
+        const int64_t org = this->origin.to_ticks(radio_rate);
+        const int64_t k = earliest <= org ? 0 : (earliest - org + step - 1) / step;
+        const uhd::time_spec_t start = uhd::time_spec_t::from_ticks(org + k * step, radio_rate);
+
+        uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
+        cmd.num_samps = numSamples * ratio;
+        cmd.stream_now = false;
+        cmd.time_spec = start;
+        for(size_t i = 0; i < this->numChannel; ++i)
+            this->radio_ctrl[i]->issue_stream_cmd(cmd, this->radio_chan[i]);
+
+        // 録り終わるのを待つ
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(
+                (start - timekeeper->get_time_now()).get_real_secs() + numSamples / out_rate + 1.0));
+        for(size_t i = 0; i < this->numChannel; ++i) {
+            const uint64_t bytes = numSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]);
+            while(this->replay_ctrl[i]->get_record_fullness(this->replay_chan[i]) < bytes) {
+                if(this->replay_ctrl[i]->get_record_async_metadata(md, 0.0) && md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE)
+                    return fail("record error on channel " + std::to_string(i) + ": " + md.to_pp_string());
+                if(std::chrono::steady_clock::now() > deadline)
+                    return fail("timeout while recording on channel " + std::to_string(i));
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+
+        // ホストへ読み出す（UHDのreplay_capture.pyと同じく，複数チャネルを揃えるため時刻0を指定する）
+        for(size_t i = 0; i < this->numChannel; ++i)
+            this->replay_ctrl[i]->config_play(this->replay_buff_addr[i], numSamples * this->replay_ctrl[i]->get_record_item_size(this->replay_chan[i]), this->replay_chan[i]);
+
+        uhd::stream_cmd_t play(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
+        play.num_samps = numSamples;
+        play.stream_now = false;
+        play.time_spec = uhd::time_spec_t(0.0);
+        this->streamer->issue_stream_cmd(play);
+
+        std::vector<void*> ptrs(this->numChannel);
+        uint64_t got = 0;
+        while(got < numSamples) {
+            for(size_t i = 0; i < this->numChannel; ++i)
+                ptrs[i] = static_cast<char*>(buffptr[i]) + got * sizeofElement;
+
+            got += this->streamer->recv(ptrs, numSamples - got, md, 1.0);
+            if(md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE)
+                return fail("readout error: " + md.to_pp_string());
+        }
+
+        return true;
+    }
+};
+
+
 struct Device
 {
     std::string name;
@@ -583,9 +721,8 @@ struct Device
                     tx_replay_streamer->replay_ctrl.push_back(reply_ctrl);
                     tx_replay_streamer->replay_chan.push_back(baps[i].port);
 
-                    auto port_to_index = getUsedPortToIndex(graph, baps[i].id);
-                    size_t mem_stride = reply_ctrl->get_mem_size() / port_to_index.size();
-                    tx_replay_streamer->replay_buff_addr.push_back(mem_stride * port_to_index[baps[i].port]);
+                    auto [mem_addr, mem_stride] = getReplayRegion(graph, reply_ctrl, baps[i]);
+                    tx_replay_streamer->replay_buff_addr.push_back(mem_addr);
                     tx_replay_streamer->replay_buff_size.push_back(0);
 
                     std::cout << "Using Replay Block: " << baps[i].id << ", channel " << baps[i].port
@@ -657,6 +794,52 @@ struct Device
                 }
 
                 this->rx_streamer_objects.push_back(rx_default_streamer);
+            }
+            else if(type == "replay")
+            {
+                auto rx_streamer = graph->create_rx_streamer(baps.size(), stream_args);
+
+                auto s = new RxReplayStreamer{};
+                s->numChannel = baps.size();
+                s->elementType = ezsdr::convertStreamerElementType(srvfmt);
+                s->graph = graph;
+                s->streamer = rx_streamer;
+                for(size_t i = 0; i < baps.size(); ++i) {
+                    // "connections"で張ったReplayの入力から上流をたどり，RadioとDDCを探す
+                    BlockAndPort cur = baps[i];
+                    s->ddc_ctrl.push_back(nullptr);
+                    s->ddc_chan.push_back(0);
+                    for(size_t hop = 0; ; ++hop) {
+                        auto edges = graph->enumerate_active_connections();
+                        auto it = std::find_if(edges.begin(), edges.end(), [&](auto const& e){
+                            return uhd::rfnoc::block_id_t(e.dst_blockid) == cur.id && e.dst_port == cur.port;
+                        });
+                        if(hop > 8 || it == edges.end())
+                            throw std::runtime_error(std::format("No Radio is connected to {}:{}. Connect it in \"connections\".", baps[i].id.to_string(), baps[i].port));
+
+                        cur = BlockAndPort{uhd::rfnoc::block_id_t(it->src_blockid), static_cast<uint32_t>(it->src_port)};
+                        if(cur.id.match("Radio")) break;
+                        if(cur.id.match("DDC")) {
+                            s->ddc_ctrl.back() = graph->get_block<uhd::rfnoc::ddc_block_control>(cur.id);
+                            s->ddc_chan.back() = cur.port;
+                        }
+                    }
+                    s->radio_ctrl.push_back(graph->get_block<uhd::rfnoc::radio_control>(cur.id));
+                    s->radio_chan.push_back(cur.port);
+
+                    auto replay_ctrl = graph->get_block<uhd::rfnoc::replay_block_control>(baps[i].id);
+                    auto [mem_addr, mem_stride] = getReplayRegion(graph, replay_ctrl, baps[i]);
+                    s->replay_ctrl.push_back(replay_ctrl);
+                    s->replay_chan.push_back(baps[i].port);
+                    s->replay_buff_addr.push_back(mem_addr);
+                    s->replay_buff_size.push_back(mem_stride);
+
+                    graph->connect(baps[i].id, baps[i].port, rx_streamer, i);
+                    std::cout << "Recording " << cur.id << ":" << cur.port << " into " << baps[i].id << ":" << baps[i].port
+                        << ", Memory Address: " << mem_addr << " to " << mem_addr + mem_stride << std::endl;
+                }
+
+                this->rx_streamer_objects.push_back(s);
             }
             else
             {
@@ -893,6 +1076,12 @@ struct RxDefaultStreamerHandler
 };
 
 
+struct RxReplayStreamerHandler
+{
+    RxReplayStreamer* streamer;
+};
+
+
 DeviceHandler setupDevice(
     char const* name,
     char const* configJSON
@@ -965,6 +1154,17 @@ RxDefaultStreamerHandler getRxDefaultStreamer(char const* name, DeviceHandler ha
 
     RxDefaultStreamerHandler rx_handler;
     rx_handler.streamer = dynamic_cast<RxDefaultStreamer*>(dev->rx_streamer_objects[index]);
+
+    return rx_handler;
+}
+
+
+RxReplayStreamerHandler getRxReplayStreamer(char const* name, DeviceHandler handler, uint32_t index)
+{
+    Device* dev = handler.dev;
+
+    RxReplayStreamerHandler rx_handler;
+    rx_handler.streamer = dynamic_cast<RxReplayStreamer*>(dev->rx_streamer_objects[index]);
 
     return rx_handler;
 }
@@ -1128,6 +1328,30 @@ uint64_t continuousReceive(RxDefaultStreamerHandler handler, void** buffptr, uin
 
 
 uint getNumChannels(RxDefaultStreamerHandler handler)
+{
+    return handler.streamer->numChannel;
+}
+
+
+void setCaptureOrigin(RxReplayStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
+{
+    handler.streamer->setOrigin(optArgs, optArgsLength);
+}
+
+
+uint64_t alignedCapture(RxReplayStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize)
+{
+    return handler.streamer->capture(buffptr, sizeofElement, numSamples, alignSize) ? numSamples : 0;
+}
+
+
+uint64_t getMaxCaptureSamples(RxReplayStreamerHandler handler)
+{
+    return handler.streamer->maxSamples();
+}
+
+
+uint getNumChannels(RxReplayStreamerHandler handler)
 {
     return handler.streamer->numChannel;
 }

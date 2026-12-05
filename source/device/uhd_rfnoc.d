@@ -21,6 +21,7 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     struct TxReplayStreamerHandler { void* _payload; }
     struct TxDefaultStreamerHandler { void* _payload; }
     struct RxDefaultStreamerHandler { void* _payload; }
+    struct RxReplayStreamerHandler { void* _payload; }
 
     DeviceHandler setupDevice(const(char)* name, const(char)* json);
     // TxDefaultStreamerHandler getTxDefaultStreamer(const(char)* name, DeviceHandler handler, uint index);
@@ -50,6 +51,12 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     void stopContinuousReceive(RxDefaultStreamerHandler handler);
     ulong continuousReceive(RxDefaultStreamerHandler handler, void** signals, ulong sample_size, ulong num_samples);
     uint getNumChannels(RxDefaultStreamerHandler handler);
+
+    RxReplayStreamerHandler getRxReplayStreamer(const(char)* name, DeviceHandler handler, uint index);
+    void setCaptureOrigin(RxReplayStreamerHandler handler, const(ubyte)* optArgs, ulong optArgsLength);
+    ulong alignedCapture(RxReplayStreamerHandler handler, void** signals, ulong sample_size, ulong num_samples, ulong align_size);
+    ulong getMaxCaptureSamples(RxReplayStreamerHandler handler);
+    uint getNumChannels(RxReplayStreamerHandler handler);
 }
 
 
@@ -149,8 +156,11 @@ class UHDRFNoC : IDevice
             if(streamerConfig["type"].str == "default") {
                 auto shndlr = getRxDefaultStreamer(streamerName.toStringz(), cast() handler, index);
                 return new RxDefaultStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
+            } else if(streamerConfig["type"].str == "replay") {
+                auto shndlr = getRxReplayStreamer(streamerName.toStringz(), cast() handler, index);
+                return new RxReplayStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
             } else {
-                enforce(0, "Unsupported RX streamer type: '" ~ streamerConfig["type"].str ~ "' for streamer " ~ streamerName ~ ". Acceptable type is ['default'].");
+                enforce(0, "Unsupported RX streamer type: '" ~ streamerConfig["type"].str ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['default', 'replay'].");
                 return null;
             }
             // assert(0, "RX streamer is not implemented yet.");
@@ -400,6 +410,74 @@ class UHDRFNoC : IDevice
         string _name;
         shared(UHDRFNoC) _dev;
         RxDefaultStreamerHandler _handler;
+        size_t _numCh;
+    }
+
+
+    static class RxReplayStreamerImpl(C) : IStreamer, IAlignedCaptureReceiver!C
+    {
+        this(string name, shared(UHDRFNoC) dev, RxReplayStreamerHandler handler)
+        {
+            _name = name;
+            _dev = dev;
+            _handler = handler;
+            _numCh = getNumChannels(_handler);
+        }
+
+        string nameImpl() shared @nogc const { return _name; }
+        shared(IDevice) device() shared @nogc { return _dev; }
+        size_t numChannelImpl() shared @nogc const { return _numCh; }
+
+
+        StreamerElementType elementTypeImpl() shared @nogc const
+        {
+            static if(is(typeof(C.init.re) == float))
+                return StreamerElementType.ComplexFloat32;
+            else static if(is(typeof(C.init.re) == double))
+                return StreamerElementType.ComplexFloat64;
+            else static if(is(typeof(C.init.re) == short))
+                return StreamerElementType.ComplexInt16;
+            else static if(is(typeof(C.init.re) == byte))
+                return StreamerElementType.ComplexInt8;
+            else
+                static assert(0, "Unsupported type");
+        }
+
+
+        // 受信開始の時刻を格子の原点にする
+        void startContinuousReceive(scope const(ubyte)[] optArgs) @nogc
+        {
+            .setCaptureOrigin(_handler, optArgs.ptr, optArgs.length);
+        }
+
+        void stopContinuousReceive(scope const(ubyte)[] optArgs) @nogc {}
+
+        void singleReceive(scope C[][] buffers, scope const(ubyte)[] optArgs, scope size_t[] rxsamples) @nogc
+        {
+            assert(0, "A replay RX streamer receives only through alignedCapture().");
+        }
+
+        size_t maxCaptureSamples() @nogc
+        {
+            return .getMaxCaptureSamples(_handler);
+        }
+
+        bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc
+        in(buffers.length == _numCh && buffers.length <= 128)
+        do {
+            void*[128] _tmp;
+            foreach(i, e; buffers) {
+                assert(e.length == buffers[0].length);
+                _tmp[i] = e.ptr;
+            }
+
+            return .alignedCapture(_handler, _tmp.ptr, C.sizeof, buffers[0].length, alignSize) == buffers[0].length;
+        }
+
+      private:
+        string _name;
+        shared(UHDRFNoC) _dev;
+        RxReplayStreamerHandler _handler;
         size_t _numCh;
     }
 }
