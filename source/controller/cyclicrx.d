@@ -525,14 +525,19 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         rawWriteValue!ulong(writer, numResult);
 
         foreach(i; 0 .. numResult) {
-            rawWriteValue!ulong(writer, this._numTotalStreamAllThread);
+            // 1 件分を全スレッドから先に取り出す．書き出しが途中で失敗しても（送信の時間切れなど），
+            // スレッドごとの完了キューの数がずれないようにする（#25）
+            auto reqs = new ThreadType.ReceiveRequest[this.threadList.length];
+            size_t popped;
+            scope(exit) foreach(ref r; reqs[0 .. popped]) this.disposeReceiveRequest(r);
             foreach(size_t j, ThreadType t; this.threadList) {
-                // 各スレッドから受信結果を取り出す
-                ThreadType.ReceiveRequest req;
-                enforce(t._requestDoneQueue.pop(req));
-                scope(exit) this.disposeReceiveRequest(req);    // 受信要求を破棄する
+                enforce(t._requestDoneQueue.pop(reqs[j]));
+                ++popped;
+            }
 
-                foreach(i, C[] e; cast(C[][]) req.buffer) {
+            rawWriteValue!ulong(writer, this._numTotalStreamAllThread);
+            foreach(ref req; reqs) {
+                foreach(k, C[] e; cast(C[][]) req.buffer) {
                     immutable len = req.failed ? 0 : e.length;     // 失敗した受信は長さ0で返す
                     rawWriteValue!ulong(writer, len);
                     writer(cast(ubyte[])e[0 .. len]);
@@ -992,4 +997,78 @@ unittest
     }
     assert(r1 == [cast(ubyte)'F'] && accepted >= 1000);
     assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCaptureController", "Receive request queue full") == 1);
+}
+
+
+// 結果の書き出しが途中で失敗しても，全スレッドから 1 件分が取り除かれ，次の取得が次の要求の結果になる（#25）
+unittest
+{
+    import std;
+    import core.thread;
+    import core.time;
+    alias C = Complex!float;
+
+    class CountReceiver : IContinuousReceiver!C
+    {
+        size_t _numCh;
+        ulong index;
+        this(size_t n) { _numCh = n; }
+        string nameImpl() shared const @nogc { return "CountReceiver"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return _numCh; }
+        void singleReceive(scope C[][] signal, scope const(ubyte)[] q, scope size_t[] rxsamples) @nogc {
+            foreach(i, e; signal) {
+                foreach(j; 0 .. e.length) e[j] = C(index + j, 0);
+                rxsamples[i] = e.length;
+            }
+            index += signal[0].length;
+        }
+        void startContinuousReceive(scope const(ubyte)[] q) @nogc { index = 0; }
+        void stopContinuousReceive(scope const(ubyte)[] q) @nogc {}
+    }
+
+    auto ctrl = new CyclicRXController!C();
+    auto devs = [new CountReceiver(1), new CountReceiver(1)];
+    ctrl.setup("TestPopFail", devs.map!(a => cast(IStreamer) a).array(), ["alignSize": JSONValue(10)]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) ctrl.killDeviceThreads();
+    assert(ctrl.threadList.length == 2);
+
+    ubyte[8] sub = 0;
+    foreach(_; 0 .. 2) {
+        ulong[1] num = [25];
+        ctrl.processMessage(sub ~ [cast(ubyte)0b00010100] ~ cast(ubyte[]) num[], (scope const(ubyte)[] buf){});
+    }
+    immutable deadline = MonoTime.currTime + 10.seconds;
+    while(!ctrl.threadList.all!(t => t._requestDoneQueue.length >= 2)) {
+        assert(MonoTime.currTime < deadline);
+        Thread.sleep(1.msecs);
+    }
+
+    // 1 件目の第 1 スレッドのデータの途中で失敗させる
+    ulong[2] minmax = [1, 1];
+    size_t calls;
+    bool thrown;
+    try {
+        ctrl.processMessage(sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (scope const(ubyte)[] buf){
+            if(++calls == 4) throw new Exception("send failed");
+        });
+    } catch(Exception e) { thrown = true; }
+    assert(thrown);
+
+    // どのスレッドにも 2 件目だけが残っている
+    foreach(k; 0 .. ctrl.threadList.length) assert(ctrl.threadList[k]._requestDoneQueue.length == 1);
+    ubyte[] resp;
+    ctrl.processMessage(sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (scope const(ubyte)[] buf){ resp ~= buf; });
+    auto reader = BinaryReader(resp);
+    assert(reader.read!ulong == 1);
+    assert(reader.read!ulong == 2);
+    foreach(i; 0 .. 2) {
+        assert(reader.read!ulong == 25);
+        auto recv = reader.readArray!C(25);
+        immutable f = cast(ulong) recv[0].re;
+        assert(f >= 25 && f % 10 == 0);     // 2 件目は 1 件目より後の格子から
+        foreach(j, e; recv) assert(e == C(f + j, 0));
+    }
 }

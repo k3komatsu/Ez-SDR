@@ -12,6 +12,7 @@ import std.typecons;
 import std.complex;
 import std.exception;
 import std.sumtype;
+import std.experimental.allocator.mallocator : Mallocator;
 
 import utils;
 import msgqueue;
@@ -186,14 +187,32 @@ unittest
 }
 
 
+/// 命令の本体（宛先と長さを除いた部分）の上限（#25）．壊れた長さを理由付きで断るためで，メモリーを守るのは malloc の失敗の検査
+enum ulong maxMsgLen = 1UL << 34;
+
+
+/// 応答の送信が時間切れになったことを表す（rawWriteBuffer が投げる）
+class SendTimeoutError : Exception
+{
+    this(string file = __FILE__, ulong line = cast(ulong)__LINE__) pure nothrow @nogc @safe
+    {
+        super("Send to the client timed out", file, line);
+    }
+}
+
+
 /**
 TCPを監視して，イベントの処理をします
+
+retryInterval と sendTimeout は，テストで短くするための引数です．
 */
 void eventIOLoop(C, Alloc)(
     ref shared bool stop_signal_called,
     ushort port,
     ref Alloc alloc,
-    MessageDispatcher dispatcher
+    MessageDispatcher dispatcher,
+    Duration retryInterval = 10.seconds,
+    Duration sendTimeout = 60.seconds
 )
 {
     alias dbg = debugMsg!"eventIOLoop";
@@ -207,7 +226,7 @@ void eventIOLoop(C, Alloc)(
 
         if(tryCount > 0) {
             dbg.writefln("Retrying to start eventIOLoop... (attempt %s)", tryCount);
-            Thread.sleep(10.seconds);
+            Thread.sleep(retryInterval);
         }
 
         try {
@@ -218,6 +237,8 @@ void eventIOLoop(C, Alloc)(
                 dbg.writefln("END eventIOLoop");
             }
 
+            // 開き直すとき，直前の接続の TIME_WAIT で bind が失敗し続けないようにする（待ち受け中のポートへの二重 bind は防がれる）
+            socket.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
             socket.bind(new InternetAddress("127.0.0.1", port));
             socket.listen(10);
             dbg.writefln("START EVENT LOOP");
@@ -249,7 +270,9 @@ void eventIOLoop(C, Alloc)(
 
                     auto client = socket.accept();
                     scope(exit) client.close();
+                    tryCount = 0;   // 「続けて 10 回」失敗したら終わる，の意味にする（#25）
                     client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 1.seconds);
+                    client.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, sendTimeout);
                     console.writeln("Checking client...");
 
                     // クライアントのバージョンチェック
@@ -302,15 +325,29 @@ void eventIOLoop(C, Alloc)(
                             ulong msglen = client.rawReadValue!ulong().enforceProtocol!"!a.isNull"("Failed to read message length").get;
                             dbg.writefln("msglen = %s", msglen);
 
-                            ubyte[] msgbuf = cast(ubyte[])alloc.allocate(msglen);
-                            scope(exit) alloc.deallocate(msgbuf);
+                            if(msglen > maxMsgLen) {
+                                // GC から確保しない（メモリー不足でも待ち受けを閉じないため）
+                                errlog.reportf(errlog.ErrType.COMMAND_REJECTED, tag, "Message too large: %llu bytes (limit %llu)", msglen, maxMsgLen);
+                                continue Lconnect;
+                            }
+
+                            // GC の確保の失敗は OutOfMemoryError になり，その前に全スレッドを止める回収が走る．malloc なら null で分かる
+                            ubyte[] msgbuf = cast(ubyte[])Mallocator.instance.allocate(msglen);
+                            scope(exit) Mallocator.instance.deallocate(msgbuf);
+                            if(msgbuf.length != msglen) {
+                                errlog.reportf(errlog.ErrType.COMMAND_REJECTED, tag, "Out of memory for a message of %llu bytes", msglen);
+                                continue Lconnect;
+                            }
                             if(client.rawReadBuffer(msgbuf) != msglen) throw new ProtocolError("Failed to read message buffer");
 
                             // 例外の理由を記録簿に残してから投げ直す．接続は今までどおり切る（#15 Q7）
                             try {
                                 dispatcher.dispatch(tag, msgbuf, (scope const(ubyte)[] buf){ client.rawWriteBuffer(buf); });
                             } catch(Exception ex) {
-                                errlog.report(errlog.ErrType.COMMAND_REJECTED, tag, ex.msg);
+                                if(cast(SendTimeoutError) ex !is null)
+                                    errlog.reportf(errlog.ErrType.COMMAND_REJECTED, tag, "Send to the client timed out (no progress for %lld s)", cast(long) sendTimeout.total!"seconds");
+                                else
+                                    errlog.report(errlog.ErrType.COMMAND_REJECTED, tag, ex.msg);
                                 throw ex;
                             }
 
@@ -410,6 +447,26 @@ version(unittest)
         override void spawnDeviceThreads() {}
     }
 
+    // processMessage が Error を投げるコントローラ（#25 U2）
+    class ErrorController : ControllerImpl!IControllerThread
+    {
+        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) writer) { throw new Error("error from controller"); }
+        override void spawnDeviceThreads() {}
+    }
+
+    // 命令を受けると 64 MiB を書くコントローラ（#25 U3，U4）
+    class BigWriteController : ControllerImpl!IControllerThread
+    {
+        enum size_t total = 64 << 20;
+        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) writer)
+        {
+            auto buf = new ubyte[1 << 20];
+            foreach(i; 0 .. total / buf.length)
+                writer(buf);
+        }
+        override void spawnDeviceThreads() {}
+    }
+
     class ErrTestThread : ControllerThreadImpl!IStreamer
     {
         override void onInit() @nogc {}
@@ -444,6 +501,8 @@ version(unittest)
         ErrTestController ctrl;
         ErrThreadController thrCtrl, thr2Ctrl;   // スレッド 1 本／2 本
         IController txCtrl;     // 入れておくと "TXC" で届く
+        Duration retryInterval = 10.seconds;
+        Duration sendTimeout = 60.seconds;
 
         void start(ushort port, string version_)
         {
@@ -454,14 +513,30 @@ version(unittest)
             thr2Ctrl.numThreads = 2;
             thr2Ctrl.spawnDeviceThreads();
             th = new Thread({
-                IController[string] cs = ["TEST": cast(IController) ctrl, "THR": cast(IController) thrCtrl, "THR2": cast(IController) thr2Ctrl, "THROW": cast(IController) new ThrowController()];
+                IController[string] cs = ["TEST": cast(IController) ctrl, "THR": cast(IController) thrCtrl, "THR2": cast(IController) thr2Ctrl, "THROW": cast(IController) new ThrowController(),
+                    "ERR": cast(IController) new ErrorController(), "BIG": cast(IController) new BigWriteController()];
                 if(txCtrl !is null) cs["TXC"] = txCtrl;
                 auto dispatcher = new MessageDispatcher(null, cs);
-                eventIOLoop!(Complex!float)(stop, port, theAllocator, dispatcher);
+                eventIOLoop!(Complex!float)(stop, port, theAllocator, dispatcher, retryInterval, sendTimeout);
             }).start();
             Thread.sleep(500.msecs);
+            connect(port, version_);
+        }
+
+        // つなぎ直す．サーバが待ち受けを開き直している間は，最大 10 秒まで再試行する
+        void connect(ushort port, string version_)
+        {
             client = new TcpSocket(AddressFamily.INET);
-            client.connect(new InternetAddress("127.0.0.1", port));
+            immutable deadline = MonoTime.currTime + 10.seconds;
+            while(true) {
+                try { client.connect(new InternetAddress("127.0.0.1", port)); break; }
+                catch(SocketOSException) {
+                    assert(MonoTime.currTime < deadline, "could not connect");
+                    client.close();
+                    client = new TcpSocket(AddressFamily.INET);
+                    Thread.sleep(20.msecs);
+                }
+            }
             client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 3.seconds);
             client.rawWriteValue!ushort(cast(ushort)version_.length);
             client.rawWriteBuffer(cast(const(ubyte)[])version_);
@@ -708,6 +783,8 @@ size_t rawWriteBuffer(Socket sock, scope const(void)[] buffer)
     size_t tot = 0;
     while(buffer.length != 0) {
         immutable size = sock.send(buffer);
+        if(size == Socket.ERROR && wouldHaveBlocked())
+            throw new SendTimeoutError();   // SO_SNDTIMEO の時間切れ（1 バイトも進まなかった）
         enforce(size != Socket.ERROR, "Error on rawWriteBuffer");
 
         tot += size;
@@ -898,4 +975,125 @@ unittest // 本数の足りない送信信号は断られるが，接続は切�
     assert(cast(char[]) str == "ComplexFloat32");
     assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, "TXC", "expected 2 signals, got 1") == 1);
     assert(mini.cntSet == 0);
+}
+
+
+// 普通の命令が（つなぎ直した接続で）届くことを確かめる
+version(unittest)
+private void assertCommandArrives(ref ErrTestServer srv, ushort port)
+{
+    srv.client.close();
+    atomicStore(srv.ctrl.got, false);
+    srv.connect(port, ifaceVersion);
+    srv.send("TEST", [cast(ubyte)7]);
+    foreach(i; 0 .. 500) {
+        if(atomicLoad(srv.ctrl.got)) break;
+        Thread.sleep(10.msecs);
+    }
+    assert(atomicLoad(srv.ctrl.got) && srv.ctrl.copiedMessage == [cast(ubyte)7]);
+}
+
+
+unittest // 上限を超える msglen は，本体を読まずに断って切る．待ち受けは開き直さない（#25 U1）
+{
+    ErrTestServer srv;
+    srv.start(8087, ifaceVersion);
+    scope(exit) srv.stopAndJoin();
+
+    foreach(len; [maxMsgLen + 1, ulong.max]) {
+        errlog.resetForTest();
+        srv.client.rawWriteValue!ushort(4);
+        srv.client.rawWriteBuffer(cast(const(ubyte)[])"TEST");
+        srv.client.rawWriteValue!ulong(len);
+        ubyte[1] b;
+        assert(srv.client.receive(b[]) == 0);    // サーバが接続を閉じた
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TEST", "Message too large") == 1);
+        const t0 = MonoTime.currTime;
+        srv.assertCommandArrives(8087);
+        assert(MonoTime.currTime - t0 < 3.seconds);     // 休みに入っていない
+    }
+}
+
+
+unittest // Error で待ち受けが開き直されても，接続を受け付けるたびに回数が戻るので，11 回目でも終わらない（#25 U2）
+{
+    ErrTestServer srv;
+    srv.retryInterval = 10.msecs;
+    srv.start(8088, ifaceVersionErr1);
+    scope(exit) srv.stopAndJoin();
+    ubyte[1] b;
+    assert(srv.client.receive(b[]) == 1 && b[0] == 'S');
+
+    foreach(i; 0 .. 11) {
+        srv.send("ERR", [cast(ubyte)1]);
+        assert(srv.client.receive(b[]) == 0);    // Error で接続が切れた
+        // 開き直した待ち受けが版数に応えること．サーバは待ち受けを閉じる前の短い間，接続を受けて RST を返すことがあるので，
+        // 'S' が届くまでを一つの試行とし，期限まで接続からやり直す
+        immutable deadline = MonoTime.currTime + 10.seconds;
+        while(true) {
+            srv.client.close();
+            bool ok;
+            try {
+                srv.connect(8088, ifaceVersionErr1);
+                ok = srv.client.receive(b[]) == 1 && b[0] == 'S';
+            } catch(Exception) {}
+            if(ok) break;
+            assert(MonoTime.currTime < deadline, "the server did not answer after reopening");
+            Thread.sleep(20.msecs);
+        }
+    }
+    srv.assertCommandArrives(8088);
+}
+
+
+unittest // 送信の時間切れ（短くしてある）：読まないクライアントは切られ，記録が残る（#25 U3）
+{
+    ErrTestServer srv;
+    srv.sendTimeout = 300.msecs;
+    srv.start(8089, ifaceVersion);
+    scope(exit) srv.stopAndJoin();
+
+    errlog.resetForTest();
+    srv.send("BIG", [cast(ubyte)1]);
+    // 読まずに待つ．サーバは 64 MiB を送りきれず，時間切れで切る
+    foreach(i; 0 .. 100) {
+        if(errlog.testCount(ErrType.COMMAND_REJECTED, "BIG", "Send to the client timed out") == 1) break;
+        Thread.sleep(100.msecs);
+    }
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "BIG", "Send to the client timed out") == 1);
+    // 切断された：読み出しは，EOF か，切断を示すエラー（受信の時間切れではない）で終わる
+    ubyte[65536] b;
+    size_t got;
+    while(true) {
+        immutable n = srv.client.receive(b[]);
+        if(n == Socket.ERROR) assert(!wouldHaveBlocked());
+        if(n <= 0) break;
+        got += n;
+    }
+    assert(got < BigWriteController.total);
+    srv.assertCommandArrives(8089);
+}
+
+
+unittest // 少しずつでも読んでいれば，合計が時間切れより長くなっても切られない（#25 U4）
+{
+    ErrTestServer srv;
+    srv.sendTimeout = 2.seconds;
+    srv.start(8090, ifaceVersion);
+    scope(exit) srv.stopAndJoin();
+
+    errlog.resetForTest();
+    const t0 = MonoTime.currTime;
+    srv.send("BIG", [cast(ubyte)1]);
+    auto b = new ubyte[1 << 20];
+    size_t got;
+    while(got < BigWriteController.total) {
+        Thread.sleep(100.msecs);
+        immutable n = srv.client.receive(b[]);     // 受信側の時間切れは 3 秒
+        assert(n > 0);
+        got += n;
+    }
+    assert(got == BigWriteController.total);
+    assert(MonoTime.currTime - t0 > srv.sendTimeout);   // 転送全体は時間切れより長い．進みが無い時間だけが数えられる
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "BIG") == 0);
 }
