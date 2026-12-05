@@ -7,8 +7,8 @@ Ez-SDRではビルド済みDockerイメージを配布していますので，Do
 設定ファイルの書き方の例は`config_examples`ディレクトリを参照してください．
 
 ```sh
-$ docker pull ghcr.io/k3kaimu/ezsdr:latest
-$ cat setting.json | docker run -i --rm --init --net=host ghcr.io/k3kaimu/ezsdr:latest
+$ docker pull ghcr.io/k3komatsu/ezsdr:latest
+$ cat setting.json | docker run -i --rm --init --net=host ghcr.io/k3komatsu/ezsdr:latest
 ```
 
 ## 対応ソフトウェア無線機
@@ -36,5 +36,5 @@ $ ./ezsdr -c config_examples/n210_TX1_RX1_sync.json --port=8889
 Dockerイメージを使う場合は以下の通りです．
 
 ```sh
-$ cat config_examples/n210_TX1_RX1_sync.json | docker run -i --rm --init --net=host ghcr.io/k3kaimu/ezsdr:latest --port=8889
+$ cat config_examples/n210_TX1_RX1_sync.json | docker run -i --rm --init --net=host ghcr.io/k3komatsu/ezsdr:latest --port=8889
 ```
