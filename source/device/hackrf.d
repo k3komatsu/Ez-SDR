@@ -9,7 +9,7 @@ import device;
 import types;
 import utils : UniqueArray;
 import multithread;
-import core.atomic : atomicLoad, atomicStore;
+import core.atomic : atomicLoad, atomicStore, atomicOp;
 import errlog : report, reportf, ErrType;
 
 
@@ -90,7 +90,7 @@ class HackRF : IDevice
     void setup(string name, JSONValue[string] configJSON)
     {
         _name = name;
-        _mode = configJSON["mode"].get!string == "TX" ? HackRFMode.TX : HackRFMode.RX;
+        _mode = parseMode(name, configJSON["mode"].get!string);
 
         writefln("HackRF device setup: %s", _name);
 
@@ -159,6 +159,8 @@ class HackRF : IDevice
         if(auto p = "bufferSize" in configJSON) {
             _bufferSize = cast(size_t) p.get!ulong;
             writefln("\tbuffer size set: %s", _bufferSize);
+            if(_mode == HackRFMode.TX && _bufferSize < 1024)
+                writefln("\tTX buffer size is raised to 1024");
         } else {
             writefln("\tdefault buffer size: %s", _bufferSize);
         }
@@ -199,6 +201,15 @@ class HackRF : IDevice
     }
 
 
+    // "TX"と"RX"以外は断る。"tx"がRXとして動いて、意図しない装置が送信しないようにするため
+    static HackRFMode parseMode(string name, string mode)
+    {
+        if(mode == "TX") return HackRFMode.TX;
+        if(mode == "RX") return HackRFMode.RX;
+        throw new Exception(format("HackRF device '%s': \"mode\" must be \"TX\" or \"RX\", got \"%s\"", name, mode));
+    }
+
+
 
     static class HackRFTxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C
     {
@@ -206,7 +217,8 @@ class HackRF : IDevice
         {
             _name = name;
             _dev = dev;
-            _queue = new LockFreeSPSCQueue!C();
+            // 開始時の4回のコールバックへ256サンプル以上ずつ配るため、下限は1024
+            _queue = new LockFreeSPSCQueue!C(bufferSize < 1024 ? 1024 : bufferSize);
         }
 
 
@@ -220,9 +232,10 @@ class HackRF : IDevice
 
         void beginBurstTransmit(scope const(ubyte)[] q) @nogc
         {
-            assert(q.length == 0, "additional arguments is not supported");
+            // 時刻つきの開始には対応しない。sync()が全送信に付けるので、記録せずに無視してすぐ開始する
             _firstTransmit = true;
             atomicStore(_started, false);
+            atomicStore(_prefill, 0);
 
             // キューに溜まっているすべてのデータを消す
             // まだ送信していない状態なので，cast()で型を変換してunsharedな関数を呼び出しても良い
@@ -232,11 +245,14 @@ class HackRF : IDevice
 
         void endBurstTransmit(scope const(ubyte)[] q) @nogc
         {
-            synchronized(_dev) {
-                auto ret  = hackrf_stop_tx((cast() _dev)._handler());
-                if(ret != hackrf_error.HACKRF_SUCCESS) {
-                    printf("hackrf_stop_tx failed\n");
-                    reportHackRFCallFailure(_name, "hackrf_stop_tx", ret);
+            // 開始前（転送が組まれていない）のhackrf_stop_txはERROR_OTHERを返すので呼ばない
+            if(atomicLoad(_started)) {
+                synchronized(_dev) {
+                    auto ret  = hackrf_stop_tx((cast() _dev)._handler());
+                    if(ret != hackrf_error.HACKRF_SUCCESS) {
+                        printf("hackrf_stop_tx failed\n");
+                        reportHackRFCallFailure(_name, "hackrf_stop_tx", ret);
+                    }
                 }
             }
 
@@ -265,18 +281,27 @@ class HackRF : IDevice
             // }
 
             // 最初の送信時にコールバックを登録
-            if(_firstTransmit) {
+            // 待ち行列が満ちてから開始する（開始時の4回のコールバックは呼び出したスレッドで走り、その間は誰も積めない）
+            if(_firstTransmit && _queue.filled) {
                 synchronized(_dev) {
+                    // 開始時の4回は待ち行列の1/4ずつ（256の倍数）を取る
+                    atomicStore(_initChunk, (_queue.length / 4) & ~cast(size_t) 255);
+                    // libhackrf v2022.09.1以降のhackrf_start_txは、転送を投入する前に、呼び出したスレッドでコールバックをTRANSFER_COUNT(4)回呼ぶ。
+                    // その4回を数えて先行充填と見分ける（_startedは戻った後に立つので、投入後の最初の完了コールバックと区別できない）
+                    atomicStore(_prefill, 4);
                     auto ret = hackrf_start_tx((cast() _dev)._handler(), &HackRFTxStreamerImpl.burstTransmitCallback, cast(void*) this);
                     printf("HackRF-TX: Start burst transmit...\n");
                     // enforceHackRFError(ret, "hackrf_start_tx failed.");
                     if(ret != hackrf_error.HACKRF_SUCCESS) {
                         printf("hackrf_start_tx failed\n");
                         reportHackRFCallFailure(_name, "hackrf_start_tx", ret);
+                        // 自動ではやり直さない（LoopByBurstの位置が進んでおり、信号の途中から送ってしまう）。停止→開始で初期化される。
+                        // 既知の制限：libhackrfは投入の途中で失敗するとtransfers_setupが偽のまま残り、hackrf_stop_txでも投入済みの転送を取り消せない
+                        atomicStore(_prefill, 0);
+                        _firstTransmit = false;
                     } else {
                         _firstTransmit = false;
-                        // hackrf_start_txは戻る前にコールバックを同期的に呼んで初期充填する。underflowの記録は、成功して戻ったあとだけ
-                        atomicStore(_started, true);
+                        atomicStore(_started, true);   // endBurstTransmitがhackrf_stop_txを呼ぶかどうかの判断にだけ使う
                     }
                 }
             }
@@ -296,7 +321,9 @@ class HackRF : IDevice
         shared(LockFreeSPSCQueue!C) _queue;
         bool _isRunning = false;
         bool _firstTransmit = false;
-        shared bool _started = false;   // hackrf_start_txが成功して戻った後（コールバックのunderflowを記録してよい）
+        shared bool _started = false;   // hackrf_start_txが成功して戻った後（停止でhackrf_stop_txを呼ぶ判断にだけ使う）
+        shared size_t _initChunk;       // 先行充填のコールバックが取る量の上限（サンプル数）
+        shared size_t _prefill;         // 先行充填の残り回数（開始の直前に4。1以上なら先行充填で、underflowを記録しない）
 
 
         extern(C) static int burstTransmitCallback(hackrf_transfer* transfer)
@@ -304,14 +331,20 @@ class HackRF : IDevice
             shared(HackRFTxStreamerImpl) self = cast(shared(HackRFTxStreamerImpl)) transfer.tx_ctx;
 
 
+            // 256サンプル（512バイト）の倍数だけ取る。半端はlibhackrfがゼロで埋めてしまうので、待ち行列に残して次の回に続ける
+            immutable bufSamples = transfer.buffer_length / C.sizeof;
+            immutable prefilling = atomicLoad(self._prefill) > 0;
+            if(prefilling) atomicOp!"-="(self._prefill, 1);
+            immutable cap = !prefilling ? bufSamples : (atomicLoad(self._initChunk) < bufSamples ? atomicLoad(self._initChunk) : bufSamples);
             size_t tryCount = 0;
             size_t numSamples = 0;
             while(numSamples == 0 && tryCount < 1000) {
-                size_t readsamples = self._queue.pop(cast(C[])transfer.buffer[numSamples .. transfer.buffer_length]);
-                numSamples += readsamples;
-                transfer.valid_length = cast(int) (numSamples * C.sizeof);
-
-                if(readsamples == 0) {
+                immutable avail = self._queue.lengthAcquire;
+                immutable n = (avail < cap ? avail : cap) & ~cast(size_t) 255;
+                if(n > 0) {
+                    numSamples = self._queue.pop(cast(C[])transfer.buffer[0 .. n * C.sizeof]);
+                    transfer.valid_length = cast(int) (numSamples * C.sizeof);
+                } else {
                     import core.thread;
                     Thread.yield();
                 }
@@ -323,7 +356,7 @@ class HackRF : IDevice
             // printf("HackRF-TX: %d buffer is valid.\n", cast(int) transfer.valid_length);
             if(numSamples == 0) {
                 printf("HackRF-TX: No samples to transmit...\n");
-                if(atomicLoad(self._started))
+                if(!prefilling)
                     reportHackRFTxUnderflow(cast(const(char)[]) self._name);
                 printf("HackRF-TX: Fill zeros to the buffer.\n");
                 // 送信するサンプルがない場合は，バッファをゼロで埋める
@@ -497,16 +530,139 @@ unittest // TX: 送るサンプルが無いとき TX_UNDERFLOW が記録され�
     t.buffer_length = 16;
     t.tx_ctx = cast(void*) tx;
 
-    // hackrf_start_txの初期充填（開始が戻る前）では記録しない
-    assert(Tx.burstTransmitCallback(&t) == 0);
-    assert(t.valid_length == 16);
-    foreach(b; raw) assert(b == 0);
-    assert(Tx.burstTransmitCallback(&t) == 0);
+    // hackrf_start_txの先行充填（4回）では記録しない
+    atomicStore(tx._prefill, 4);
+    foreach(k; 0 .. 4) {
+        assert(Tx.burstTransmitCallback(&t) == 0);
+        assert(t.valid_length == 16);
+        foreach(bb; raw) assert(bb == 0);
+        raw[] = 0xff;
+    }
     assert(testCount(ErrType.TX_UNDERFLOW, "hrf") == 0);
 
-    // 開始が成功して戻ったあとは記録する
-    atomicStore(tx._started, true);
+    // 5回目以降（投入後の完了コールバック。_startedが立つ前でも）は記録する
     assert(Tx.burstTransmitCallback(&t) == 0);
     assert(Tx.burstTransmitCallback(&t) == 0);
     assert(testCount(ErrType.TX_UNDERFLOW, "hrf", "no samples to transmit; zeros sent") == 2);
+}
+
+
+unittest // TX: 256サンプルの倍数だけ取り、半端は待ち行列に残して続きを出す
+{
+    import errlog : resetForTest, testCount;
+    alias C = ComplexInt!byte;
+    alias Tx = HackRF.HackRFTxStreamerImpl!C;
+
+    resetForTest();
+    auto tx = cast(shared) new Tx("hrf", null, 4096);
+    auto buf = new ubyte[2 * 2048];
+    hackrf_transfer t;
+    t.buffer = buf.ptr;
+    t.buffer_length = cast(int) buf.length;
+    t.tx_ctx = cast(void*) tx;
+
+    C[] sig = new C[1337];
+    foreach(i, ref c; sig) { c.re = cast(byte) (i % 100 + 1); c.im = cast(byte) (i / 100 + 1); }
+    assert(tx._queue.push(sig) == 1337);
+
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(t.valid_length == 1280 * 2);
+    assert(cast(C[]) buf[0 .. 1280 * 2] == sig[0 .. 1280]);
+    assert(tx._queue.length == 57);
+
+    assert(tx._queue.push(sig[0 .. 199]) == 199);
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(t.valid_length == 256 * 2);
+    assert(cast(C[]) buf[0 .. 57 * 2] == sig[1280 .. 1337]);   // 続きにゼロが入らない
+    assert(cast(C[]) buf[57 * 2 .. 256 * 2] == sig[0 .. 199]);
+    assert(testCount(ErrType.TX_UNDERFLOW, "hrf") == 0);
+}
+
+unittest // TX: 256サンプルに満たなければunderflow。バッファより多くても、バッファの分だけ取る
+{
+    import errlog : resetForTest, testCount;
+    alias C = ComplexInt!byte;
+    alias Tx = HackRF.HackRFTxStreamerImpl!C;
+
+    resetForTest();
+    auto tx = cast(shared) new Tx("hrf", null, 4096);
+    auto buf = new ubyte[1024];
+    buf[] = 0xff;
+    hackrf_transfer t;
+    t.buffer = buf.ptr;
+    t.buffer_length = cast(int) buf.length;
+    t.tx_ctx = cast(void*) tx;
+
+    assert(tx._queue.push(new C[255]) == 255);
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(t.valid_length == 1024);
+    foreach(b; buf) assert(b == 0);
+    assert(testCount(ErrType.TX_UNDERFLOW, "hrf", "no samples to transmit; zeros sent") == 1);
+    assert(tx._queue.length == 255);
+
+    assert(tx._queue.push(new C[2048]) == 2048);
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(t.valid_length == 512 * 2);
+    assert(tx._queue.length == 255 + 2048 - 512);
+}
+
+unittest // TX: 開始時は待ち行列の1/4ずつ取り、underflowを記録しない。bufferSizeが効く
+{
+    import errlog : resetForTest, testCount;
+    alias C = ComplexInt!byte;
+    alias Tx = HackRF.HackRFTxStreamerImpl!C;
+
+    resetForTest();
+    auto tx = cast(shared) new Tx("hrf", null, 1024);
+    auto sig = new C[1024];
+    foreach(i, ref c; sig) { c.re = cast(byte) (i % 100 + 1); c.im = 1; }
+    assert(tx._queue.push(sig) == 1024 && tx._queue.filled);
+    atomicStore(tx._initChunk, (tx._queue.length / 4) & ~cast(size_t) 255);
+    assert(tx._initChunk == 256);
+    atomicStore(tx._prefill, 4);
+
+    auto buf = new ubyte[2 * 4096];
+    hackrf_transfer t;
+    t.buffer = buf.ptr;
+    t.buffer_length = cast(int) buf.length;
+    t.tx_ctx = cast(void*) tx;
+    foreach(k; 0 .. 4) {
+        assert(Tx.burstTransmitCallback(&t) == 0);
+        assert(t.valid_length == 512);
+        assert(cast(C[]) buf[0 .. 512] == sig[k * 256 .. (k + 1) * 256]);
+    }
+    assert(testCount(ErrType.TX_UNDERFLOW, "hrf") == 0);
+    // 先行充填が終われば、空のコールバックは記録する
+    assert(Tx.burstTransmitCallback(&t) == 0);
+    assert(testCount(ErrType.TX_UNDERFLOW, "hrf") == 1);
+
+    assert((cast(shared) new Tx("hrf", null, 4096))._queue.push(new C[5000]) == 4096);
+    assert((cast(shared) new Tx("hrf", null, 10))._queue.push(new C[5000]) == 1024);
+}
+
+unittest // TX: onTime相当の引数でも開始しない（待ち行列が満ちるまで）。落ちない
+{
+    alias C = ComplexInt!byte;
+    alias Tx = HackRF.HackRFTxStreamerImpl!C;
+
+    auto tx = new Tx("hrf", null, 1024);
+    ubyte[20] onTimeArgs;
+    tx.beginBurstTransmit(onTimeArgs);
+    auto sig = new C[1000];
+    const(C)[][1] chs = [sig];
+    size_t[1] n;
+    tx.burstTransmit(chs[], null, n[]);   // 1000 < 1024: hackrf_start_txへ進めば_devがnullで落ちる
+    assert(n[0] == 1000);
+}
+
+unittest // "mode"は"TX"か"RX"だけ
+{
+    alias M = HackRF.HackRFMode;
+    assert(HackRF.parseMode("h", "TX") == M.TX);
+    assert(HackRF.parseMode("h", "RX") == M.RX);
+    foreach(bad; ["tx", "Rx", "", "TRX"]) {
+        string msg;
+        try HackRF.parseMode("HackRF_0", bad); catch(Exception e) msg = e.msg;
+        assert(msg.length && msg.indexOf("HackRF_0") >= 0 && msg.indexOf("\"" ~ bad ~ "\"") >= 0);
+    }
 }
