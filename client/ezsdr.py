@@ -6,19 +6,72 @@ import sigdatafmt
 import matplotlib.pyplot as plt
 import multiprocessing as mp
 import time
+import struct
+import warnings
+import contextlib
 
 
 complex_int8 = np.dtype([('real', np.int8), ('imag', np.int8)])
 complex_int16 = np.dtype([('real', np.int16), ('imag', np.int16)])
 
 
+_ERR_TYPES = {1: "COMMAND_REJECTED", 2: "DEVICE_EXCEPTION", 3: "TX_SIGNAL_REJECTED", 4: "TX_SEND_FAILED",
+              5: "TX_UNDERFLOW", 6: "TX_SEQ_ERROR", 7: "TX_TIME_ERROR", 8: "RX_OVERFLOW", 9: "RX_LATE_COMMAND",
+              10: "RX_ERROR", 11: "CAPTURE_FAILED", 12: "DEVICE_ERROR"}
+
+# type は ErrType の名前．未知の値のときは番号（int）のまま
+ErrorRecord = namedtuple("ErrorRecord", "seq firstTimeUs lastTimeUs type count source message")
+
+
+class EzSDRError(RuntimeError):
+    def __init__(self, message, records=()):
+        super().__init__(message)
+        self.records = list(records)
+
+
+class EzSDRWarning(UserWarning):
+    pass
+
+
+warnings.simplefilter("always", EzSDRWarning)
+
+
+def _isMulti(target):
+    return target.startswith(("@", "/"))
+
+
+def _formatRecord(r):
+    return f"[{r.source}] {r.type} (x{r.count}): {r.message}"
+
+
 class EzSDRClient:
-    def __init__(self, ipaddr, port):
+    def __init__(self, ipaddr, port, errors="warn"):
+        if errors not in ("warn", "raise", "ignore"):
+            raise ValueError(f'errors must be "warn", "raise" or "ignore", got {errors!r}')
         self.sock = None
         self.ipaddr = ipaddr
         self.port = port
         self.enterCount = 0
         self.ifaceVersion = "3.0.11"
+        self.errors = errors
+        self.lastErrorFlags = 0
+        self._supports = False
+        self._serverIsOld = False   # 古いサーバと分かったら True．以後は最初から "3.0.11" で接続する
+        self._cursor = None         # 次の問い合わせの since．最初の接続で読み飛ばした位置
+        self._warned = set()
+        self._depth = 0
+        self._ctrls = []            # 実行中のコマンドが触ったコントローラ名（順に，重複なし）
+        self._unread = False        # 複数宛先の応答の読み残しがある接続では，自動の確認をしない
+
+    @property
+    def supportsErrors(self):
+        return self._supports
+
+    def _open(self, version):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.__enter__()
+        self.sock.connect((self.ipaddr, self.port))
+        sigdatafmt.writeStringToSock(self.sock, version)
 
     def __enter__(self):
         self.enterCount += 1
@@ -30,11 +83,38 @@ class EzSDRClient:
                 self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
             if self.ipaddr is not None:
-                self.sock.__enter__()
-                self.sock.connect((self.ipaddr, self.port))
-                sigdatafmt.writeStringToSock(self.sock, self.ifaceVersion)
+                if self.errors == "ignore" or self._serverIsOld:
+                    self.sock.__enter__()
+                    self.sock.connect((self.ipaddr, self.port))
+                    sigdatafmt.writeStringToSock(self.sock, self.ifaceVersion)
+                else:
+                    self.sock.__enter__()
+                    self.sock.connect((self.ipaddr, self.port))
+                    sigdatafmt.writeStringToSock(self.sock, self.ifaceVersion + "+err1")
+                    try:
+                        ack = self.sock.recv(1)
+                    except ConnectionError:
+                        ack = b''
+                    if ack == b'S':
+                        self._supports = True
+                    elif ack == b'':
+                        # 古いサーバは版数の不一致で接続を切る．つなぎ直して以後は新しい命令を使わない
+                        self._supports = False
+                        self.sock.close()
+                        self._open(self.ifaceVersion)
+                        self._serverIsOld = True    # つなぎ直しが成功してから記録する
+                    else:
+                        raise ConnectionError(f"Unexpected handshake response: {ack!r}")
+
+                self._unread = False
+                if self._supports and self._cursor is None:
+                    # 最初の接続では，それ以前の記録を読み飛ばす（サーバが since を最新の通し番号に切り詰める）
+                    self._cursor = self._query(2**64 - 1, 0, "")[0]
         except Exception as e:
             self.enterCount = 0
+            if self.sock is not None:
+                self.sock.close()
+                self.sock = None
             raise e
 
         return self
@@ -45,47 +125,156 @@ class EzSDRClient:
         
         self.enterCount -= 1
         if self.enterCount == 0:
-            self.sock.shutdown(socket.SHUT_RDWR)
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:     # 相手が切った後（ENOTCONN など）．本体の例外を隠さない
+                pass
             self.sock.close()
-            self.sock.__exit__(args)
+            self.sock.__exit__(*args)
             self.sock = None
 
     # def connect(self):
     #     if self.ipaddr is not None:
     #         self.sock.connect((self.ipaddr, self.port))
 
-    def sendMsg(self, target, msg):
+    @contextlib.contextmanager
+    def _cmd(self, ctrl="", multi=False):
+        """コマンドの区切り．一番外側が応答を読み終えたあとに，一度だけ checkErrors する．
+        ctrl はデバイススレッドで実行されるコマンドのコントローラ名（そのスレッドを待つ）．
+        multi は，応答を読むコマンドを複数宛先（@allctrls，@alldevs，正規表現）へ送ること．
+        応答が宛先の数だけ返り，読むのは一つなので，この接続ではそれ以後の自動の確認をしない．"""
         with self:
+            self._depth += 1
+            # 待つのは，一つのコントローラ名宛ての命令だけ（@allctrls や正規表現の宛先は待たない）
+            if ctrl and not _isMulti(ctrl) and ctrl not in self._ctrls:
+                self._ctrls.append(ctrl)
+            if multi:
+                self._unread = True
+            ok = False
+            try:
+                yield
+                ok = True
+            finally:
+                self._depth -= 1
+                if self._depth == 0:
+                    ctrls, self._ctrls = self._ctrls, []
+                    if ok and not self._unread and self._supports and self.errors != "ignore":
+                        self._checkMany([(c, 10000 if c else 0) for c in ctrls or [""]])
+
+    def _query(self, since, waitMs, ctrl):
+        """問い合わせを送り，(latest, flags, [ErrorRecord]) を返す．"""
+        name = ctrl.encode("utf-8")
+        msg = sigdatafmt.valueToBytes(0b00000101, np.uint8)
+        msg += sigdatafmt.valueToBytes(since, np.uint64)
+        msg += sigdatafmt.valueToBytes(waitMs, np.uint32)
+        msg += sigdatafmt.valueToBytes(len(name), np.uint64) + name
+        sigdatafmt.writeStringToSock(self.sock, "@server")
+        sigdatafmt.writeIntToSock(self.sock, len(msg), np.uint64)
+        self.sock.sendall(msg)
+
+        bodyLen = sigdatafmt.readInt64FromSock(self.sock)
+        body = bytes(sigdatafmt.recvExact(self.sock, bodyLen))
+        latest, flags, n = struct.unpack_from("<QII", body, 0)
+        pos = 16
+        records = []
+        for _ in range(n):
+            seq, t0, t1, typ, count, slen = struct.unpack_from("<QQQIIH", body, pos)
+            pos += 34
+            source = body[pos:pos + slen].decode("utf-8", errors="replace")
+            pos += slen
+            (mlen,) = struct.unpack_from("<H", body, pos)
+            pos += 2
+            message = body[pos:pos + mlen].decode("utf-8", errors="replace")
+            pos += mlen
+            records.append(ErrorRecord(seq, t0, t1, _ERR_TYPES.get(typ, typ), count, source, message))
+        self.lastErrorFlags = flags
+        return latest, flags, records
+
+    def _fetch(self, since, waitMs, ctrl):
+        if self.errors == "ignore" or self._serverIsOld:
+            return []
+        with self:
+            if not self._supports:
+                return []
+            sent = self._cursor if since is None else since
+            latest, flags, records = self._query(sent, waitMs, ctrl)
+            if since is None:
+                if latest < sent:
+                    # サーバが再起動して通し番号が巻き戻った．待たずに since=0 で一度だけ読み直し，最初の印を残す
+                    latest, flags2, records = self._query(0, 0, "")
+                    self.lastErrorFlags = flags | flags2    # 待った問い合わせの bit0/bit2 と，読み直しの bit1
+                self._cursor = latest
+            return records
+
+    def fetchErrors(self, since=None):
+        """サーバの記録簿の記録（ErrorRecord のリスト）を返す．警告も例外も出さない．
+        since を省くと，前回の続きから読み，位置を進める．"""
+        return self._fetch(since, 0, "")
+
+    def checkErrors(self, ctrl="", waitMs=0):
+        """fetchErrors して，errors の設定に従って警告か EzSDRError にする．"""
+        return self._checkMany([(ctrl, waitMs)])
+
+    def _checkMany(self, targets):
+        """(コントローラ名, 待つ上限) を順にすべて問い合わせてから，印を警告し，記録を警告または一度の例外にする．"""
+        if self.errors == "ignore":
+            return []
+        records = []
+        flagList = []
+        for ctrl, waitMs in targets:
+            records += self._fetch(None, waitMs, ctrl)
+            flagList.append((ctrl, self.lastErrorFlags if self._supports else 0))
+        for ctrl, flags in flagList:
+            if flags & 1:
+                warnings.warn(EzSDRWarning(f"Waiting for controller {ctrl!r} hit its limit; errors from it may be missing."), stacklevel=4)
+            if flags & 4:
+                warnings.warn(EzSDRWarning(f"Controller {ctrl!r} was not found on the server; its errors were not waited for."), stacklevel=4)
+            if flags & 2:
+                warnings.warn(EzSDRWarning("Some error records were lost (the server's ring buffer overflowed)."), stacklevel=4)
+        if self.errors == "raise":
+            if records:
+                raise EzSDRError("; ".join(_formatRecord(r) for r in records), records)
+        else:
+            for r in records:
+                key = (r.source, r.type, r.message)
+                if key in self._warned:
+                    continue
+                self._warned.add(key)
+                warnings.warn(EzSDRWarning(_formatRecord(r)), stacklevel=4)
+        return records
+
+    def sendMsg(self, target, msg):
+        with self:      # 送るだけ．応答は呼び出し側が読むので，ここでは確認しない
             sigdatafmt.writeStringToSock(self.sock, target)
             sigdatafmt.writeIntToSock(self.sock, len(msg), np.uint64)
             self.sock.sendall(msg)
 
     def resumeController(self, target):
-        with self:
+        with self._cmd():
             msg = sigdatafmt.valueToBytes(0b00000001, np.uint8)
             msg += sigdatafmt.valueToBytes(len(target), np.uint64)
             msg += target.encode(encoding="utf-8")
             self.sendMsg("@server", msg)
 
     def stopController(self, target):
-        with self:
+        with self._cmd():
             msg = sigdatafmt.valueToBytes(0b00000010, np.uint8)
             msg += sigdatafmt.valueToBytes(len(target), np.uint64)
             msg += target.encode(encoding="utf-8")
             self.sendMsg("@server", msg)
 
     def resumeAllController(self):
-        with self:
+        with self._cmd():
             msg = sigdatafmt.valueToBytes(0b00000011, np.uint8)
             self.sendMsg("@server", msg)
 
     def stopAllController(self):
-        with self:
+        with self._cmd():
             msg = sigdatafmt.valueToBytes(0b00000100, np.uint8)
             self.sendMsg("@server", msg)
 
     def setParamToDevice(self, target, key, value):
-        with self:
+        with self._cmd():
             msg = sigdatafmt.valueToBytes(0b00000000, np.uint8)
             msg += sigdatafmt.valueToBytes(len(key), np.uint64)
             msg += key.encode(encoding="utf-8")
@@ -94,11 +283,11 @@ class EzSDRClient:
             return self.sendMsg(target, msg)
 
     def setParamToAllDevice(self, key, value):
-        with self:
+        with self._cmd():
             self.setParamToDevice("@alldevs", key, value)
 
     def getParamFromDevice(self, target, key):
-        with self:
+        with self._cmd(multi=_isMulti(target)):
             msg = sigdatafmt.valueToBytes(0b00000001, np.uint8)
             msg += sigdatafmt.valueToBytes(len(key), np.uint64)
             msg += key.encode(encoding="utf-8")
@@ -175,7 +364,7 @@ class CyclicTransmitter:
         signals = np.array(signals, dtype=self.dtype_cpu)
         signals = typeConvert(signals, self.dtype_cpu, self.dtype_wire)
 
-        with self.client:
+        with self.client._cmd(self.target):
             msg = sigdatafmt.valueToBytes(0b00010000, np.uint8)
             for i in range(len(signals)):
                 msg += sigdatafmt.valueToBytes(len(signals[i]), np.uint64)
@@ -184,23 +373,23 @@ class CyclicTransmitter:
             self.sendMsgWQ(msg, qs)
     
     def startTransmitLoop(self, qs=b''):
-        with self.client:
+        with self.client._cmd(self.target):
             msg = sigdatafmt.valueToBytes(0b00010001, np.uint8)
             self.sendMsgWQ(msg, qs)
 
     def stopTransmitLoop(self, qs=b''):
-        with self.client:
+        with self.client._cmd(self.target):
             msg = sigdatafmt.valueToBytes(0b00010010, np.uint8)
             self.sendMsgWQ(msg, qs)
     
     def transmit(self, signals, qs1=b'', qs2=b''):
-        with self.client:
+        with self.client._cmd(self.target):
             self.stopTransmitLoop()
             self.setTransmitSignal(signals, qs1)
             self.startTransmitLoop(qs2)
 
     def fetch_dtype_from_server(self):
-        with self.client:
+        with self.client._cmd(multi=_isMulti(self.target)):
             msg = sigdatafmt.valueToBytes(0b00010110, np.uint8)
             self.sendMsgWQ(msg, b'')
             
@@ -236,31 +425,36 @@ class CyclicReceiver:
             self.client.sendMsg(self.target, sigdatafmt.valueToBytes(len(qs), np.uint64) + qs + msg)
     
     def startReceiveLoop(self, qs=b''):
-        with self.client:
+        with self.client._cmd(self.target):
             msg = sigdatafmt.valueToBytes(0b00010001, np.uint8)
             self.sendMsgWQ(msg, qs)
 
     def stopReceiveLoop(self, qs=b''):
-        with self.client:
+        with self.client._cmd(self.target):
             msg = sigdatafmt.valueToBytes(0b00010010, np.uint8)
             self.sendMsgWQ(msg, qs)
 
     def receive(self, size, qs=b''):
-        with self.client:
+        with self.client._cmd(multi=_isMulti(self.target)):
             self.receiveRequestOnly(size, qs)
             return self.receiveResponseOnly()
 
     def receiveRequestOnly(self, size, qs=b''):
-        with self.client:
+        with self.client._cmd(multi=_isMulti(self.target)):
             msg = sigdatafmt.valueToBytes(0b00010100, np.uint8)
             msg += sigdatafmt.valueToBytes(size, np.uint64)
             self.sendMsgWQ(msg, qs)
             ack = sigdatafmt.readIntFromSock(self.client.sock, np.uint8)
             if ack != 83:  # 'S' in ASCII
-                raise RuntimeError(f"Unexpected response: {ack}. Expected 'S' for .receiveRequestOnly().")
+                text = f"Unexpected response: {ack}. Expected 'S' for .receiveRequestOnly()."
+                if self.client.supportsErrors and self.client.errors != "ignore" and not self.client._unread:
+                    recs = self.client.fetchErrors()
+                    if recs:
+                        text += " Server errors: " + "; ".join(_formatRecord(r) for r in recs)
+                raise RuntimeError(text)
 
     def receiveResponseOnly(self):
-        with self.client:
+        with self.client._cmd(multi=_isMulti(self.target)):
             msg = sigdatafmt.valueToBytes(0b00010101, np.uint8)
             msg += sigdatafmt.valueToBytes(1, np.uint64)  # 最大でも1つだけ結果を取得
             msg += sigdatafmt.valueToBytes(1, np.uint64)  # 最小は1にする（必ず1つは結果を得る）
@@ -279,13 +473,13 @@ class CyclicReceiver:
 
 
     def changeAlignSize(self, value):
-        with self.client:
+        with self.client._cmd(self.target):
             msg = sigdatafmt.valueToBytes(0b0010011, np.uint8)
             msg += sigdatafmt.valueToBytes(value, np.uint64)
             self.sendMsgWQ(msg, b'')
 
     def fetch_dtype_from_server(self):
-        with self.client:
+        with self.client._cmd(multi=_isMulti(self.target)):
             msg = sigdatafmt.valueToBytes(0b00010110, np.uint8)
             self.sendMsgWQ(msg, b'')
             
@@ -304,24 +498,28 @@ class CyclicReceiver:
 
 
 def syncUSRPLoopTXRX(client, devs, txlist, rxlist, loopStartTime=0.2, sleepTime=1):
-    for e in txlist:
-        e.stopTransmitLoop()
+    # すべての停止・開始を送ってから，触ったコントローラごとに一度確認する．
+    # 別のクライアントが混ざるときは接続を開いたままにできない（サーバの TCP スレッドは一つ）ので，今までどおり一つずつ
+    same = all(e.client is client for e in list(txlist) + list(rxlist))
+    with client._cmd() if same else contextlib.nullcontext():
+        for e in txlist:
+            e.stopTransmitLoop()
     
-    for e in rxlist:
-        e.stopReceiveLoop()
+        for e in rxlist:
+            e.stopReceiveLoop()
 
-    time.sleep(sleepTime)
-    for e in devs:
-        client.setParamToDevice(e, "set_time_unknown_pps_to_zero", "[]")
+        time.sleep(sleepTime)
+        for e in devs:
+            client.setParamToDevice(e, "set_time_unknown_pps_to_zero", "[]")
 
-    time.sleep(sleepTime)
-    client.getParamFromDevice(devs[0], "wait_set_time_unknown_pps")
+        time.sleep(sleepTime)
+        client.getParamFromDevice(devs[0], "wait_set_time_unknown_pps")
 
-    for e in txlist:
-        e.startTransmitLoop(onTime(loopStartTime))
+        for e in txlist:
+            e.startTransmitLoop(onTime(loopStartTime))
 
-    for e in rxlist:
-        e.startReceiveLoop(onTime(loopStartTime))
+        for e in rxlist:
+            e.startReceiveLoop(onTime(loopStartTime))
 
 
 class SimpleClient:
@@ -362,7 +560,7 @@ class SimpleClient:
             self.txs[tidx].transmit(signals)
 
     def receive(self, nsamples, **kwargs):
-        with self.client:
+        with self.client._cmd():
             ridx = kwargs.get("ridx", 0)
 
             if ('onlyResponse' not in kwargs) or (not kwargs['onlyResponse']):
@@ -379,7 +577,7 @@ class SimpleClient:
             self.rxs[ridx].changeAlignSize(newAlign)
 
     def sync(self):
-        with self.client:
+        with self.client._cmd():
             for e in self.txs:
                 e.stopTransmitLoop()
             

@@ -5,17 +5,25 @@ import zlib
 import soundfile
 import io
 
+# ちょうど n バイト読む．接続が閉じられたら ConnectionError（以前は b'' を受け取り続けて止まらなかった）
+def recvExact(sock, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = sock.recv(min(4096, n - len(data)))
+        if len(chunk) == 0:
+            raise ConnectionError("The connection was closed by the server while reading.")
+        data += chunk
+    return data
+
 # ソケットから信号を読む
 def readSignalFromSock(sock, size = None, dtype=np.complex64):
 
     if size is None:
         # 受信サンプルのサイズを取得
-        size = int.from_bytes(sock.recv(4), 'little');
+        size = int.from_bytes(recvExact(sock, 4), 'little');
 
     # 受信サンプルを取得
-    data = bytearray();
-    while len(data) < size * np.dtype(dtype).itemsize:
-        data += sock.recv(min(4096, size*np.dtype(dtype).itemsize - len(data)));
+    data = recvExact(sock, size * np.dtype(dtype).itemsize);
 
     # バイト列を複素数I+jQの配列へ変換
     data = np.frombuffer(data, dtype=dtype);
@@ -30,11 +38,11 @@ def arrayToBytes(arr, dtype):
 
 # ソケットからInt32の値を読む
 def readInt32FromSock(sock):
-    return int.from_bytes(sock.recv(4), 'little');
+    return int.from_bytes(recvExact(sock, 4), 'little');
 
 # ソケットからInt64の値を読む
 def readInt64FromSock(sock):
-    return int.from_bytes(sock.recv(8), 'little');
+    return int.from_bytes(recvExact(sock, 8), 'little');
 
 # ソケットにInt32の値を書き込む
 def writeInt32ToSock(sock, value):
@@ -42,9 +50,7 @@ def writeInt32ToSock(sock, value):
 
 def readIntFromSock(sock, dtype):
     # ソケットからデータを受信
-    data = bytearray()
-    while len(data) < np.dtype(dtype).itemsize:
-        data += sock.recv(min(4096, np.dtype(dtype).itemsize - len(data)))
+    data = recvExact(sock, np.dtype(dtype).itemsize)
 
     # データを指定された型に変換して返す
     return np.frombuffer(data, dtype=dtype)[0]
@@ -56,9 +62,7 @@ def writeIntToSock(sock, value, dtype):
 
 # ソケットから文字列を読む
 def readStringFromSock(sock, size):
-    data = bytearray()
-    while len(data) < size:
-        data += sock.recv(min(4096, size - len(data)))
+    data = recvExact(sock, size)
     return data.decode(encoding="utf-8")
 
 # ソケットに信号を書き込む

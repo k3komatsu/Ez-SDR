@@ -68,8 +68,8 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 1. 記録簿（`source/errlog.d`、`cpp/errlog.hpp`）。挙動は変えない。**済み**（a6be6d0）
 2. 問い合わせのコマンド、接続時の版数（`"3.0.11+err1"`）、デバイススレッドの処理を待つ処理。**済み**（Sol のレビューを 5 回通した。TCP の仕様は `docs/v3.md` の「エラーの通知（TCPの仕様）」）
-3. **次はここ。** Python クライアント（`errors="warn"` が既定。接続を切られたら `ConnectionError`）
-4. コントローラとディスパッチャ、UHD_RFNoC、MultiUSRP での記録
+3. Python クライアント（`errors="warn"` が既定。接続を切られたら `ConnectionError`）。**済み**（Sol のレビューを 4 回通した。自己試験は `client/test_ezsdr_errors.py`。実行は `docker run --rm -v "$PWD":/w -w /w python:3.12-slim sh -c 'pip install -q numpy scipy matplotlib soundfile && python3 client/test_ezsdr_errors.py'`）。実際に記録が入る場合は偽のサーバでしか確かめていない。段階 4 の後に本物のサーバで確かめる
+4. **次はここ。** コントローラとディスパッチャ、UHD_RFNoC、MultiUSRP での記録
 
 後に回すもの：HackRF と USRP_TX_LoopDRAM（段階 4d）、`default` 送信の underflow（段階 5）、受信が流れてこないときの待ち方（#16）。
 
