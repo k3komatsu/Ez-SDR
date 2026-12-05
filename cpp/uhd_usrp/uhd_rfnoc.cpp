@@ -15,16 +15,22 @@
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <algorithm>
+#include <sstream>
 
 #include "../string.hpp"
 #include "../asynctaskpool.hpp"
 #include "../spinlock.hpp"
 #include "../ezsdr_enums.hpp"
+#include "../errlog.hpp"
 
 using namespace std::chrono_literals;
 
 namespace uhd_rfnoc
 {
+
+using ezsdr::reportFailure;
+using ezsdr::reportException;
+using ezsdr::cat;
 
 
 // ブロックについて，使用されているポート番号とインデックスの対応表を取得する
@@ -145,6 +151,7 @@ std::pair<uint64_t, uint64_t> getReplayRegion(uhd::rfnoc::rfnoc_graph::sptr grap
 
 struct Streamer
 {
+    std::string name;   // "{Device}:{TX|RX}:{Index}"。エラー記録の出どころ
     virtual ~Streamer() = default;
 };
 
@@ -176,15 +183,16 @@ struct TxReplayStreamer : Streamer
         // 領域を超えると隣のポート（受信のReplay）の領域を壊すので断る
         for(uint32_t i = 0; i < this->num_channels; ++i) {
             if(num_samples * sample_size > this->replay_region_size[i]) {
-                std::cout << "[uhd_rfnoc.cpp] Replay TX signal is too large: " << num_samples * sample_size
-                    << " bytes > region " << this->replay_region_size[i] << " bytes (channel " << i << ")" << std::endl;
+                reportFailure(ezsdr::TX_SIGNAL_REJECTED, this->name, "[uhd_rfnoc.cpp] ",
+                    cat("Replay TX signal is too large: ", num_samples * sample_size, " bytes > region ", this->replay_region_size[i], " bytes (channel ", i, ")"));
                 return 0;
             }
             // 語の倍数でないとrecord()が例外を投げる．詰め物をすると繰り返しの周期が変わるので断る
             const size_t word = this->replay_ctrl[i]->get_word_size();
             if((num_samples * sample_size) % word != 0) {
-                std::cout << "[uhd_rfnoc.cpp] Replay TX signal length must be a multiple of the Replay word: " << num_samples * sample_size
-                    << " bytes is not a multiple of " << word << " bytes (channel " << i << ")" << std::endl;
+                reportFailure(ezsdr::TX_SIGNAL_REJECTED, this->name, "[uhd_rfnoc.cpp] ",
+                    cat("Replay TX signal length must be a multiple of the Replay word: ", num_samples * sample_size,
+                        " bytes is not a multiple of ", word, " bytes (channel ", i, ")"));
                 return 0;
             }
         }
@@ -237,8 +245,8 @@ struct TxReplayStreamer : Streamer
                 } while (start_time + 250ms > std::chrono::steady_clock::now());
 
                 if (std::chrono::steady_clock::now() - empty_start > replayWaitTimeout) {
-                    std::cout << "ERROR: Replay record buffer did not become empty within "
-                        << replayWaitTimeout.count() << " s in total (channel " << i << ")" << std::endl;
+                    reportFailure(ezsdr::TX_SIGNAL_REJECTED, this->name, "ERROR: ",
+                        cat("Replay record buffer did not become empty within ", replayWaitTimeout.count(), " s in total (channel ", i, ")"));
                     return 0;
                 }
             } while (fullness);
@@ -263,8 +271,8 @@ struct TxReplayStreamer : Streamer
 
         size_t num_tx_samps = this->streamer->send(buffs, num_samples, tx_md, 5);
         if (num_tx_samps != num_samples) {
-            std::cout << "ERROR: Unable to send " << num_samples << " samples (sent "
-                << num_tx_samps << ")" << std::endl;
+            reportFailure(ezsdr::TX_SIGNAL_REJECTED, this->name, "ERROR: ",
+                cat("Unable to send ", num_samples, " samples (sent ", num_tx_samps, ")"));
             return 0;
         }
 
@@ -286,9 +294,9 @@ struct TxReplayStreamer : Streamer
                     continue;
                 done = false;
                 if (std::chrono::steady_clock::now() - last_progress[i] > replayWaitTimeout) {
-                    std::cout << "ERROR: Replay recording stalled for " << replayWaitTimeout.count()
-                        << " s (channel " << i << ", expected " << new_sizes[i] << " bytes, fullness "
-                        << f << " bytes)" << std::endl;
+                    reportFailure(ezsdr::TX_SIGNAL_REJECTED, this->name, "ERROR: ",
+                        cat("Replay recording stalled for ", replayWaitTimeout.count(), " s (channel ", i, ", expected ",
+                            new_sizes[i], " bytes, fullness ", f, " bytes)"));
                     return 0;
                 }
             }
@@ -301,8 +309,8 @@ struct TxReplayStreamer : Streamer
                 << std::endl;
             
             if(recorded_samples != num_samples) {
-                std::cout << "ERROR: Unable to record " << num_samples << " samples (recorded "
-                    << recorded_samples << ")" << std::endl;
+                reportFailure(ezsdr::TX_SIGNAL_REJECTED, this->name, "ERROR: ",
+                    cat("Unable to record ", num_samples, " samples (recorded ", recorded_samples, ")"));
                 return 0;
             }
         }
@@ -328,7 +336,8 @@ struct TxReplayStreamer : Streamer
 
         for(uint32_t i = 0; i < this->num_channels; ++i) {
             if(this->replay_buff_size[i] == 0) {
-                std::cout << "[uhd_rfnoc.cpp] Replay TX has no valid signal (the last setTransmitSignal was refused or failed); not starting. Stop the transmission, set a valid signal, then start it again." << std::endl;
+                reportFailure(ezsdr::TX_SIGNAL_REJECTED, this->name, "[uhd_rfnoc.cpp] ",
+                    "Replay TX has no valid signal (the last setTransmitSignal was refused or failed); not starting. Stop the transmission, set a valid signal, then start it again.");
                 return;
             }
         }
@@ -358,6 +367,18 @@ struct TxReplayStreamer : Streamer
             if(has_md && !(/*async_md.event_code == uhd::async_metadata_t::event_code_t::EVENT_CODE_OK*/ false || async_md.event_code == uhd::async_metadata_t::event_code_t::EVENT_CODE_BURST_ACK)) {
                 std::cout << "[uhd_rfnoc.cpp] Transmit error. uhd::async_metadata_t.event_code = " << async_md.event_code
                 << ", description = ";
+                // UHDは1通知に1つの値を入れ，値は互いに異なる2の冪なので，ビット検査は等値比較と同じ結果になる
+                using E = uhd::async_metadata_t;
+                const int ev = static_cast<int>(async_md.event_code);
+                if(ev & (E::EVENT_CODE_UNDERFLOW | E::EVENT_CODE_UNDERFLOW_IN_PACKET))
+                    ezsdrReportError(ezsdr::TX_UNDERFLOW, this->name.c_str(), "underflow (an internal send buffer has emptied)");
+                if(ev & (E::EVENT_CODE_SEQ_ERROR | E::EVENT_CODE_SEQ_ERROR_IN_BURST))
+                    ezsdrReportError(ezsdr::TX_SEQ_ERROR, this->name.c_str(), "sequence error (packet loss between host and device)");
+                if(ev & E::EVENT_CODE_TIME_ERROR)
+                    ezsdrReportError(ezsdr::TX_TIME_ERROR, this->name.c_str(), "time error (a packet had a time that was late)");
+                if(!(ev & (E::EVENT_CODE_UNDERFLOW | E::EVENT_CODE_UNDERFLOW_IN_PACKET | E::EVENT_CODE_SEQ_ERROR
+                           | E::EVENT_CODE_SEQ_ERROR_IN_BURST | E::EVENT_CODE_TIME_ERROR)))
+                    ezsdrReportError(ezsdr::DEVICE_ERROR, this->name.c_str(), "unexpected asynchronous transmit event");
                 // << async_md.to_pp_string()
                 // << std::endl;
 
@@ -397,7 +418,6 @@ struct TxReplayStreamer : Streamer
 
 struct TxDefaultStreamer : Streamer
 {
-    std::string name;
     uhd::tx_streamer::sptr streamer;
     std::vector<std::complex<float> const*> buffptrs;
     int numChannel;
@@ -454,6 +474,7 @@ struct TxDefaultStreamer : Streamer
             this->md.start_of_burst = false;
         } else {
             std::cout << "[uhd_rfnoc.cpp] Cannot transmit from USRP" << std::endl;
+            ezsdrReportError(ezsdr::TX_SEND_FAILED, this->name.c_str(), "send() returned 0 samples (timeout or error)");
         }
         return num;
     }
@@ -462,7 +483,6 @@ struct TxDefaultStreamer : Streamer
 
 struct RxDefaultStreamer : Streamer
 {
-    std::string name;
     // Device* dev;
     uhd::rx_streamer::sptr streamer;
     std::vector<std::complex<float> const*> buffptrs;
@@ -519,7 +539,20 @@ struct RxDefaultStreamer : Streamer
         uint64_t num = this->streamer->recv(buf, numSamples, this->md, 0.1);
 
         if(this->md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE) {
-            std::cout << "[uhd_rfnoc.cpp] Receive error: " << this->md.to_pp_string() << std::endl;
+            // overflowは記録だけ．確保も出力もしない（UHDが'O'を出す）
+            if(this->md.error_code != uhd::rx_metadata_t::ERROR_CODE_OVERFLOW)
+                std::cout << "[uhd_rfnoc.cpp] Receive error: " << this->md.to_pp_string() << std::endl;
+            // overflowは毎秒数千回起きうるので，確保しない固定の文字列で記録する．timeoutは記録しない（時刻つきの開始の待ちでも出る）
+            switch(this->md.error_code) {
+            case uhd::rx_metadata_t::ERROR_CODE_OVERFLOW:
+                ezsdrReportError(ezsdr::RX_OVERFLOW, this->name.c_str(), "overflow (samples were dropped)"); break;
+            case uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND:
+                ezsdrReportError(ezsdr::RX_LATE_COMMAND, this->name.c_str(), "late command (the start time had already passed; restarted without a time)"); break;
+            case uhd::rx_metadata_t::ERROR_CODE_TIMEOUT:
+                break;
+            default:
+                try { ezsdrReportError(ezsdr::RX_ERROR, this->name.c_str(), this->md.strerror().c_str()); } catch(...) {}
+            }
         }
 
         if(this->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND) {
@@ -620,12 +653,15 @@ struct RxReplayStreamer : Streamer
 
     bool capture(void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize)
     {
-        if(numSamples == 0 || alignSize == 0 || numSamples > this->maxSamples())
+        if(numSamples == 0 || alignSize == 0 || numSamples > this->maxSamples()) {
+            reportFailure(ezsdr::CAPTURE_FAILED, this->name, "[uhd_rfnoc.cpp] ",
+                cat("Replay capture refused: numSamples = ", numSamples, ", alignSize = ", alignSize, ", max = ", this->maxSamples()));
             return false;
+        }
 
         uhd::rx_metadata_t md;
         auto fail = [&](std::string const& msg) {
-            std::cout << "[uhd_rfnoc.cpp] Replay capture failed: " << msg << std::endl;
+            reportFailure(ezsdr::CAPTURE_FAILED, this->name, "[uhd_rfnoc.cpp] ", "Replay capture failed: " + msg);
             this->cleanup();
             return false;
         };
@@ -1249,6 +1285,7 @@ TxReplayStreamerHandler getTxReplayStreamer(char const* name, DeviceHandler hand
 
     TxReplayStreamerHandler tx_handler;
     tx_handler.streamer = dynamic_cast<TxReplayStreamer*>(dev->tx_streamer_objects[index]);
+    if(tx_handler.streamer) tx_handler.streamer->name = name;
 
     return tx_handler;
 }
@@ -1260,6 +1297,7 @@ TxDefaultStreamerHandler getTxDefaultStreamer(char const* name, DeviceHandler ha
 
     TxDefaultStreamerHandler tx_handler;
     tx_handler.streamer = dynamic_cast<TxDefaultStreamer*>(dev->tx_streamer_objects[index]);
+    if(tx_handler.streamer) tx_handler.streamer->name = name;
 
     return tx_handler;
 }
@@ -1271,6 +1309,7 @@ RxDefaultStreamerHandler getRxDefaultStreamer(char const* name, DeviceHandler ha
 
     RxDefaultStreamerHandler rx_handler;
     rx_handler.streamer = dynamic_cast<RxDefaultStreamer*>(dev->rx_streamer_objects[index]);
+    if(rx_handler.streamer) rx_handler.streamer->name = name;
 
     return rx_handler;
 }
@@ -1282,6 +1321,7 @@ RxReplayStreamerHandler getRxReplayStreamer(char const* name, DeviceHandler hand
 
     RxReplayStreamerHandler rx_handler;
     rx_handler.streamer = dynamic_cast<RxReplayStreamer*>(dev->rx_streamer_objects[index]);
+    if(rx_handler.streamer) rx_handler.streamer->name = name;
 
     return rx_handler;
 }
@@ -1329,8 +1369,8 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
 
                     std::cout << "[uhd_rfnoc.cpp] end set_time_unknown_pps_to_zero" << std::endl;
                 }
-                catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero failed: " << e.what() << std::endl; }
-                catch(...) { std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero failed: unknown exception" << std::endl; }
+                catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero failed: " << e.what() << std::endl; reportException(dev->name, "set_time_unknown_pps_to_zero", e.what()); }
+                catch(...) { std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero failed: unknown exception" << std::endl; reportException(dev->name, "set_time_unknown_pps_to_zero", "unknown exception"); }
             });
         }
 
@@ -1341,8 +1381,8 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
             std::cout << "[uhd_rfnoc.cpp] end wait_set_time_unknown_pps" << std::endl;
         }
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] setParam failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] setParam failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] setParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "setParam", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] setParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "setParam", "unknown exception"); }
 }
 
 
@@ -1362,8 +1402,8 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
 
         return ezsdr::createString(value.dump());
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] getParam failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] getParam failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] getParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "getParam", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] getParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "getParam", "unknown exception"); }
     // 失敗の経路でも例外を出さない．空のStringはD側もC++側も空文字列として扱う
     try { return ezsdr::createString("null"); } catch(...) { return ezsdr::String{}; }
 }
@@ -1378,8 +1418,8 @@ void setTimeNextPPS(DeviceHandler handler, int64_t fullsecs, double fracsecs)
             dev->graph->get_mb_controller(i)->get_timekeeper(0)->set_time_next_pps(uhd::time_spec_t(fullsecs, fracsecs));
         }
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] setTimeNextPPS failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] setTimeNextPPS failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] setTimeNextPPS failed: " << e.what() << std::endl; reportException(handler.dev->name, "setTimeNextPPS", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] setTimeNextPPS failed: unknown exception" << std::endl; reportException(handler.dev->name, "setTimeNextPPS", "unknown exception"); }
 }
 
 
@@ -1393,8 +1433,8 @@ void getTimeLastPPS(DeviceHandler handler, int64_t& fullsecs, double& fracsecs)
         fracsecs = time.get_frac_secs();
         return;
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] getTimeLastPPS failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] getTimeLastPPS failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] getTimeLastPPS failed: " << e.what() << std::endl; reportException(handler.dev->name, "getTimeLastPPS", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] getTimeLastPPS failed: unknown exception" << std::endl; reportException(handler.dev->name, "getTimeLastPPS", "unknown exception"); }
     fullsecs = 0;
     fracsecs = 0;
 }
@@ -1405,8 +1445,8 @@ uint64_t setTransmitSignal(TxReplayStreamerHandler handler, void const* const* s
     try {
         return handler.streamer->setTransmitSignal(signals, sample_size, num_samples);
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay setTransmitSignal failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay setTransmitSignal failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay setTransmitSignal failed: " << e.what() << std::endl; reportException(handler.streamer->name, "Replay setTransmitSignal", e.what(), ezsdr::TX_SIGNAL_REJECTED); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay setTransmitSignal failed: unknown exception" << std::endl; reportException(handler.streamer->name, "Replay setTransmitSignal", "unknown exception", ezsdr::TX_SIGNAL_REJECTED); }
     return 0;
 }
 
@@ -1416,8 +1456,8 @@ void startTransmit(TxReplayStreamerHandler handler, uint8_t const* optArgs, uint
     try {
         handler.streamer->startTransmit(optArgs, optArgsLength);
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay startTransmit failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay startTransmit failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay startTransmit failed: " << e.what() << std::endl; reportException(handler.streamer->name, "Replay startTransmit", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay startTransmit failed: unknown exception" << std::endl; reportException(handler.streamer->name, "Replay startTransmit", "unknown exception"); }
 }
 
 void stopTransmit(TxReplayStreamerHandler handler)
@@ -1425,8 +1465,8 @@ void stopTransmit(TxReplayStreamerHandler handler)
     try {
         handler.streamer->stopTransmit();
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: " << e.what() << std::endl; reportException(handler.streamer->name, "Replay stopTransmit", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: unknown exception" << std::endl; reportException(handler.streamer->name, "Replay stopTransmit", "unknown exception"); }
 }
 
 
@@ -1435,8 +1475,8 @@ void checkTransmitError(TxReplayStreamerHandler handler)
     try {
         handler.streamer->checkError();
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay checkTransmitError failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay checkTransmitError failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay checkTransmitError failed: " << e.what() << std::endl; reportException(handler.streamer->name, "Replay checkTransmitError", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay checkTransmitError failed: unknown exception" << std::endl; reportException(handler.streamer->name, "Replay checkTransmitError", "unknown exception"); }
 }
 
 
@@ -1451,8 +1491,8 @@ void beginBurstTransmit(TxDefaultStreamerHandler handler, uint8_t const* optArgs
     try {
         handler.streamer->beginBurstTransmit(optArgs, optArgsLength);
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] beginBurstTransmit failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] beginBurstTransmit failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] beginBurstTransmit failed: " << e.what() << std::endl; reportException(handler.streamer->name, "beginBurstTransmit", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] beginBurstTransmit failed: unknown exception" << std::endl; reportException(handler.streamer->name, "beginBurstTransmit", "unknown exception"); }
 }
 
 
@@ -1461,8 +1501,8 @@ void endBurstTransmit(TxDefaultStreamerHandler handler)
     try {
         handler.streamer->endBurstTransmit();
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] endBurstTransmit failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] endBurstTransmit failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] endBurstTransmit failed: " << e.what() << std::endl; reportException(handler.streamer->name, "endBurstTransmit", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] endBurstTransmit failed: unknown exception" << std::endl; reportException(handler.streamer->name, "endBurstTransmit", "unknown exception"); }
 }
 
 
@@ -1471,8 +1511,8 @@ uint64_t burstTransmit(TxDefaultStreamerHandler handler, void const* const* sign
     try {
         return handler.streamer->burstTransmit(signals, sample_size, num_samples);
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] burstTransmit failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] burstTransmit failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] burstTransmit failed: " << e.what() << std::endl; reportException(handler.streamer->name, "burstTransmit", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] burstTransmit failed: unknown exception" << std::endl; reportException(handler.streamer->name, "burstTransmit", "unknown exception"); }
     // D側のループは即座に再試行するので，例外が続いてもログとCPUを食い潰さないよう待つ
     std::this_thread::sleep_for(100ms);
     return 0;
@@ -1496,8 +1536,8 @@ void startContinuousReceive(RxDefaultStreamerHandler handler, uint8_t const* opt
     try {
         handler.streamer->startContinuousReceive(optArgs, optArgsLength);
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] startContinuousReceive failed: " << e.what() << " (the controller still considers reception started; stop and start it again before requesting results, with a time for multi-channel streamers)" << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] startContinuousReceive failed: unknown exception (the controller still considers reception started; stop and start it again before requesting results, with a time for multi-channel streamers)" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] startContinuousReceive failed: " << e.what() << " (the controller still considers reception started; stop and start it again before requesting results, with a time for multi-channel streamers)" << std::endl; reportException(handler.streamer->name, "startContinuousReceive", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] startContinuousReceive failed: unknown exception (the controller still considers reception started; stop and start it again before requesting results, with a time for multi-channel streamers)" << std::endl; reportException(handler.streamer->name, "startContinuousReceive", "unknown exception"); }
 }
 
 
@@ -1506,8 +1546,8 @@ void stopContinuousReceive(RxDefaultStreamerHandler handler)
     try {
         handler.streamer->stopContinuousReceive();
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] stopContinuousReceive failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] stopContinuousReceive failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] stopContinuousReceive failed: " << e.what() << std::endl; reportException(handler.streamer->name, "stopContinuousReceive", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] stopContinuousReceive failed: unknown exception" << std::endl; reportException(handler.streamer->name, "stopContinuousReceive", "unknown exception"); }
 }
 
 
@@ -1516,8 +1556,8 @@ uint64_t continuousReceive(RxDefaultStreamerHandler handler, void** buffptr, uin
     try {
         return handler.streamer->continuousReceive(buffptr, sizeofElement, numSamples);
     }
-    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] continuousReceive failed: " << e.what() << std::endl; }
-    catch(...) { std::cout << "[uhd_rfnoc.cpp] continuousReceive failed: unknown exception" << std::endl; }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] continuousReceive failed: " << e.what() << std::endl; reportException(handler.streamer->name, "continuousReceive", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] continuousReceive failed: unknown exception" << std::endl; reportException(handler.streamer->name, "continuousReceive", "unknown exception"); }
     // D側のループは即座に再試行するので，例外が続いてもログとCPUを食い潰さないよう待つ
     std::this_thread::sleep_for(100ms);
     return 0;
@@ -1538,7 +1578,12 @@ ezsdr::StreamerElementType getRxStreamerElementType(RxDefaultStreamerHandler han
 
 void setCaptureOrigin(RxReplayStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
 {
-    handler.streamer->setOrigin(optArgs, optArgsLength);
+    // D側はnothrowなので，例外は必ずここで止める．setOriginは先に原点を0にするので，失敗したときの原点は0（前の値ではない）
+    try {
+        handler.streamer->setOrigin(optArgs, optArgsLength);
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] setCaptureOrigin failed: " << e.what() << std::endl; reportException(handler.streamer->name, "setCaptureOrigin", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] setCaptureOrigin failed: unknown exception" << std::endl; reportException(handler.streamer->name, "setCaptureOrigin", "unknown exception"); }
 }
 
 
@@ -1550,9 +1595,11 @@ uint64_t alignedCapture(RxReplayStreamerHandler handler, void** buffptr, uint64_
     }
     catch(std::exception const& e) {
         std::cout << "[uhd_rfnoc.cpp] Replay capture failed: " << e.what() << std::endl;
+        reportException(handler.streamer->name, "Replay capture", e.what(), ezsdr::CAPTURE_FAILED);
     }
     catch(...) {
         std::cout << "[uhd_rfnoc.cpp] Replay capture failed: unknown exception" << std::endl;
+        reportException(handler.streamer->name, "Replay capture", "unknown exception", ezsdr::CAPTURE_FAILED);
     }
     try { handler.streamer->cleanup(); } catch(...) {}
     return 0;
@@ -1561,7 +1608,13 @@ uint64_t alignedCapture(RxReplayStreamerHandler handler, void** buffptr, uint64_
 
 uint64_t getMaxCaptureSamples(RxReplayStreamerHandler handler)
 {
-    return handler.streamer->maxSamples();
+    // D側はnothrowなので，例外は必ずここで止める．0を返すと，どの要求も「大きすぎる」として断られる
+    try {
+        return handler.streamer->maxSamples();
+    }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] getMaxCaptureSamples failed: " << e.what() << std::endl; reportException(handler.streamer->name, "getMaxCaptureSamples", e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] getMaxCaptureSamples failed: unknown exception" << std::endl; reportException(handler.streamer->name, "getMaxCaptureSamples", "unknown exception"); }
+    return 0;
 }
 
 

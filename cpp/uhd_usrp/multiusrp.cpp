@@ -5,15 +5,19 @@
 #include <format>
 #include <type_traits>
 #include <shared_mutex>
+#include <thread>
 #include "addinfo.hpp"
 #include "../string.hpp"
 #include "../asynctaskpool.hpp"
 #include "../spinlock.hpp"
 #include "../ezsdr_enums.hpp"
+#include "../errlog.hpp"
 
 
 namespace uhd_usrp_multiusrp
 {
+
+using ezsdr::reportException;
 
 
 enum class Mode
@@ -494,6 +498,8 @@ ezsdr::StreamerElementType getRxStreamerElementType(RxStreamerHandler handler)
 
 void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char const* jsonvalue_, uint64_t jsonvaluelen, uint8_t const* info, uint64_t infolen)
 {
+    // D側はnothrowなので，例外は必ずここで止める
+    try {
     Device* dev = handler.dev;
     std::string_view key(key_, keylen);
     std::string_view jsonstr(jsonvalue_, jsonvaluelen);
@@ -503,10 +509,15 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
         std::cout << "[multiusrp.cpp] set_time_unknown_pps_to_zero" << std::endl;
         dev->asyncTaskPool.removeDone();
         dev->asyncTaskPool.enqueue([dev](){
-            std::cout << "[multiusrp.cpp] start set_time_unknown_pps_to_zero" << std::endl;
-            std::lock_guard<std::shared_mutex> lock(dev->timemtx);
-            dev->usrp->set_time_unknown_pps(uhd::time_spec_t(double(0)));
-            std::cout << "[multiusrp.cpp] end set_time_unknown_pps_to_zero" << std::endl;
+            // std::asyncのfutureに入った例外は誰も読まないので，ここで記録する
+            try {
+                std::cout << "[multiusrp.cpp] start set_time_unknown_pps_to_zero" << std::endl;
+                std::lock_guard<std::shared_mutex> lock(dev->timemtx);
+                dev->usrp->set_time_unknown_pps(uhd::time_spec_t(double(0)));
+                std::cout << "[multiusrp.cpp] end set_time_unknown_pps_to_zero" << std::endl;
+            }
+            catch(std::exception const& e) { std::cout << "[multiusrp.cpp] set_time_unknown_pps_to_zero failed: " << e.what() << std::endl; reportException(dev->name, "set_time_unknown_pps_to_zero", e.what()); }
+            catch(...) { std::cout << "[multiusrp.cpp] set_time_unknown_pps_to_zero failed: unknown exception" << std::endl; reportException(dev->name, "set_time_unknown_pps_to_zero", "unknown exception"); }
         });
     }
 
@@ -516,6 +527,9 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
         dev->asyncTaskPool.removeDone();
         std::cout << "[multiusrp.cpp] end wait_set_time_unknown_pps" << std::endl;
     }
+    }
+    catch(std::exception const& e) { std::cout << "[multiusrp.cpp] setParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "setParam", e.what()); }
+    catch(...) { std::cout << "[multiusrp.cpp] setParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "setParam", "unknown exception"); }
 
 
     // std::string_view jsonvalue(jsonvalue_, jsonvaluelen);
@@ -573,22 +587,28 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
 
 ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, uint8_t const* info, ulong infolen)
 {
-    Device* dev = handler.dev;
-    std::string_view key(key_, keylen);
-    nlohmann::json value;
+    try {
+        Device* dev = handler.dev;
+        std::string_view key(key_, keylen);
+        nlohmann::json value;
 
-    if(key == "wait_set_time_unknown_pps") {
-        std::cout << "[multiusrp.cpp] wait_set_time_unknown_pps" << std::endl;
-        std::shared_lock<std::shared_mutex> lock(dev->timemtx);
-        dev->asyncTaskPool.removeDone();
-        std::cout << "[multiusrp.cpp] end wait_set_time_unknown_pps" << std::endl;
+        if(key == "wait_set_time_unknown_pps") {
+            std::cout << "[multiusrp.cpp] wait_set_time_unknown_pps" << std::endl;
+            std::shared_lock<std::shared_mutex> lock(dev->timemtx);
+            dev->asyncTaskPool.removeDone();
+            std::cout << "[multiusrp.cpp] end wait_set_time_unknown_pps" << std::endl;
+        }
+
+        return ezsdr::createString(value.dump());
     }
-
-    return ezsdr::createString(value.dump());
+    catch(std::exception const& e) { std::cout << "[multiusrp.cpp] getParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "getParam", e.what()); }
+    catch(...) { std::cout << "[multiusrp.cpp] getParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "getParam", "unknown exception"); }
+    // 失敗の経路でも例外を出さない．空のStringはD側もC++側も空文字列として扱う
+    try { return ezsdr::createString("null"); } catch(...) { return ezsdr::String{}; }
 }
 
 
-void beginBurstTransmitImpl(TxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
+void beginBurstTransmitImplUnsafe(TxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
 {
     auto streamer = handler.streamer;
 
@@ -610,7 +630,7 @@ void beginBurstTransmitImpl(TxStreamerHandler handler, uint8_t const* optArgs, u
 }
 
 
-void endBurstTransmitImpl(TxStreamerHandler handler)
+void endBurstTransmitImplUnsafe(TxStreamerHandler handler)
 {
     auto streamer = handler.streamer;
 
@@ -622,7 +642,7 @@ void endBurstTransmitImpl(TxStreamerHandler handler)
 }
 
 
-uint64_t burstTransmitImpl(TxStreamerHandler handler, void const* const* signals, uint64_t sample_size, uint64_t num_samples)
+uint64_t burstTransmitImplUnsafe(TxStreamerHandler handler, void const* const* signals, uint64_t sample_size, uint64_t num_samples)
 {
     auto streamer = handler.streamer;
 
@@ -642,12 +662,13 @@ uint64_t burstTransmitImpl(TxStreamerHandler handler, void const* const* signals
         streamer->md.start_of_burst = false;
     } else {
         std::cout << "[tx_burst.cpp] Cannot transmit from USRP" << std::endl;
+        ezsdrReportError(ezsdr::TX_SEND_FAILED, streamer->name.c_str(), "send() returned 0 samples (timeout or error)");
     }
     return num;
 }
 
 
-void startContinuousReceiveImpl(RxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
+void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
 {
     // setup streaming
     uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
@@ -675,7 +696,7 @@ void startContinuousReceiveImpl(RxStreamerHandler handler, uint8_t const* optArg
 }
 
 
-void stopContinuousReceiveImpl(RxStreamerHandler handler)
+void stopContinuousReceiveImplUnsafe(RxStreamerHandler handler)
 {
     uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
     handler.streamer->streamer->issue_stream_cmd(stream_cmd);
@@ -695,11 +716,75 @@ void stopContinuousReceiveImpl(RxStreamerHandler handler)
 }
 
 
-uint64_t continuousReceiveImpl(RxStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples)
+uint64_t continuousReceiveImplUnsafe(RxStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples)
 {
     uhd::ref_vector<void*> buf(buffptr, handler.streamer->numChannel);
-    return handler.streamer->streamer->recv(buf, numSamples, handler.streamer->md, 10.0);
+    auto streamer = handler.streamer;
+    uint64_t num = streamer->streamer->recv(buf, numSamples, streamer->md, 10.0);
+
+    // overflowは毎秒数千回起きうるので，確保しない固定の文字列で記録する．timeoutは記録しない
+    // late commandの後は何も流れてこない（時刻なしでの再開はしない．UHD_RFNoCとの違い）
+    switch(streamer->md.error_code) {
+    case uhd::rx_metadata_t::ERROR_CODE_NONE:
+    case uhd::rx_metadata_t::ERROR_CODE_TIMEOUT:
+        break;
+    case uhd::rx_metadata_t::ERROR_CODE_OVERFLOW:
+        // 記録だけ．確保も出力もしない（UHDが'O'を出す）
+        ezsdrReportError(ezsdr::RX_OVERFLOW, streamer->name.c_str(), "overflow (samples were dropped)"); break;
+    case uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND:
+        std::cout << "[multiusrp.cpp] Receive error: " << streamer->md.to_pp_string() << std::endl;
+        ezsdrReportError(ezsdr::RX_LATE_COMMAND, streamer->name.c_str(), "late command (the start time had already passed; no samples will arrive until reception is restarted)"); break;
+    default:
+        std::cout << "[multiusrp.cpp] Receive error: " << streamer->md.to_pp_string() << std::endl;
+        try { ezsdrReportError(ezsdr::RX_ERROR, streamer->name.c_str(), streamer->md.strerror().c_str()); } catch(...) {}
+    }
+    return num;
 }
+
+
+// ここから下が，D側から呼ばれる実行時の入口．D側はnothrowなので，例外は必ずここで止める
+
+#define EZSDR_GUARD(NAME, SRC, CALL) \
+    try { CALL; } \
+    catch(std::exception const& e) { std::cout << "[multiusrp.cpp] " NAME " failed: " << e.what() << std::endl; reportException(SRC, NAME, e.what()); } \
+    catch(...) { std::cout << "[multiusrp.cpp] " NAME " failed: unknown exception" << std::endl; reportException(SRC, NAME, "unknown exception"); }
+
+void beginBurstTransmitImpl(TxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
+{
+    EZSDR_GUARD("beginBurstTransmit", handler.streamer->name, beginBurstTransmitImplUnsafe(handler, optArgs, optArgsLength));
+}
+
+void endBurstTransmitImpl(TxStreamerHandler handler)
+{
+    EZSDR_GUARD("endBurstTransmit", handler.streamer->name, endBurstTransmitImplUnsafe(handler));
+}
+
+uint64_t burstTransmitImpl(TxStreamerHandler handler, void const* const* signals, uint64_t sample_size, uint64_t num_samples)
+{
+    EZSDR_GUARD("burstTransmit", handler.streamer->name, return burstTransmitImplUnsafe(handler, signals, sample_size, num_samples));
+    // D側のループは即座に再試行するので，例外が続いてもログとCPUを食い潰さないよう待つ
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return 0;
+}
+
+void startContinuousReceiveImpl(RxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
+{
+    EZSDR_GUARD("startContinuousReceive", handler.streamer->name, startContinuousReceiveImplUnsafe(handler, optArgs, optArgsLength));
+}
+
+void stopContinuousReceiveImpl(RxStreamerHandler handler)
+{
+    EZSDR_GUARD("stopContinuousReceive", handler.streamer->name, stopContinuousReceiveImplUnsafe(handler));
+}
+
+uint64_t continuousReceiveImpl(RxStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples)
+{
+    EZSDR_GUARD("continuousReceive", handler.streamer->name, return continuousReceiveImplUnsafe(handler, buffptr, sizeofElement, numSamples));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return 0;
+}
+
+#undef EZSDR_GUARD
 
 
 }

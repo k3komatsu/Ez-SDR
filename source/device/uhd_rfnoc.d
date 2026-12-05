@@ -107,7 +107,9 @@ class UHDRFNoC : IDevice
 
     void query(scope const(ubyte)[] q, scope void delegate(scope const(ubyte)[]) writer) shared
     {
-        assert(0, "this is not implemented.");
+        // 応答は書かない。dispatcherは問い合わせ文をすでに読み終えているので、TCPの流れはずれない
+        import errlog : report, ErrType;
+        report(ErrType.COMMAND_REJECTED, this._name, "query is not supported by this device");
     }
 
 
