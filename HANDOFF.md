@@ -96,7 +96,9 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 #24（HackRF の送信のゼロ、bufferSize、onTime）は `work/err-uhd` にコミットした（bdce3bf。Sol のレビューと Opus の確かめ直しを通した。push しない）。実機の手順は err_bench の H0〜H4。changelog の項目は master の `changelog/unreleased.md` のブランチの節にある。
 
-**次の作業：#33（Replay 送信と LoopDRAM で、チャネルによって長さの違う信号を断る）を master に実装する。** 方針は #33 のコメント（設計は `design_33`、Fable）。#34（再生中は同じ長さの差し替えだけ受ける）は、`work/err-uhd` を載せ直してから、そのブランチに積む（#34 のコメント）。#25（TCP の受け口）は Fable が設計中。その後の候補は #21（受信の命令の値の検査。巨大な alignSize の上限を含む）、#22。
+#33（Replay 送信と LoopDRAM で、チャネルによって長さの違う信号を断る）は master で直した（方針と実機の手順は #33 のコメント。Python クライアントは長さの違う信号を送れないので、試験は生の TCP で行う）。`work/err-uhd` を載せ直すときは、`uhd_loop_tx_dram.d` の構築子を `getTxStreamer(_streamerName.toStringz(), …)` にまとめ、`docs/v3/usrp.md` の Replay 送信の項と `docs/v3.md` のエラーの表の `TX_SIGNAL_REJECTED` の行が二重にならないようにする。
+
+**次の作業：#25（TCP の受け口）の方針をオーナーに決めてもらう。** 設計は Fable（`design_25`）。Q1（上限は本体 16 GiB、宛先名 64 KiB）と Q2（送信の時間切れ 60 秒）は決まった。#34（再生中は同じ長さの差し替えだけ受ける）は、`work/err-uhd` を載せ直してから、そのブランチに積む（#34 のコメント）。その後の候補は #21（受信の命令の値の検査。巨大な alignSize の上限を含む）、#22。
 
 その後に立てた issue：#31（不備のある設定に場所の分かるエラーを出す。#26 の 2〜4 を含む）、#32（msgqueue の `TaskImpl` の危うさ。今の使い方では起きない）、#33・#34（Replay 送信と LoopDRAM の、チャネル長の範囲外と、再生中の差し替え）。
 

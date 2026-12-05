@@ -8,6 +8,7 @@ import std.exception;
 import std.conv;
 
 import device;
+import errlog;
 import utils;
 import types;
 
@@ -115,6 +116,7 @@ class UHDLoopTransmitterFromDRAM : IDevice
         {
             _name = name;
             _dev = dev;
+            _streamerName = format!"%s:TX:%d"(name, index);
             _streamer = getTxStreamer(name.toStringz(), cast()_dev.handler, index);
         }
 
@@ -140,6 +142,12 @@ class UHDLoopTransmitterFromDRAM : IDevice
         void setLoopTransmitSignal(scope const Complex!float[][] signals, scope const(ubyte)[] q)
         {
             assert(q.length == 0, "additional arguments is not supported");
+
+            immutable bad = firstMismatchedChannel(signals);
+            if(bad != size_t.max) {
+                reportf(ErrType.TX_SIGNAL_REJECTED, _streamerName, "Replay TX signals must have the same length on all channels: channel 0 has %llu samples, channel %llu has %llu", cast(ulong) signals[0].length, cast(ulong) bad, cast(ulong) signals[bad].length);
+                return;
+            }
 
             // const(void*)[1] arr = [signals[0].ptr];
             const(void)*[32] arr;
@@ -176,6 +184,7 @@ class UHDLoopTransmitterFromDRAM : IDevice
 
       private:
         string _name;
+        string _streamerName;   // <デバイス>:TX:<番号>．エラーの記録の出どころ
         shared(UHDLoopTransmitterFromDRAM) _dev;
         TxStreamerHandler _streamer;
     }

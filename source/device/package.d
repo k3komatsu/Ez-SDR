@@ -148,6 +148,33 @@ mixin template LoopByBurst(C, size_t maxSlot = 32)
 }
 
 
+/// 全チャネルの長さが揃っていれば size_t.max，違えば長さがチャネル0と違う最初のチャネルの番号（0本と1本は揃っているとする）
+size_t firstMismatchedChannel(C)(scope const C[][] signals) @nogc nothrow pure
+{
+    foreach(i; 1 .. signals.length)
+        if(signals[i].length != signals[0].length) return i;
+    return size_t.max;
+}
+
+
+unittest
+{
+    int[8] buf;
+    const(int)[][3] s;
+    assert(firstMismatchedChannel(s[0 .. 0]) == size_t.max);
+    s[0] = buf[0 .. 4];
+    assert(firstMismatchedChannel(s[0 .. 1]) == size_t.max);
+    s[1] = buf[0 .. 4]; s[2] = buf[0 .. 4];
+    assert(firstMismatchedChannel(s[]) == size_t.max);
+    s[1] = buf[0 .. 2];
+    assert(firstMismatchedChannel(s[0 .. 2]) == 1);
+    s[1] = buf[0 .. 8];
+    assert(firstMismatchedChannel(s[0 .. 2]) == 1);
+    s[1] = buf[0 .. 4]; s[2] = buf[0 .. 6];
+    assert(firstMismatchedChannel(s[]) == 2);
+}
+
+
 unittest
 {
     // LoopByBurst：信号なし，差し替え，チャネルごとの周回

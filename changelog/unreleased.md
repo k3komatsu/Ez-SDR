@@ -12,6 +12,7 @@
 * v2・v1形式の設定JSONを，起動時にv3の設定へ自動で変換するようにした（#26）．あわせて`SimpleClient.sync()`が全デバイスの時刻合わせを待ってから戻るようにした（#29）
 * Pythonクライアントの`typeConvert`が，整数型（`complex_int8`，`complex_int16`）への変換で，値が範囲を超えると回り込んだり切り捨てで1ずれたりしていたのを，丸めと飽和に直した．NaN・infは`ValueError`，int8とint16の間はスケール付きにした（#23）
 * `CyclicRX`の`changeAlignSize`で，0を指定すると受信要求が終わらなくなる不具合と，受信中に変えると範囲外の読み出しやNaNが出る不具合を修正（#20）
+* `UHD_RFNoC`のReplay送信と`USRP_TX_LoopDRAM`で，チャネルによって長さの違う信号を設定すると，短いチャネルでホストのメモリーの範囲外を読んでいた不具合を修正．今は断る（#33）
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
 
 ## Replayブロックを使った受信（#9）
@@ -33,6 +34,12 @@
 * 例外がC++の入口を越えてサーバが落ちる不具合を直しました（#14）．
 * `"default"`のストリーマで，`"srvfmt"`がfc32以外のときにUHDとD側でサンプルの形式が食い違っていたのを直しました（#13）．Replayのストリーマは，`"srvfmt"`はfc32，`"devfmt"`はsc16に限ります（それ以外は起動時に断られます）．
 * 受信の停止時の捨て読みが，2チャネル以上でバッファの外へ書いていたのを直しました．
+
+## Replay送信とLoopDRAMで長さの違う信号を断る（#33）
+
+`UHD_RFNoC`のReplay（`"tx-streamers"`の`"replay"`）と`USRP_TX_LoopDRAM`は，信号をチャネル0の長さで全チャネル分送っていました．チャネルによって長さが違うと，短いチャネルではホストのメモリーの範囲外を読み，長いチャネルでは先頭だけが送られていました．
+今は，全チャネルの長さが揃っていない信号は，そのストリーマへの設定が断られます．デバイス（C++）には渡さないので，前の信号が残り，再生中なら再生は続きます．断ったことは`TX_SIGNAL_REJECTED`（出どころはストリーマー名，メッセージは`Replay TX signals must have the same length on all channels: channel 0 has N samples, channel k has M`）として記録されます．
+`MultiUSRP`，`UHD_RFNoC`の`"default"`，`HackRF`は，これまでどおりチャネルごとに長さが違ってかまいません．
 
 ## MultiUSRPの複数台の設定（#18）
 
