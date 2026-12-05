@@ -104,6 +104,7 @@ mixin template LoopByBurst(C, size_t maxSlot = 32)
 
             _loopSignals[i] = _alloc.makeArray!C(signals[i].length);
             _loopSignals[i][] = signals[i][];
+            _doneSamples[i] = 0;    // 差し替えた信号は先頭から送る（古い位置は新しい長さを超えうる）
         }
     }
 
@@ -125,6 +126,9 @@ mixin template LoopByBurst(C, size_t maxSlot = 32)
     {
         immutable size_t numCh = this.numChannel();
 
+        // 信号が無い（長さ 0）と、下の剰余が 0 での割り算になる
+        foreach(i; 0 .. numCh) if(_loopSignals[i].length == 0) return;
+
         C[][maxSlot] txsignals;
         foreach(i; 0 .. numCh) {
             txsignals[i] = _loopSignals[i][_doneSamples[i] ..  $];
@@ -141,6 +145,70 @@ mixin template LoopByBurst(C, size_t maxSlot = 32)
   private:
     C[][maxSlot] _loopSignals;
     size_t[maxSlot] _doneSamples;
+}
+
+
+unittest
+{
+    // LoopByBurst：信号なし，差し替え，チャネルごとの周回
+    static class Tx
+    {
+        mixin LoopByBurst!(int);
+        size_t numTxStream;
+        size_t[2] firstLen, nextDone;   // 直近の burstTransmit が受け取った長さ
+        int[2] firstVal;
+        size_t calls;
+        size_t[2] sendN;                // 「送った」ことにする数
+
+        size_t numChannel() const @nogc { return numTxStream; }
+        void beginBurstTransmit(scope const(ubyte)[] o) @nogc {}
+        void endBurstTransmit(scope const(ubyte)[] o) @nogc {}
+        void burstTransmit(scope int[][] sigs, scope const(ubyte)[] o, scope size_t[] dones) @nogc
+        {
+            ++calls;
+            foreach(i, s; sigs) {
+                firstLen[i] = s.length;
+                firstVal[i] = s[0];
+                dones[i] = sendN[i] < s.length ? sendN[i] : s.length;
+            }
+        }
+    }
+
+    auto t = new Tx;
+    t.numTxStream = 1;
+    t.startLoopTransmit(null);
+    t.performLoopTransmit(null);        // 信号なし：落ちず，送らない
+    assert(t.calls == 0);
+
+    t.sendN[0] = 5;
+    t.setLoopTransmitSignal([[0, 1, 2, 3, 4, 5, 6, 7]], null);
+    t.performLoopTransmit(null);
+    assert(t.calls == 1 && t.firstLen[0] == 8);
+    t.setLoopTransmitSignal([[10, 11, 12]], null);      // 位置 5 は新しい長さ 3 を超える
+    t.performLoopTransmit(null);
+    assert(t.firstLen[0] == 3 && t.firstVal[0] == 10);
+
+    // 同じ長さへの差し替えでも，周回の途中（位置 2）から先頭へ戻る
+    t.sendN[0] = 2;
+    t.setLoopTransmitSignal([[20, 21, 22]], null);
+    t.performLoopTransmit(null);
+    assert(t.firstLen[0] == 3 && t.firstVal[0] == 20);   // 位置 2 まで送った
+    t.setLoopTransmitSignal([[30, 31, 32]], null);
+    t.performLoopTransmit(null);
+    assert(t.firstLen[0] == 3 && t.firstVal[0] == 30);
+
+    // 2 チャネルで長さが違う：チャネルごとの余りで周回する（最初の周回をまたいで確かめる）
+    auto u = new Tx;
+    u.numTxStream = 2;
+    u.sendN = [2, 2];
+    u.startLoopTransmit(null);
+    u.setLoopTransmitSignal([[0, 1, 2], [0, 1, 2, 3]], null);
+    // 送る前の残り長さ：2 本とも 2 サンプルずつ進み，チャネルごとに自分の長さで戻る
+    size_t[2][4] expect = [[3, 4], [1, 2], [3, 4], [1, 2]];
+    foreach(k; 0 .. 4) {
+        u.performLoopTransmit(null);
+        assert(u.firstLen[0] == expect[k][0] && u.firstLen[1] == expect[k][1]);
+    }
 }
 
 

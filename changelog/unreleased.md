@@ -8,6 +8,7 @@
 * `UHD_RFNoC`に，ReplayブロックのDRAMに録ってから読み出す受信（`"rx-streamers"`の`"replay"`）を追加（#9）
 * `UHD_RFNoC`の送信Replayと設定の入口で，黙って失敗する・サーバが落ちる不具合を修正（#10〜#14）
 * `MultiUSRP`で，`"clockref"`，`"timeref"`，`"tx-subdev"`，`"rx-subdev"`が2台目以降のUSRPに効かなかった不具合を修正（#18）
+* ループ送信で，信号を設定する前の開始と長さ0の信号によるサーバの停止，送信中の差し替えでの範囲外の読み出しを修正（#19）
 * v2・v1形式の設定JSONを，起動時にv3の設定へ自動で変換するようにした（#26）．あわせて`SimpleClient.sync()`が全デバイスの時刻合わせを待ってから戻るようにした（#29）
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
 
@@ -82,6 +83,15 @@ client.fetchErrors()                                   # 記録を読む
 `wait_set_time_unknown_pps`を全デバイスへの`setParam`で送り，その直後にエラー問い合わせの往復を1回入れます．サーバは同じ接続の命令を順に処理するので，その応答が返った時点で全デバイスの待ちが終わっています．
 `errors="ignore"`のときと古いサーバでは，従来どおり`USRP0`への`getParam`で待ちます（変換が出す設定には必ず`USRP0`があります）．
 デバイスが複数のサーバでも動きます．
+
+## ループ送信の信号の設定と開始（#19）
+
+* 一度も信号を設定していないコントローラに送信開始を送ると，`LoopByBurst`のデバイス（`MultiUSRP`，`UHD_RFNoC`の`"default"`，`HackRF`）が0での割り算で落ちていました．今は開始せずに断り，`TX_SIGNAL_REJECTED`（`no transmit signal has been set; not starting`）を記録します．あとで信号を設定して開始すれば始まります．
+* 長さ0の信号を含む設定命令は，命令全体を断り，前の信号を残します（`TX_SIGNAL_REJECTED`，`signal of length 0`）．以前は，`UHD_RFNoC`のReplayと`USRP_TX_LoopDRAM`では長さ0の信号が前の信号を無効にしていました．
+* 送信中に短い信号へ差し替えると，古い位置が新しい長さを超えて範囲外を読んでいました．`MultiUSRP`，`UHD_RFNoC`の`"default"`，`HackRF`では，差し替えた信号は必ず先頭から送ります．`UHD_RFNoC`のReplayと`USRP_TX_LoopDRAM`の再生中の差し替えは対象外で，#34で扱います．
+* 検査するのは使う本数（チャネル数の合計）の分だけで，余分に送られた信号は今までどおり捨てます．
+* `SimpleClient.sync()`は全ての送信コントローラに開始を送るので，信号を設定していない送信コントローラがあると，その記録が入ります．既定の`errors="warn"`では，同じクライアントで出どころ・種類・文面が同じ警告は1回だけ出ます．`errors="raise"`では，その都度例外になります．
+* 実機では未確認です．
 
 ## ブランチ`work/err-uhd`（未取り込み．実機で未確認）
 

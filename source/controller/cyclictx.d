@@ -95,6 +95,7 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
 
   private:
     bool isStreaming = false;
+    bool hasSignal = false;     // 一度でも信号が設定されたか
     UniqueArray!(ubyte) _addinfoOnNextResume;
     UniqueArray!(ubyte) _addinfoOnNextPause;
 }
@@ -195,14 +196,21 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
             {
                 auto probe = reader;
                 size_t got = 0;
+                bool hasEmpty = false;
                 while(got < totStream && probe.canRead!size_t) {
                     immutable n = probe.read!size_t;
                     if(!probe.canReadArray!C(n)) break;
                     probe.readArray!C(n);
+                    if(n == 0) hasEmpty = true;
                     ++got;
                 }
                 if(got < totStream) {
                     reportf(ErrType.TX_SIGNAL_REJECTED, name, "expected %llu signals, got %llu", cast(ulong) totStream, cast(ulong) got);
+                    break;
+                }
+                // 長さ 0 の信号は，ループ送信の周回の剰余が 0 での割り算になる．命令全体を断り，前の信号を残す
+                if(hasEmpty) {
+                    report(ErrType.TX_SIGNAL_REJECTED, name, "signal of length 0");
                     break;
                 }
             }
@@ -217,6 +225,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                         e.setLoopTransmitSignal(buf.array[idx .. idx + e.numChannel], query.array);
                         idx += e.numChannel;
                     }
+                    thread.hasSignal = true;
                 }, move(buffer), move(query))) this.reportQueueFull();
             } else {
                 foreach(size_t i, this.ThreadType t; this.threadList) {
@@ -230,6 +239,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
 
                     if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf) {
                         thread.streamers[0].setLoopTransmitSignal(buf.array, null);
+                        thread.hasSignal = true;
                     }, move(buffer))) this.reportQueueFull();
                 }
             }
@@ -238,6 +248,10 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
         case 0b00010001:     // ループ送信の開始
             foreach(ThreadType t; this.threadList)
                 if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
+                    if(!thread.isStreaming && !thread.hasSignal) {
+                        report(ErrType.TX_SIGNAL_REJECTED, thread.sourceName, "no transmit signal has been set; not starting");
+                        return;
+                    }
                     if(!thread.isStreaming) {
                         foreach(thread.StreamerType e; thread.streamers) e.startLoopTransmit(query.array);
                         thread.isStreaming = true;
@@ -404,6 +418,74 @@ unittest
 
         rejects(ctrl, "TestTXController", devs, 6);
         rejects(single, "TestTX1T", devs1, 3);
+
+        // 長さ 0 の信号を含む設定，設定の前の開始
+        void emptyAndNoSignal(bool singleThread, string nm, size_t nthreads, size_t nsig) {
+            auto c = new CyclicTXController!C();
+            // タスクがすべて終わるまで待つ（固定の待ちは負荷で揺れる）
+            void settle() {
+                immutable deadline = MonoTime.currTime + 10.seconds;
+                bool done;
+                do {
+                    done = true;
+                    foreach(k; 0 .. c.threadList.length)
+                        if(c.threadList[k].tasksDone != c.threadList[k].tasksPushed) done = false;
+                    if(!done) Thread.sleep(100.usecs);
+                } while(!done && MonoTime.currTime < deadline);
+                assert(done);
+            }
+            TestTransmitter[] ds = [new TestTransmitter(2), new TestTransmitter(1)];
+            c.setup(nm, ds.map!(a => cast(IStreamer) a).array(), singleThread ? ["singleThread": JSONValue(true)] : null);
+            c.spawnDeviceThreads();
+            scope(exit) c.killDeviceThreads();
+
+            ubyte[] msg(size_t emptyIdx) {
+                ubyte[] m = subargsLengthBinary ~ [cast(ubyte)0b0010000];
+                foreach(k; 0 .. nsig) {
+                    C[] sig = k == emptyIdx ? [] : [C(k, k)];
+                    size_t[] len = [sig.length];
+                    m ~= cast(ubyte[])len;
+                    m ~= cast(ubyte[])sig;
+                }
+                return m;
+            }
+            ubyte[] startMsg = subargsLengthBinary ~ [cast(ubyte)0b00010001];
+
+            errlog.resetForTest();
+            c.processMessage(msg(1), (scope const(ubyte)[] buf){});
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "signal of length 0") == 1);
+            settle();
+            assert(pushed(c) == 0);
+            foreach(d; ds) assert(atomicLoad(d.cntSet) == 0);
+
+            // 信号が無いままの開始は断る
+            errlog.resetForTest();
+            c.processMessage(startMsg, (scope const(ubyte)[] buf){});
+            settle();
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "no transmit signal has been set; not starting") == nthreads);
+            foreach(d; ds) { assert(d.state == "init"); assert(d.cntPerf == 0); }
+
+            // その後，設定して開始すれば始まる
+            c.processMessage(msg(size_t.max), (scope const(ubyte)[] buf){});
+            c.processMessage(startMsg, (scope const(ubyte)[] buf){});
+            settle();
+            foreach(d; ds) assert(d.state == "start");
+
+            // 正常な設定のあとに長さ 0 を含む設定を送ると，断られ，前の信号が残る
+            auto setBefore = ds.map!(d => atomicLoad(d.cntSet)).array;
+            errlog.resetForTest();
+            c.processMessage(msg(2), (scope const(ubyte)[] buf){});
+            settle();
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "signal of length 0") == 1);
+            assert(ds.map!(d => atomicLoad(d.cntSet)).array == setBefore);
+            size_t cnt;
+            foreach(d; ds) foreach(ch; 0 .. d.numChannel) {
+                assert(d._buffer.array[ch].length == 1 && d._buffer.array[ch][0] == C(cnt, cnt));
+                ++cnt;
+            }
+        }
+        emptyAndNoSignal(false, "TestTXNoSig", 2, 3);
+        emptyAndNoSignal(true, "TestTXNoSig1T", 1, 3);
     }
 
     // 信号の設定
