@@ -50,6 +50,16 @@ enum TaskKind
 }
 
 
+/// 型を消した値・条件・関数の組を、固定長の領域（収まらなければ malloc）に置くタスク．
+///
+/// 制限：
+/// $(UL
+///   $(LI 中身は GC から見えない場所に置かれることがある．収まらない中身は malloc の領域に、
+///        LockQueue に積んだタスクは malloc のバッファの中に置かれる．LockFreeSPSCQueue のバッファは GC のヒープにある．)
+///   $(LI GC のメモリーへの参照（クラス、配列、ポインタ）を積むときは、その相手をほかの場所から生かしておくこと．
+///        タスクの中の参照だけでは GC に生きていると見なされず、回収されることがある．)
+///   $(LI 閉包を持つ delegate も同じ扱いで、閉包のフレームを別に生かしておくこと．)
+/// )
 struct TaskImpl(PtrType = void*, TaskType = bool function(PtrType, TaskKind) @nogc, size_t fieldSize = 64 - (void*).sizeof*2)
 {
     import std.experimental.allocator.mallocator;
@@ -84,13 +94,12 @@ struct TaskImpl(PtrType = void*, TaskType = bool function(PtrType, TaskKind) @no
     if(is(PtrType == void*) || (isShareable!Value && isShareable!Pred && isShareable!Callable))
     {
         static struct Payload {
-          align(1):
             Value v;
             Pred ready;
             Callable fn;
         }
         static assert(is(PtrType == void*) || isShareable!Payload);
-        enum bool placedOnField = Payload.sizeof <= fieldSize;
+        enum bool placedOnField = Payload.sizeof <= fieldSize && Payload.alignof <= (void*).alignof;
 
 
         static bool taskImpl(PtrType ptr, TaskKind type) {
@@ -115,9 +124,10 @@ struct TaskImpl(PtrType = void*, TaskType = bool function(PtrType, TaskKind) @no
         static if(placedOnField) {
             TaskImpl dst;
             Payload* ptr = cast(Payload*)dst._dummy.ptr;
-            move(v, ptr.v);
-            move(ready, ptr.ready);
-            move(fn, ptr.fn);
+            // 書き込み先は未構築の _dummy なので、move ではなく moveEmplace（古い値のデストラクタを呼ばない）
+            moveEmplace(v, ptr.v);
+            moveEmplace(ready, ptr.ready);
+            moveEmplace(fn, ptr.fn);
             dst._ptr = cast(PtrType)ON_FIELD_TAG;
             dst._task = &taskImpl;
 
@@ -130,6 +140,7 @@ struct TaskImpl(PtrType = void*, TaskType = bool function(PtrType, TaskKind) @no
                 alloc.dispose(payload);
             }
 
+            static assert(Payload.alignof <= Mallocator.alignment, "Payload の境界が Mallocator.alignment を超えている");
             Payload* ptr = alloc.make!Payload();
             move(v, ptr.v);
             move(ready, ptr.ready);
@@ -196,7 +207,11 @@ struct TaskImpl(PtrType = void*, TaskType = bool function(PtrType, TaskKind) @no
 }
 
 alias Task = TaskImpl!(void*);
+static assert(Task._dummy.offsetof % (void*).alignof == 0);
+static assert(Task.sizeof == 64);
 alias SharedNoGCTask = TaskImpl!(shared(void)*, bool function(shared(void)*, TaskKind) @nogc);
+static assert(SharedNoGCTask._dummy.offsetof % (void*).alignof == 0);
+static assert(SharedNoGCTask.sizeof == 64);
 
 unittest
 {
@@ -214,6 +229,65 @@ unittest
 
     static assert(!isShareable!Task);
     static assert(isShareable!SharedNoGCTask);
+}
+
+
+// 未構築の書き込み先を破棄しない（move だと全部 0 の値のデストラクタが走って落ちる）
+unittest
+{
+    static struct Guard
+    {
+        int magic = 42;
+        @disable this(this);
+        ~this() @nogc { assert(magic == 42); }
+    }
+
+    static int ran;
+    Task task = Task.make(Guard(), function bool(ref Guard g) { return true; }, function(ref Guard g) { ++ran; });
+    assert(task.isReady());
+    task.run();
+    assert(ran == 1);
+}
+
+// Payload の各メンバーが自分の境界に置かれる（大きさが 8 の倍数でない並びで、実際の番地を測る）
+unittest
+{
+    static struct Fn
+    {
+        void* pad;
+        static size_t thisAddr, vAddr;
+        void opCall(ref ubyte v) @nogc { thisAddr = cast(size_t)&this; vAddr = cast(size_t)&v; }
+    }
+
+    Task task = Task.make(ubyte(1), lwfp!((ref ubyte _) => true), Fn.init);
+    assert(cast(size_t)task._ptr == Task.ON_FIELD_TAG);
+    task.run();
+    assert(Fn.thisAddr % Fn.alignof == 0);
+    assert(Fn.vAddr % ubyte.alignof == 0);
+    assert(Fn.thisAddr % (void*).alignof == 0);
+}
+
+// 8 バイトより大きい境界は Mallocator の枝に回る（Mallocator.alignment（通常 16）を超える境界は static assert で拒む）
+unittest
+{
+    static struct Wide
+    {
+        align(16) ubyte[16] x;
+        @disable this(this);
+        ~this() @nogc { ++disposed; }
+        static int disposed;
+    }
+
+    static size_t addr;
+    int disposedBefore;
+    {
+        Task task = Task.make(Wide(), function bool(ref Wide w) { return true; }, function(ref Wide w) { addr = cast(size_t)&w; });
+        assert(cast(size_t)task._ptr != Task.ON_FIELD_TAG);
+        task.run();
+        assert(addr % 16 == 0);
+        disposedBefore = Wide.disposed;
+    }
+    assert(Wide.disposed == disposedBefore + 1);
 }
 
 
