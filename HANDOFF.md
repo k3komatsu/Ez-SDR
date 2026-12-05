@@ -66,9 +66,9 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 方針は Q1〜Q8 まで決まっている（#15 の本文とコメント）。設計の段階 1〜4c を、AGENTS.md §9 の流れで順に実装する。
 
-1. 記録簿（`source/errlog.d`、`cpp/errlog.hpp`）。挙動は変えない
-2. 問い合わせのコマンド、接続時の版数（`"3.0.11+err1"`）、デバイススレッドの処理を待つ処理。並行性に関わるので、レビューは Sol
-3. Python クライアント（`errors="warn"` が既定。接続を切られたら `ConnectionError`）
+1. 記録簿（`source/errlog.d`、`cpp/errlog.hpp`）。挙動は変えない。**済み**（a6be6d0）
+2. 問い合わせのコマンド、接続時の版数（`"3.0.11+err1"`）、デバイススレッドの処理を待つ処理。**済み**（Sol のレビューを 5 回通した。TCP の仕様は `docs/v3.md` の「エラーの通知（TCPの仕様）」）
+3. **次はここ。** Python クライアント（`errors="warn"` が既定。接続を切られたら `ConnectionError`）
 4. コントローラとディスパッチャ、UHD_RFNoC、MultiUSRP での記録
 
 後に回すもの：HackRF と USRP_TX_LoopDRAM（段階 4d）、`default` 送信の underflow（段階 5）、受信が流れてこないときの待ち方（#16）。

@@ -384,7 +384,8 @@ struct SharedTaskList(Flag!"locked" locked = Yes.locked)
     bool empty() shared const @nogc { return _list.empty; }
 
 
-    void push(Callable, T...)(Callable func, T args) shared
+    /// 積めたら true．固定長のキュー（No.locked）は満杯だと false．既存の呼び出し側は戻り値を無視してよい
+    bool push(Callable, T...)(Callable func, T args) shared
     if(isShareable!Callable && allSatisfy!(isShareable, T))
     {
         static struct Packed { Callable func; T args; }
@@ -396,7 +397,7 @@ struct SharedTaskList(Flag!"locked" locked = Yes.locked)
         static foreach(i, E; T)
             move(args[i], value.args[i]);
 
-        _list.push(SharedNoGCTask.make(move(value), lwfp!readyImpl, lwfp!runImpl));
+        return _list.push(SharedNoGCTask.make(move(value), lwfp!readyImpl, lwfp!runImpl));
     }
 
 

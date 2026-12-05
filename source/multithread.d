@@ -159,7 +159,8 @@ if(isShareable!T)
     }
 
 
-    synchronized void push(T result)
+    /// 常に true（足りなければ広げる）．SPSC キューと戻り値の形を揃えている
+    synchronized bool push(T result)
     {
         if(_rpos == (_wpos + 1) % _data.length) {
             immutable oldlen = _data.length;
@@ -175,6 +176,7 @@ if(isShareable!T)
 
         move(result, cast()_data.array[_wpos]);
         _wpos = (_wpos + 1) % _data.length;
+        return true;
     }
 
   private:

@@ -20,6 +20,8 @@ import dispatcher;
 
 
 immutable string ifaceVersion = "3.0.11";
+/// エラー記録簿の問い合わせに対応することを示す版数．受け付けたら 'S' を 1 バイト返す（#15）．
+immutable string ifaceVersionErr1 = ifaceVersion ~ "+err1";
 
 
 class RestartWithConfigData : Exception
@@ -254,11 +256,13 @@ void eventIOLoop(C, Alloc)(
                         {
                             size_t len = rawReadValue!ushort(client).enforceProtocol!"!a.isNull && a.get > 0"( "Failed to read client version length").get;
                             string clientVersion = rawReadString(client, len).enforceProtocol!"!a.isNull"("Failed to read client version").get;
-                            if(clientVersion != ifaceVersion) {
+                            if(clientVersion != ifaceVersion && clientVersion != ifaceVersionErr1) {
                                 throw new ProtocolError("Client interface version mismatch: expected " ~ ifaceVersion ~ ", got " ~ clientVersion);
                             } else {
                                 dbg.writefln("Client interface version: %s", clientVersion);
                             }
+                            if(clientVersion == ifaceVersionErr1)
+                                client.rawWriteValue!ubyte('S');
                         }
 
                         console.writeln("Client connected. Waiting for message...");
@@ -371,6 +375,282 @@ unittest
     Thread.sleep(1.seconds);
     atomicStore(stop_signal_called, true);
     t.join();
+}
+
+
+version(unittest)
+{
+    import errlog;
+    import core.time : MonoTime;
+    import device : IStreamer;
+
+    class ErrTestController : ControllerImpl!IControllerThread
+    {
+        ubyte[] copiedMessage;
+        shared bool got;    // copiedMessage を書き終えたら立てる（読む側は got を見てから読む）
+        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) writer)
+        {
+            copiedMessage = msgbuf.dup;
+            atomicStore(got, true);
+        }
+        override void spawnDeviceThreads() {}
+    }
+
+    class ErrTestThread : ControllerThreadImpl!IStreamer
+    {
+        override void onInit() @nogc {}
+        override void onRunTick() @nogc { Thread.yield(); }
+        override void onStart() @nogc {}
+        override void onFinish() @nogc {}
+        override void onPause() @nogc {}
+        override void onResume() @nogc {}
+    }
+
+    // デバイススレッドを一本持つコントローラ
+    class ErrThreadController : ControllerImpl!ErrTestThread
+    {
+        size_t numThreads = 1;
+        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) writer) {}
+        override void spawnDeviceThreads()
+        {
+            foreach(i; 0 .. numThreads) {
+                auto t = new ErrTestThread();
+                this.registerThread(t);
+                t.start(true);
+            }
+        }
+    }
+
+    // サーバを起動して，接続したクライアントを返す．version を送るところまで行う
+    struct ErrTestServer
+    {
+        shared bool stop;
+        Thread th;
+        TcpSocket client;
+        ErrTestController ctrl;
+        ErrThreadController thrCtrl, thr2Ctrl;   // スレッド 1 本／2 本
+
+        void start(ushort port, string version_)
+        {
+            ctrl = new ErrTestController();
+            thrCtrl = new ErrThreadController();
+            thrCtrl.spawnDeviceThreads();
+            thr2Ctrl = new ErrThreadController();
+            thr2Ctrl.numThreads = 2;
+            thr2Ctrl.spawnDeviceThreads();
+            th = new Thread({
+                auto dispatcher = new MessageDispatcher(null, ["TEST": cast(IController) ctrl, "THR": cast(IController) thrCtrl, "THR2": cast(IController) thr2Ctrl]);
+                eventIOLoop!(Complex!float)(stop, port, theAllocator, dispatcher);
+            }).start();
+            Thread.sleep(500.msecs);
+            client = new TcpSocket(AddressFamily.INET);
+            client.connect(new InternetAddress("127.0.0.1", port));
+            client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 3.seconds);
+            client.rawWriteValue!ushort(cast(ushort)version_.length);
+            client.rawWriteBuffer(cast(const(ubyte)[])version_);
+        }
+
+        void stopAndJoin()
+        {
+            client.close();
+            atomicStore(stop, true);
+            th.join();
+            thrCtrl.killDeviceThreads(2.seconds);
+            thr2Ctrl.killDeviceThreads(2.seconds);
+        }
+
+        void send(string tag, const(ubyte)[] msg)
+        {
+            client.rawWriteValue!ushort(cast(ushort)tag.length);
+            client.rawWriteBuffer(cast(const(ubyte)[])tag);
+            client.rawWriteValue!ulong(msg.length);
+            client.rawWriteBuffer(msg);
+        }
+
+        // 応答の本体（先頭のバイト数は除く）を返す
+        ubyte[] query(ulong since, uint limitMs, string ctrlName)
+        {
+            ubyte[] m = [cast(ubyte)5];
+            m ~= (cast(ubyte*)&since)[0 .. 8];
+            m ~= (cast(ubyte*)&limitMs)[0 .. 4];
+            ulong l = ctrlName.length;
+            m ~= (cast(ubyte*)&l)[0 .. 8];
+            m ~= cast(const(ubyte)[])ctrlName;
+            send("@server", m);
+            auto n = client.rawReadValue!ulong().get;
+            auto body_ = new ubyte[cast(size_t)n];
+            assert(client.rawReadBuffer(body_) == n);
+            return body_;
+        }
+    }
+}
+
+unittest // 版数 "3.0.11" は何も返さない．既存の命令は届く
+{
+    ErrTestServer srv;
+    srv.start(8081, ifaceVersion);
+    scope(exit) srv.stopAndJoin();
+
+    ubyte[] testMsg = [1, 2, 3];
+    srv.send("TEST", testMsg);
+    foreach(i; 0 .. 200) {
+        if(atomicLoad(srv.ctrl.got)) break;
+        Thread.sleep(10.msecs);
+    }
+    assert(atomicLoad(srv.ctrl.got));
+    assert(srv.ctrl.copiedMessage == testMsg);
+
+    srv.client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 300.msecs);
+    ubyte[1] b;
+    assert(srv.client.receive(b[]) == Socket.ERROR);    // 時間切れ．何も届いていない
+}
+
+unittest // 版数 "3.0.11+err1" は 'S' を 1 バイトだけ返す
+{
+    ErrTestServer srv;
+    srv.start(8082, ifaceVersionErr1);
+    scope(exit) srv.stopAndJoin();
+
+    ubyte[1] b;
+    assert(srv.client.receive(b[]) == 1 && b[0] == 'S');
+    srv.client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 300.msecs);
+    assert(srv.client.receive(b[]) == Socket.ERROR);
+}
+
+unittest // 問い合わせ: 応答の形，since，未知のコントローラ
+{
+    ErrTestServer srv;
+    srv.start(8083, ifaceVersionErr1);
+    scope(exit) srv.stopAndJoin();
+    ubyte[1] s;
+    assert(srv.client.receive(s[]) == 1 && s[0] == 'S');
+
+    errlog.resetForTest();
+    errlog.report(ErrType.RX_OVERFLOW, "rx0", "overflow");
+    errlog.report(ErrType.TX_UNDERFLOW, "tx0", "under");
+    errlog.report(ErrType.RX_OVERFLOW, "rx0", "again");   // まとめられる
+
+    auto body_ = srv.query(0, 0, "");
+    auto r = BinaryReader(body_);
+    assert(r.read!ulong == 2);      // latest
+    assert(r.read!uint == 0);       // flags
+    assert(r.read!uint == 2);       // 件数
+    assert(r.read!ulong == 1);      // seq
+    immutable first = r.read!ulong;
+    immutable last = r.read!ulong;
+    assert(first > 1_600_000_000_000_000UL && last >= first);
+    assert(r.read!uint == ErrType.RX_OVERFLOW);
+    assert(r.read!uint == 2);       // count
+    assert(r.read!ushort == 3 && r.readArray!char(3) == "rx0");
+    assert(r.read!ushort == 8 && r.readArray!char(8) == "overflow");
+    assert(r.read!ulong == 2);
+    r.read!ulong; r.read!ulong;
+    assert(r.read!uint == ErrType.TX_UNDERFLOW);
+    assert(r.read!uint == 1);
+    assert(r.read!ushort == 3 && r.readArray!char(3) == "tx0");
+    assert(r.read!ushort == 5 && r.readArray!char(5) == "under");
+    assert(r.length == 0);
+
+    // since = latest: 0 件
+    body_ = srv.query(2, 0, "");
+    r = BinaryReader(body_);
+    assert(r.read!ulong == 2 && r.read!uint == 0 && r.read!uint == 0 && r.length == 0);
+
+    // 未知のコントローラ: bit2．待たない
+    body_ = srv.query(2, 5000, "NOSUCH");
+    r = BinaryReader(body_);
+    assert(r.read!ulong == 2 && r.read!uint == 4);
+
+    // 既知のコントローラ（スレッド 0 本）: 待たずに戻る
+    body_ = srv.query(2, 5000, "TEST");
+    r = BinaryReader(body_);
+    assert(r.read!ulong == 2 && r.read!uint == 0);
+
+    // スレッドを持つコントローラ：一時停止中は上限で戻って bit0．再開すれば bit0 なし（上限を大きくした問い合わせが，再開後の完了を待つ）
+    {
+        srv.thrCtrl.pauseDeviceThreads();
+        scope(exit) srv.thrCtrl.resumeDeviceThreads();   // 失敗しても止めたままにしない
+        auto t0 = MonoTime.currTime;
+        body_ = srv.query(2, 100, "THR");
+        r = BinaryReader(body_);
+        assert(r.read!ulong == 2 && r.read!uint == 1);
+        assert(MonoTime.currTime - t0 >= 100.msecs);
+        srv.thrCtrl.resumeDeviceThreads();
+        body_ = srv.query(2, 5000, "THR");
+        r = BinaryReader(body_);
+        assert(r.read!ulong == 2 && r.read!uint == 0);
+    }
+
+    // 2 本のうち 2 本目だけ止める：最初のスレッドしか待たない実装だと bit0 が立たない
+    {
+        srv.thr2Ctrl.threadList[1].pause();
+        scope(exit) srv.thr2Ctrl.threadList[1].resume();
+        body_ = srv.query(2, 100, "THR2");
+        r = BinaryReader(body_);
+        assert(r.read!ulong == 2 && r.read!uint == 1);
+        srv.thr2Ctrl.threadList[1].resume();
+        body_ = srv.query(2, 5000, "THR2");
+        r = BinaryReader(body_);
+        assert(r.read!ulong == 2 && r.read!uint == 0);
+    }
+
+    // 実行中のデバイスタスクが終わりぎわに記録した分も，待った後の読み出しに入る（待つ→読む の順）
+    {
+        errlog.resetForTest();
+        srv.thrCtrl.threadList[0].invoke(function(ErrTestThread t) @nogc {
+            Thread.sleep(200.msecs);
+            errlog.report(ErrType.DEVICE_ERROR, "late", "reported at the end of a task");
+        });
+        body_ = srv.query(0, 5000, "THR");
+        r = BinaryReader(body_);
+        assert(r.read!ulong == 1 && r.read!uint == 0 && r.read!uint == 1);
+        assert(r.read!ulong == 1);
+        r.read!ulong; r.read!ulong;
+        assert(r.read!uint == ErrType.DEVICE_ERROR);
+    }
+
+    // 取りこぼし: bit1
+    errlog.resetForTest();
+    auto tmp = new ErrRecord[ringSize];
+    foreach(i; 0 .. 300) {
+        errlog.report(1, "a", "m");
+        ulong l; bool lost;
+        errlog.readSince(i, tmp[], l, lost);      // 読み済みにして，まとめられないようにする
+    }
+    body_ = srv.query(0, 0, "");
+    r = BinaryReader(body_);
+    assert(r.read!ulong == 300 && r.read!uint == 2 && r.read!uint == 256);
+}
+
+
+unittest // 最大長の出どころとメッセージで 256 件：respMax の見積りを通す
+{
+    ErrTestServer srv;
+    srv.start(8084, ifaceVersionErr1);
+    scope(exit) srv.stopAndJoin();
+    ubyte[1] sb;
+    assert(srv.client.receive(sb[]) == 1 && sb[0] == 'S');
+
+    errlog.resetForTest();
+    char[100] src = 'x';
+    char[300] msg = 'y';
+    foreach(i; 0 .. ringSize) {
+        src[98] = cast(char)('a' + i / 16);     // 64 バイトで切られた後は同じ．全体では違うのでまとめられない
+        src[99] = cast(char)('a' + i % 16);
+        errlog.report(1, src[], msg[]);
+    }
+    auto body_ = srv.query(0, 0, "");
+    enum perRecord = 32 + 2 + sourceMax + 2 + messageMax;
+    assert(body_.length == 16 + ringSize * perRecord);
+    auto r = BinaryReader(body_);
+    assert(r.read!ulong == ringSize && r.read!uint == 0 && r.read!uint == ringSize);
+    foreach(i; 0 .. ringSize) {
+        assert(r.read!ulong == i + 1);
+        r.read!ulong; r.read!ulong; r.read!uint; r.read!uint;
+        assert(r.read!ushort == sourceMax && r.readArray!char(sourceMax) == src[0 .. sourceMax]);
+        assert(r.read!ushort == messageMax && r.readArray!char(messageMax) == msg[0 .. messageMax]);
+    }
+    assert(r.length == 0);
 }
 
 

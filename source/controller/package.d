@@ -47,6 +47,10 @@ interface IController
     void pauseDeviceThreads();
     void resumeDeviceThreads();
 
+    /// 各デバイススレッドが，この呼び出しより前に積まれたタスクをすべて実行し終えるのを待つ．
+    /// limit に達したら待つのをやめて true を返す．一時停止中のスレッドがあれば limit まで待つ．
+    bool syncDeviceThreads(Duration limit);
+
     void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter);
 }
 
@@ -113,6 +117,10 @@ interface IControllerThread
 
     /// このスレッドの動作を再開する
     void resume() shared;
+
+    /// invoke で積めたタスクの数と，実行し終えたタスクの数（syncDeviceThreads が比べる）
+    ulong tasksPushed() shared @nogc;
+    ulong tasksDone() shared @nogc;
 }
 
 
@@ -245,14 +253,23 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     }
 
 
-    void invoke(this T, Callable, U...)(Callable fn, auto ref U args) shared @nogc
+    ulong tasksPushed() shared @nogc { return atomicLoad(_tasksPushed); }
+    ulong tasksDone() shared @nogc { return atomicLoad(_tasksDone); }
+
+
+    bool invoke(this T, Callable, U...)(Callable fn, auto ref U args) shared @nogc
     {
         static void impl(ref Callable fn, ref T this_, ref U args)
         {
-            fn(cast(Unqual!T) this_, args);
+            auto self = cast(Unqual!T) this_;
+            fn(self, args);
+            atomicOp!"+="((cast(ControllerThreadImpl) self)._tasksDone, 1);   // pause のタスクは fn の中で止まるので，再開まで進まない
         }
 
-        _taskList.push(&impl, move(fn), cast(T) this, forward!args);
+        // 積む側は TCP スレッドだけ．syncDeviceThreads はこの数を見て，それまでのタスクの完了を待つ
+        immutable pushed = _taskList.push(&impl, move(fn), cast(T) this, forward!args);
+        if(pushed) atomicOp!"+="(_tasksPushed, 1);
+        return pushed;
     }
 
 
@@ -263,6 +280,8 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     shared(SharedTaskList!(No.locked)) _taskList;
     StreamerType[] _streamers;
     shared State _state;
+    shared ulong _tasksPushed;
+    shared ulong _tasksDone;
 }
 
 
@@ -334,6 +353,33 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
 
     abstract
     void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter);
+
+
+    bool syncDeviceThreads(Duration limit)
+    {
+        immutable n = _threads.length;
+        if(n == 0) return false;
+
+        immutable deadline = MonoTime.currTime + limit;
+
+        // 前提：積む側は TCP スレッドだけで，この関数は TCP スレッドの中で呼ばれる．待っている間は
+        // 誰も積まないので tasksPushed は動かず，tasksDone == tasksPushed なら，この呼び出しより前のタスクはすべて終わっている．
+        // 不等号ではなく等号で比べるので，カウンタが一周しても正しい．割り当ては無い．
+        // 終了したスレッドに積まれたまま実行されないタスクがあれば，いつまでも等しくならず，上限で戻る
+        bool allDone()
+        {
+            foreach(t; _threads)
+                if(t.tasksDone != t.tasksPushed) return false;
+            return true;
+        }
+
+        while(!allDone()) {
+            // 期限の判定の直後に全部終わっていたら成功
+            if(MonoTime.currTime >= deadline) return !allDone();
+            Thread.sleep(500.usecs);
+        }
+        return false;
+    }
 
 
     void applyToDeviceSync(shared(IDevice) dev, scope void delegate() dg)
@@ -491,10 +537,75 @@ unittest
     Thread.sleep(1.msecs);
     assert(thread0.countCallSync == 11);
 
+    // syncDeviceThreads: 遅いタスクの完了を待つ／上限で戻る／一時停止中でも上限で戻る
+    {
+        assert(!ctrl.syncDeviceThreads(2.seconds));
+        thread0.invoke(function(TestThread t) @nogc { Thread.sleep(300.msecs); });
+        auto t0 = MonoTime.currTime;
+        assert(!ctrl.syncDeviceThreads(5.seconds));
+        assert(MonoTime.currTime - t0 >= 250.msecs);
+
+        thread0.invoke(function(TestThread t) @nogc { Thread.sleep(300.msecs); });
+        assert(ctrl.syncDeviceThreads(50.msecs));          // 時間切れ．遅いタスクはまだ実行中
+        assert(!ctrl.syncDeviceThreads(5.seconds));        // 次の同期は，その遅いタスクの完了を待って成功する
+
+        ctrl.pauseDeviceThreads();
+        {
+            scope(exit) ctrl.resumeDeviceThreads();
+            t0 = MonoTime.currTime;
+            assert(ctrl.syncDeviceThreads(100.msecs));
+            assert(MonoTime.currTime - t0 >= 100.msecs);
+            assert(MonoTime.currTime - t0 < 2.seconds);
+        }
+        assert(!ctrl.syncDeviceThreads(5.seconds));        // 再開すれば，止まっていた分も終わる
+
+        // 同期はキューを使わない：一時停止中に何度同期しても長さは変わらず，積める数は同期なしと同じ（cap 個）．
+        // 再開後は，積めた分がすべて実行される．
+        {
+            import msgqueue : SharedNoGCTask;
+            import core.atomic : atomicOp, atomicLoad;
+            enum cap = 4096 / SharedNoGCTask.sizeof;
+            shared size_t counter;
+            auto inc = function(TestThread t, shared(size_t)* c) @nogc { atomicOp!"+="(*c, 1); };
+
+            ctrl.pauseDeviceThreads();
+            scope(exit) ctrl.resumeDeviceThreads();    // 失敗しても止めたままにしない
+            while(thread0.state != IControllerThread.State.PAUSE) Thread.yield();
+            assert(thread0._taskList.length == 0);
+            foreach(i; 0 .. 3) assert(ctrl.syncDeviceThreads(10.msecs));
+            assert(thread0._taskList.length == 0);
+
+            size_t fitted = 0;
+            while(thread0.invoke(inc, &counter)) {
+                ++fitted;
+                if(fitted % 16 == 0) assert(ctrl.syncDeviceThreads(1.msecs));   // 積む途中の同期も枠を取らない
+                assert(fitted <= cap);
+            }
+            assert(fitted == cap);
+            assert(thread0._taskList.length == cap);
+            assert(ctrl.syncDeviceThreads(10.msecs));
+            assert(thread0._taskList.length == cap);
+            assert(!thread0.invoke(inc, &counter));
+
+            ctrl.resumeDeviceThreads();
+            assert(!ctrl.syncDeviceThreads(5.seconds));         // 積めた分がすべて実行された
+            assert(atomicLoad(counter) == cap);
+        }
+    }
+
     ctrl.killDeviceThreads();
     Thread.sleep(1.msecs);
     assert(ctrl.threadList[0].state == IControllerThread.State.FINISH);
     assert(ctrl.threadList[1].state == IControllerThread.State.FINISH);
+
+    // 終了したスレッドに積んだタスクは実行されない：同期は止まらず，上限で戻る（reached）
+    {
+        assert(thread0.invoke(function(TestThread t) @nogc {}));
+        auto t0 = MonoTime.currTime;
+        assert(ctrl.syncDeviceThreads(100.msecs));
+        assert(MonoTime.currTime - t0 >= 100.msecs);
+        assert(MonoTime.currTime - t0 < 2.seconds);
+    }
 }
 
 
