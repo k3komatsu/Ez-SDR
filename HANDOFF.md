@@ -78,7 +78,9 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 **2026-12-07 の実機試験はこの PC で行う。** 先に master のイメージで #9 の T1〜T6 を行い、その後 `work/err-uhd` の 5bf4862 から作ったイメージで E1〜E5 を行う。late command の予約し直し（bfef8e8、E2a〜E2g）は 12/7 には試さず、後の機会に試す。実機で確かめたら、`work/err-uhd` を master に載せ直して取り込み、worktree とブランチを消す。
 
-次：`default` 送信の underflow（段階 5）を `work/err-uhd` に実装する。12/7 のイメージは作ってある（`ezsdr-rxreplay:uhd4.11` が master、`ezsdr-err:uhd4.11` が 5bf4862。ラベル `ezsdr.commit`）。
+段階 5（`default` 送信の underflow、seq error、time error）：**`work/err-uhd` にコミット済み（cbfac6c。Sol のレビューと Opus の確かめ直しを通した）。** 通知は 10 ms 以上の間隔で読む（B2xx では空の読み取りも重いため）。RFNoC でない装置は待ち行列を共有するので、出どころを装置（`USRP0:TX`）とチャネル番号にする。実機の手順は err_bench の E9（送信の速さは master のイメージと `U` の数で比べる）。
+
+次：段階 6（文書。`docs/v3.md` のエラーの通知の節の仕上げと例の版数。`changelog/v3.0.N.md` はリリースのときに書く）。12/7 のイメージは作ってある（`ezsdr-rxreplay:uhd4.11` が master、`ezsdr-err:uhd4.11` が 5bf4862。ラベル `ezsdr.commit`）。
 
 後に回すもの：受信が流れてこないときの待ち方（#16）。
 
