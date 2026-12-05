@@ -326,8 +326,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         req.failed = !_capture.alignedCapture(cast(C[][]) req.buffer, _alignSize);
         atomicOp!"+="(_progress, 1);
         atomicStore(_capturing, false);
-        // 記録は結果を積む前に，同じスレッドで行う．結果を読んだ直後の確認に，その結果に効いたエラーが必ず入る
-        if(req.failed) report(ErrType.CAPTURE_FAILED, this.sourceName, "Capture failed; a zero-length result is returned");
+        // 失敗の記録は，理由を知っているデバイスが alignedCapture の中で行う（ここでは重ねて記録しない）．
+        // デバイスはこのスレッドで記録し，結果を積むのはその後なので，結果を読んだ直後の確認にその記録が必ず入る
         immutable pushed = _requestDoneQueue.push(req);   // 完了キューへ積むのはこのスレッドだけで，空きは上で確かめた
         assert(pushed);
         ++_completed;
@@ -1245,7 +1245,11 @@ unittest
 
         bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc {
             lastAlignSize = alignSize;
-            if(buffers[0].length == 50) return false;   // 50サンプルの要求は失敗させる
+            if(buffers[0].length == 50) {   // 50サンプルの要求は失敗させる．実際のデバイスと同じく，理由を自分で記録する
+                import errlog : report, ErrType;
+                report(ErrType.CAPTURE_FAILED, "TestCapture", "Capture failed: test reason");
+                return false;
+            }
             foreach(j, ref e; buffers[0]) e = C(j, 0);
             return true;
         }
@@ -1300,7 +1304,7 @@ unittest
         ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ resp ~= buf; });
         assert(resp == [cast(ubyte)'S']);
         while(ctrl.threadList[0]._requestDoneQueue.length == 0) Thread.yield();    // 結果が見えた
-        assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController", "Capture failed") == 1);
+        assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCapture", "Capture failed: test reason") == 1);
         ulong[2] minmax = [1, 1];
         ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmax[], (const(ubyte)[] buf){ resp ~= buf; });
         reader = BinaryReader(resp);
@@ -1309,7 +1313,9 @@ unittest
         assert(reader.read!ulong == 1);
         assert(reader.read!ulong == 0);
     }
-    assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController") == 1);
+    // ちょうど1件：コントローラが重ねて記録していない（出どころがコントローラ名の記録は無い）
+    assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCapture") == 1);
+    assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCaptureController") == 0);
 
     // 録音領域を超える要求は断る
     errlog.resetForTest();   // 同じ種類と出どころは件数にまとめられ，メッセージは最初のものが残る

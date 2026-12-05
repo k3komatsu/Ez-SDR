@@ -183,8 +183,8 @@ PCとUSRPの間の帯域（10 GbEで約1.25 GB/s）を超えるサンプリン�
 | `TX_SEND_FAILED` | `default`の送信で`send`が0サンプルを返した |
 | `TX_UNDERFLOW`，`TX_SEQ_ERROR`，`TX_TIME_ERROR` | `UHD_RFNoC`のReplay送信の非同期の通知（`default`の送信では読んでいません） |
 | `RX_OVERFLOW` | `default`の受信でoverflowが起きた．連続して起きたときは1件にまとめ，件数を増やします |
-| `RX_LATE_COMMAND` | 受信の開始時刻に間に合わなかった．`UHD_RFNoC`は時刻なしで受信を始め直します（指定した開始時刻は捨てられます）．`MultiUSRP`は始め直さないので，受信を止めて始め直すまでサンプルが流れてきません |
+| `RX_LATE_COMMAND` | 受信の開始時刻に間に合わなかった．`UHD_RFNoC`は時刻なしで受信を始め直します（指定した開始時刻は捨てられます）．`MultiUSRP`は始め直さないので，受信を止めて始め直すまでサンプルが流れてきません．この挙動は変わる予定です（issue #15のコメント7433597086） |
 | `DEVICE_ERROR` | `UHD_RFNoC`のReplay送信で，想定外の非同期の送信イベントが届いた |
 | `RX_ERROR` | 上記以外の受信エラー（timeoutは記録しません） |
-| `CAPTURE_FAILED` | `UHD_RFNoC`のReplay受信で録音や読み出しに失敗した |
+| `CAPTURE_FAILED` | `UHD_RFNoC`のReplay受信で，録音や読み出しに失敗した，または要求（サンプル数，alignSize）が断られた．理由はメッセージに入り，出どころはストリーマー名です |
 | `COMMAND_REJECTED` | デバイスが対応していない問い合わせ（`query`）を受けた．応答は返りません |
