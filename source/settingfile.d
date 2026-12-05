@@ -1086,11 +1086,15 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
         // 向きの食い違い：装置の mode と合わない／コントローラの型と合わない
         const sdir = *ty == "USRP_TX_LoopDRAM" ? "TX" : rest[0];
         auto dm = "mode" in devByName[dev].obj;
-        // getTxStreamer・getRxStreamer は mode を見ないので今は起動する．エラーにはせず警告にとどめる
-        if(*ty == "MultiUSRP" && dm !is null && dm.type == JSONType.string && (dm.str == "TX" || dm.str == "RX") && dm.str != sdir)
-            warn(sloc, format(`'%s' is %s streamer, but %s.mode is "%s"; the %s channels are not configured (rate, freq).`, str, aN(sdir), devByName[dev].loc, dm.str, sdir));
+        // コントローラの向きの検査を先に行う．これを通れば，コントローラとストリーマーの向きは同じ
         if(cdir.length && cdir != sdir) {
             err(sloc, format("'%s' is %s streamer, but this controller is %s and needs %s streamer.", str, aN(sdir), cdir == "TX" ? "CyclicTX" : "CyclicRX", aN(cdir)));
+            return;
+        }
+        // 装置の mode と逆向きのストリーマーは断る（TRX はどちらも受ける）．送信と受信のチャネルは，mode が使うほうだけ設定される
+        if(*ty == "MultiUSRP" && dm !is null && dm.type == JSONType.string && (dm.str == "TX" || dm.str == "RX") && dm.str != sdir) {
+            err(sloc, format(`'%s' is %s streamer, but %s.mode is "%s". Set "mode": "TRX" (and configure %s-channels), or use a device whose mode is "%s" or "TRX".`,
+                str, aN(sdir), devByName[dev].loc, dm.str, sdir.toLower, sdir));
             return;
         }
 
@@ -1883,10 +1887,18 @@ unittest
     e = errorsOf3(cfg3(hackrfRX, `{ "C": { "type": "CyclicTX", "streamers": ["H"] } }`));
     assert(e.length == 1 && hasErr(e, `'H' is an RX streamer (devices.H.mode is "RX"), but this controller is CyclicTX`), e.to!string);
     // 装置の mode と，ストリーマーの向き
-    // 装置の mode と合わないストリーマーは，今も起動するので警告
-    auto modeMismatch = cfg3(`{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [], "tx-streamers": [{ "channels": [0] }] } }`, `{ "C": { "type": "CyclicTX", "streamers": ["U:TX:0"] } }`);
-    assert(errorsOf3(modeMismatch).length == 0);
-    assert(warningsOf3(modeMismatch) == [`[EzSDR] WARNING: controllers.C.streamers[0]: 'U:TX:0' is a TX streamer, but devices.U.mode is "RX"; the TX channels are not configured (rate, freq).`], warningsOf3(modeMismatch).to!string);
+    // 装置の mode と逆向きのストリーマーは断る（Q5 の 5 件目）．TRX はどちらも受ける
+    auto modeMismatch = cfg3(`{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [], "tx-streamers": [{ "channels": [0] }] } }`, `{ "TX0": { "type": "CyclicTX", "streamers": ["U:TX:0"] } }`);
+    e = errorsOf3(modeMismatch);
+    assert(e.length == 1 && e[0] == `controllers.TX0.streamers[0]: 'U:TX:0' is a TX streamer, but devices.U.mode is "RX". Set "mode": "TRX" (and configure tx-channels), or use a device whose mode is "TX" or "TRX".`, e.to!string);
+    e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "rx-streamers": [{ "channels": [0] }] } }`, `{ "C": { "type": "CyclicRX", "streamers": ["U:RX:0"] } }`));
+    assert(e.length == 1 && hasErr(e, `'U:RX:0' is an RX streamer, but devices.U.mode is "TX". Set "mode": "TRX" (and configure rx-channels), or use a device whose mode is "RX" or "TRX".`), e.to!string);
+    // コントローラの向きも合っていないときは，コントローラの向きのエラーだけが出る
+    e = errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "RX", "rx-channels": [], "tx-streamers": [{ "channels": [0] }] } }`, `{ "C": { "type": "CyclicRX", "streamers": ["U:TX:0"] } }`));
+    assert(e.length == 1 && hasErr(e, `'U:TX:0' is a TX streamer, but this controller is CyclicRX and needs an RX streamer.`), e.to!string);
+    foreach(m; [`"mode": "TRX", `, ``])
+        assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", ` ~ m ~ `"tx-channels": [], "rx-channels": [], "tx-streamers": [{ "channels": [0] }], "rx-streamers": [{ "channels": [0] }] } }`,
+            `{ "A": { "type": "CyclicTX", "streamers": ["U:TX:0"] }, "B": { "type": "CyclicRX", "streamers": ["U:RX:0"] } }`)).length == 0);
     // LoopDRAM は送信だけ
     e = errorsOf3(cfg3(`{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }] } }`, `{ "C": { "type": "CyclicRX", "streamers": ["D:0"] } }`));
     assert(e.length == 1 && hasErr(e, `'D:0' is a TX streamer, but this controller is CyclicRX`), e.to!string);

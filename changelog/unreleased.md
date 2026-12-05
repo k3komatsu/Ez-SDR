@@ -16,7 +16,7 @@
 * TCPの受け口で，巨大な命令長によるサーバの停止（10秒の休み）と，読まないクライアントによる送信の停止を防ぎ，待ち受けの再試行の回数を「続けて10回」の意味にした．接続の決まりを`docs/v3.md`に明記（#25）
 * `CyclicRX`の受信で，値の誤りでサーバが止まったりメモリーを使い尽くしたりしないよう，取得の最大数・最小数，受信要求の大きさ，alignSizeを検査するようにした．メモリーの上限は設定JSONの`"maxReceiveBytes"`で変えられる．長さ0の受信要求は断る（#21）
 * 設定JSONの不備（`"devices"`・`"port"`の欠落，`"type"`の綴りの誤り，`streamers`の参照先がないなど）を，装置を開く前に検査し，場所つきの文面を標準エラーに出して終了コード1で終わるようにした．以前は何も出さずに落ちる（終了コード139）ことがあった．あわせて`--port`が32767より大きい値を受けなかった不具合を直した（#31 段階1）
-* 設定JSONのキーごとの型・必須・値の検査と，読まれないキー（綴りの誤りなど）の警告を加えた．以前は別の値として黙って動いていた4つの設定（`MultiUSRP`・`HackRF`の不正な`"mode"`，`CyclicTX`の`"alignSize"`，`"streamers": []`）と，32を超えるチャネル数は断る．設定例と`docs/v3.md`から，読まれない`"syncmode"`を消した（#31 段階2）
+* 設定JSONのキーごとの型・必須・値の検査と，読まれないキー（綴りの誤りなど）の警告を加えた．以前は動いていた5種類の設定（`MultiUSRP`・`HackRF`の不正な`"mode"`，`CyclicTX`の`"alignSize"`，`"streamers": []`，`MultiUSRP`の`"mode"`と逆向きのストリーマー）と，32を超えるチャネル数は断る．設定例と`docs/v3.md`から，読まれない`"syncmode"`を消した（#31 段階2）
 * `CyclicRX`の受信結果の取得が，受信が始まっていない，装置からサンプルが届かない，などのときに永久に待ってサーバが止まる不具合を修正．今は，すぐ，または60秒で諦めて長さ0の結果を返す．Pythonクライアントの`receiveResponseOnly`の`assert`は`RuntimeError`にした（#16）
 * Pythonクライアントと使用例の不具合を修正（#29）．`test_jupyter_TX1_RX1.ipynb`の`dtype=`，`onTime`の負の時刻，`sigdatafmt.compress`の全部0の信号，`docs/v3.md`の生のソケットの例とバイト列の説明．使えなかった`SimpleClientWithTimeSeriesPlot`などを削除
 * サーバの終わらせ方を修正（#22，#38）．`docker stop`（SIGTERM）でも終了の処理が走る．一時停止中・起動前のスレッドも止まる．終わらないスレッドの装置は破棄しない
@@ -57,11 +57,12 @@
 [EzSDR]   devices.USRP0.tx-channels[1].freq: must be a number, got string "2.4e9". Write it without quotes: 2.4e9.
 [EzSDR]   devices.USRP0.clockref: must be an array of strings, got string "external". Write ["external"].
 ```
-* 必須のキーの欠落（`MultiUSRP`のチャネルの`"for-channels"`・`"rate"`・`"freq"`，`HackRF`の`"mode"`・`"serial"`・`"rate"`・`"freq"`，`MultiUSRP`の`"mode"`に応じた`"tx-channels"`・`"rx-channels"`など），`"srvfmt"`・`"devfmt"`の値，`UHD_RFNoC`のストリーマーの`"type"`の値，`"alignSize"`が0以上の整数であること，コントローラの型とストリーマーの向き（`CyclicTX`に`:RX:`のストリーマーなど），`HackRF`の`"mode"`との食い違いを，場所つきで断ります．`MultiUSRP`の`"mode"`と逆向きのストリーマーは，今のところ起動できるので警告にとどめます．`"!COMPUTE(...)"`で書いたチャネル番号（実数になる）は，C++が受けるので断りません．`"__"`で始まるキーは，連想配列の形の`"devices"`・`"controllers"`の直下でも読み飛ばし，値の定数も展開しません．
-* **今まで起動していた設定を断るようになりました．** 次の設定は，以前は別の値として黙って動いていました．
+* 必須のキーの欠落（`MultiUSRP`のチャネルの`"for-channels"`・`"rate"`・`"freq"`，`HackRF`の`"mode"`・`"serial"`・`"rate"`・`"freq"`，`MultiUSRP`の`"mode"`に応じた`"tx-channels"`・`"rx-channels"`など），`"srvfmt"`・`"devfmt"`の値，`UHD_RFNoC`のストリーマーの`"type"`の値，`"alignSize"`が0以上の整数であること，コントローラの型とストリーマーの向き（`CyclicTX`に`:RX:`のストリーマーなど），`HackRF`の`"mode"`との食い違いを，場所つきで断ります．`MultiUSRP`の`"mode"`と逆向きのストリーマー（下の一覧）も断ります．`"!COMPUTE(...)"`で書いたチャネル番号（実数になる）は，C++が受けるので断りません．`"__"`で始まるキーは，連想配列の形の`"devices"`・`"controllers"`の直下でも読み飛ばし，値の定数も展開しません．
+* **今まで起動していた設定を断るようになりました．** 次の設定は，以前は起動していました（別の値として動いたものと，設定が足りないまま動いたもの）．
   * `MultiUSRP`の`"mode"`が`"TX"`・`"RX"`・`"TRX"`以外（以前は`"TRX"`として動きました）
   * `HackRF`の`"mode"`が`"TX"`・`"RX"`以外（以前は`"RX"`として動きました）
   * `CyclicTX`に書いた`"alignSize"`（以前は無視されました）
+  * `MultiUSRP`の`"mode"`と逆向きのストリーマー（`"mode": "RX"`の装置の`"U:TX:0"`を`CyclicTX`から使う場合など）．以前は，その向きのチャネル（`rate`，`freq`）が設定されないまま起動しました．`"mode": "TRX"`（省略も同じ）にするか，その向きに合う`"mode"`（`"TX"`か`"TRX"`）の装置を使ってください
   * `"streamers": []`（以前は，ストリーマーのないコントローラとして起動しました）
   * 1つのストリーマーのチャネル数が32を超えるもの（`MultiUSRP`の`"channels"`，`USRP_TX_LoopDRAM`の`"radio_id"`の長さ．以前はリリースビルドでスタックを壊していました（#30））
 * 使われないキーは警告を標準出力に出して起動します．近いキーがあれば`Did you mean ...?`を添えます．
