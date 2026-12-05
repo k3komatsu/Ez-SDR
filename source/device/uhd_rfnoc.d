@@ -45,12 +45,14 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     void endBurstTransmit(TxDefaultStreamerHandler handler);
     ulong burstTransmit(TxDefaultStreamerHandler handler, const(void** ) signals, ulong sample_size, ulong num_samples);
     uint getNumChannels(TxDefaultStreamerHandler handler);
+    StreamerElementType getTxStreamerElementType(TxDefaultStreamerHandler handler);
 
     RxDefaultStreamerHandler getRxDefaultStreamer(const(char)* name, DeviceHandler handler, uint index);
     void startContinuousReceive(RxDefaultStreamerHandler handler, const(ubyte)* optArgs, ulong optArgsLength);
     void stopContinuousReceive(RxDefaultStreamerHandler handler);
     ulong continuousReceive(RxDefaultStreamerHandler handler, void** signals, ulong sample_size, ulong num_samples);
     uint getNumChannels(RxDefaultStreamerHandler handler);
+    StreamerElementType getRxStreamerElementType(RxDefaultStreamerHandler handler);
 
     RxReplayStreamerHandler getRxReplayStreamer(const(char)* name, DeviceHandler handler, uint index);
     void setCaptureOrigin(RxReplayStreamerHandler handler, const(ubyte)* optArgs, ulong optArgsLength);
@@ -134,28 +136,39 @@ class UHDRFNoC : IDevice
                 return new TxReplayStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
             } else if(streamerConfig["type"].str == "default") {
                 auto shndlr = getTxDefaultStreamer(streamerName.toStringz(), cast() handler, index);
-                return new TxDefaultStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
+                auto et = getTxStreamerElementType(shndlr);
+                if(et == StreamerElementType.ComplexFloat32)
+                    return new TxDefaultStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
+                else if(et == StreamerElementType.ComplexFloat64)
+                    return new TxDefaultStreamerImpl!(Complex!double)(streamerName, cast(shared) this, shndlr);
+                else if(et == StreamerElementType.ComplexInt16)
+                    return new TxDefaultStreamerImpl!(ComplexInt!short)(streamerName, cast(shared) this, shndlr);
+                else if(et == StreamerElementType.ComplexInt8)
+                    return new TxDefaultStreamerImpl!(ComplexInt!byte)(streamerName, cast(shared) this, shndlr);
+                else {
+                    enforce(0, "Unsupported type for Tx streamer '%s', whose element type is '%s'.".format(streamerName, et));
+                    assert(0, "Unsupported type");
+                }
             } else {
                 enforce(0, "Unsupported TX streamer type: '" ~ streamerConfig["type"].str ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['replay', 'default'].");
                 return null;
             }
-            // auto shndlr = getTxStreamer(streamerName.toStringz(), cast() handler, index);
-            // if(getTxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat32)
-            // return new TxStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
-            // else if(getTxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat64)
-            //     return new TxStreamerImpl!(Complex!double)(streamerName, cast(shared) this, shndlr);
-            // else if(getTxStreamerElementType(shndlr) == StreamerElementType.ComplexInt16)
-            //     return new TxStreamerImpl!(ComplexInt!short)(streamerName, cast(shared) this, shndlr);
-            // else if(getTxStreamerElementType(shndlr) == StreamerElementType.ComplexInt8)
-            //     return new TxStreamerImpl!(ComplexInt!byte)(streamerName, cast(shared) this, shndlr);
-            // else {
-            //     enforce(0, "Unsupported type for TX streamer '%s', whose element type is '%s'.".format(streamerName, getTxStreamerElementType(shndlr)));
-            //     assert(0, "Unsupported type");
-            // }
         } else {
             if(streamerConfig["type"].str == "default") {
                 auto shndlr = getRxDefaultStreamer(streamerName.toStringz(), cast() handler, index);
-                return new RxDefaultStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
+                auto et = getRxStreamerElementType(shndlr);
+                if(et == StreamerElementType.ComplexFloat32)
+                    return new RxDefaultStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
+                else if(et == StreamerElementType.ComplexFloat64)
+                    return new RxDefaultStreamerImpl!(Complex!double)(streamerName, cast(shared) this, shndlr);
+                else if(et == StreamerElementType.ComplexInt16)
+                    return new RxDefaultStreamerImpl!(ComplexInt!short)(streamerName, cast(shared) this, shndlr);
+                else if(et == StreamerElementType.ComplexInt8)
+                    return new RxDefaultStreamerImpl!(ComplexInt!byte)(streamerName, cast(shared) this, shndlr);
+                else {
+                    enforce(0, "Unsupported type for Rx streamer '%s', whose element type is '%s'.".format(streamerName, et));
+                    assert(0, "Unsupported type");
+                }
             } else if(streamerConfig["type"].str == "replay") {
                 auto shndlr = getRxReplayStreamer(streamerName.toStringz(), cast() handler, index);
                 return new RxReplayStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
@@ -163,21 +176,6 @@ class UHDRFNoC : IDevice
                 enforce(0, "Unsupported RX streamer type: '" ~ streamerConfig["type"].str ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['default', 'replay'].");
                 return null;
             }
-            // assert(0, "RX streamer is not implemented yet.");
-            // return null;
-            // auto shndlr = getRxStreamer(streamerName.toStringz(), cast() handler, index);
-            // if(getRxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat32)
-            //     return new RxStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
-            // else if(getRxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat64)
-            //     return new RxStreamerImpl!(Complex!double)(streamerName, cast(shared) this, shndlr);
-            // else if(getRxStreamerElementType(shndlr) == StreamerElementType.ComplexInt16)
-            //     return new RxStreamerImpl!(ComplexInt!short)(streamerName, cast(shared) this, shndlr);
-            // else if(getRxStreamerElementType(shndlr) == StreamerElementType.ComplexInt8)
-            //     return new RxStreamerImpl!(ComplexInt!byte)(streamerName, cast(shared) this, shndlr);
-            // else {
-            //     enforce(0, "Unsupported type for RX streamer '%s', whose element type is '%s'.".format(streamerName, getRxStreamerElementType(shndlr)));
-            //     assert(0, "Unsupported type");
-            // }
         }
     }
 

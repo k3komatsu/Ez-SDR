@@ -1,6 +1,7 @@
 #pragma once
 #include <string_view>
 #include <string>
+#include <stdexcept>
 #include <inttypes.h>
 
 namespace ezsdr
@@ -58,6 +59,19 @@ std::string convertTypeStringToUHD(std::string_view const& type)
         return "sc8";
     } else {
         return "";
+    }
+}
+
+
+// 1サンプルの大きさ [byte]
+inline size_t elementSize(StreamerElementType type)
+{
+    switch(type) {
+    case StreamerElementType::ComplexFloat32: return 8;
+    case StreamerElementType::ComplexFloat64: return 16;
+    case StreamerElementType::ComplexInt16:   return 4;
+    case StreamerElementType::ComplexInt8:    return 2;
+    default: throw std::runtime_error("Invalid streamer element type");
     }
 }
 
