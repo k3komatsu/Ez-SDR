@@ -92,7 +92,11 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 #23（Python の `typeConvert` の飽和・丸め・int8⇔int16 のスケール）は master で直した（方針は #23 のコメント。自己試験は `client/test_typeconvert.py`）。
 
-**次の作業：#20（受信の alignSize の変更）。** Fable が設計中（`work/err-uhd` の `cyclicrx.d` と絡むので、どちらに載せるかも含めて判断させている）。その後の候補は #21、#24。
+#20（受信の alignSize の変更。0 を断る、受信中の変更を格子に揃える）は master で直した（方針は #20 のコメント。実機では未確認）。`work/err-uhd` を載せ直すときは、`cyclicrx.d` の `_loadRequest()` と、枠を埋めたストリーマーを飛ばす処理がぶつかる。#20 の設計の 6.3 にある `_regrid()` の 2 行（`_blockPos = k * _alignSize; _filler = false;`）と、それを守る unittest を足す。
+
+#24（HackRF の送信のゼロ、bufferSize、onTime）は `work/err-uhd` にコミットした（bdce3bf。Sol のレビューと Opus の確かめ直しを通した。push しない）。実機の手順は err_bench の H0〜H4。changelog の項目は master の `changelog/unreleased.md` のブランチの節にある。
+
+**次の作業：#33（Replay 送信と LoopDRAM で、チャネルによって長さの違う信号を断る）を master に実装する。** 方針は #33 のコメント（設計は `design_33`、Fable）。#34（再生中は同じ長さの差し替えだけ受ける）は、`work/err-uhd` を載せ直してから、そのブランチに積む（#34 のコメント）。#25（TCP の受け口）は Fable が設計中。その後の候補は #21（受信の命令の値の検査。巨大な alignSize の上限を含む）、#22。
 
 その後に立てた issue：#31（不備のある設定に場所の分かるエラーを出す。#26 の 2〜4 を含む）、#32（msgqueue の `TaskImpl` の危うさ。今の使い方では起きない）、#33・#34（Replay 送信と LoopDRAM の、チャネル長の範囲外と、再生中の差し替え）。
 

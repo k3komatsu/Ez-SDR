@@ -29,6 +29,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     {
         super();
         _alignSize = alignSize;
+        _wantAlign = alignSize;
         _isStreaming = initStreaming;
         _requestWaitQueue = new LockFreeSPSCQueue!(ReceiveRequest)(1024);
         _requestDoneQueue = new LockFreeSPSCQueue!(ReceiveRequest)(1024);
@@ -66,8 +67,24 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
+    // 枠の切れ目か開始の時だけ呼ぶ．位置は受信開始からのサンプル数で数え，新しい格子の点（t0 + k×a）まで捨て読みする
+    private void _switchAlign(size_t a) @nogc
+    {
+        alloc.disposeMultidimensionalArray(_receiveBuffers);
+        _receiveBuffers = alloc.makeMultidimensionalArray!C((cast(shared) this)._numTotalStream, a);
+        _alignSize = a;
+        immutable r = cast(size_t)(_blockPos % a);
+        _receiveDoneSamples[] = r;
+        _blockPos -= r;
+        _filler = r != 0;
+    }
+
+
     private void _startWithQuery(scope const(ubyte)[] query) @nogc
     {
+        _blockPos = 0;
+        _justStarted = true;    // 格子の切り替えは，最初の読みの前に onRunTick で行う
+        _filler = false;
         _receiveDoneSamples[] = 0; // 受信完了サンプル数を初期化
         if(_isStreaming) {
             foreach(StreamerType d; this.streamers) {
@@ -88,16 +105,31 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         }
 
         if(_isStreaming) {
+            // 開始か再開の後の最初の読みの前に，alignSize を揃える．この時点で，それより前のタスクは済み，要求はすべて待機列に入っている．
+            // 処理中の要求があればその値，なければ待機列の先頭の要求の値，それも無ければ最後の変更の値（_blockPos = 0 なので捨て読みは入らない）
+            if(_justStarted) {
+                _justStarted = false;
+                this._loadRequest();
+                immutable a = _requestNow.hasRequest ? _requestNow.alignSize : _wantAlign;
+                if(a != _alignSize) this._switchAlign(a);
+            }
+
             size_t idx;
             foreach(StreamerType s; this.streamers){
                 C[][32] _tmpbuffers;
                 size_t[32] dones;
                 assert(s.numChannel <= dones.length, "Too many channels in a single streamer.");
-                foreach(i; 0 .. s.numChannel)
+                // 枠が埋まったストリーマーには読みに行かない（空のバッファーは受信器が受け付けない）．他のストリーマーを待つ間，枠を保つ
+                bool full = false;
+                foreach(i; 0 .. s.numChannel) {
                     _tmpbuffers[i] = _receiveBuffers[idx + i][_receiveDoneSamples[idx + i] .. $];
+                    if(_tmpbuffers[i].length == 0) full = true;
+                }
 
-                s.singleReceive(_tmpbuffers[0 .. s.numChannel], null, dones[0 .. s.numChannel]);
-                _receiveDoneSamples[idx .. idx + s.numChannel] += dones[0 .. s.numChannel];
+                if(!full) {
+                    s.singleReceive(_tmpbuffers[0 .. s.numChannel], null, dones[0 .. s.numChannel]);
+                    _receiveDoneSamples[idx .. idx + s.numChannel] += dones[0 .. s.numChannel];
+                }
 
                 // 次のスレッドへ
                 idx += s.numChannel;
@@ -113,22 +145,19 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             }
 
             // 全バッファーがすべて受信完了していたら受信サンプル数を初期化
-            if(allDone)
+            if(allDone) {
                 _receiveDoneSamples[] = 0;
+                _blockPos += _alignSize;
+                if(_filler) { _filler = false; allDone = false; }   // 捨て読みの枠は要求に渡さない
+            }
 
             // 現在処理中のリクエストがなく，待機列にはあるならば，待機列からリクエストを取り出す
-            if(!_requestNow.hasRequest && !_requestWaitQueue.empty) {
-                ReceiveRequest req;
-                if(_requestWaitQueue.pop(req)) {
-                    _requestNow.buffer = cast(shared(C)[][]) req.buffer;
-                    _requestNow.remain = req.buffer[0].length;
-                    _requestNow.hasRequest = true;
-                }
-            }
+            this._loadRequest();
 
             // 受信要求があり、かつすべてのバッファーが受信完了している場合は、受信したデータを要求されたバッファーに書き込む
             if(_requestNow.hasRequest && allDone) {
                 import std.algorithm : min;
+                if(_requestNow.alignSize != _alignSize) { this._switchAlign(_requestNow.alignSize); return; }
                 size_t num = min(_requestNow.remain, _alignSize);
                 // dbg.writefln("remain=%s, alignSize=%s, num=%s", _requestNow.remain, _alignSize, num);
 
@@ -151,6 +180,20 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
+    private void _loadRequest() @nogc
+    {
+        if(!_requestNow.hasRequest && !_requestWaitQueue.empty) {
+            ReceiveRequest req;
+            if(_requestWaitQueue.pop(req)) {
+                _requestNow.buffer = cast(shared(C)[][]) req.buffer;
+                _requestNow.remain = req.buffer[0].length;
+                _requestNow.alignSize = req.alignSize;
+                _requestNow.hasRequest = true;
+            }
+        }
+    }
+
+
     // 装置に録る受信器では，要求ごとに格子に揃えて録る
     private void _captureTick() @nogc
     {
@@ -163,6 +206,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             return;
         }
 
+        _alignSize = req.alignSize;
         req.failed = !_capture.alignedCapture(cast(C[][]) req.buffer, _alignSize);
         // 記録は結果を積む前に，同じスレッドで行う．結果を読んだ直後の確認に，その結果に効いたエラーが必ず入る
         if(req.failed) report(ErrType.CAPTURE_FAILED, this.sourceName, "Capture failed; a zero-length result is returned");
@@ -191,6 +235,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
   private:
     bool _isStreaming;
     size_t _alignSize;
+    size_t _wantAlign;      // 最後の変更の命令の値．次の開始で使う
+    ulong _blockPos;        // 今の枠の先頭の位置（受信開始からのサンプル数）
+    bool _justStarted;      // 開始か再開の後，まだ一度も読んでいない（一時停止の中の変更を最初の読みの前に反映するため）
+    bool _filler;           // 今の枠は格子に合わせるための捨て読み
     IAlignedCaptureReceiver!C _capture;     // 装置に録る受信器のときだけ非null
     C[][] _receiveBuffers;
     size_t[] _receiveDoneSamples;
@@ -206,6 +254,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 
     static struct ReceiveRequest {
         // shared(NotifiedLazy!bool)* pdone;
+        size_t alignSize;   // 受け付けた時点の alignSize
         shared(C[][]) buffer;
         bool failed;
         // size_t remain;
@@ -216,6 +265,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     shared LockFreeSPSCQueue!(ReceiveRequest) _requestDoneQueue;
 
     static struct ReceiveRequestNowProcessing {
+        size_t alignSize;
         shared(C)[][] buffer = null;
         size_t remain = 0;
         bool hasRequest = false;
@@ -338,13 +388,15 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
         case 0b00010011:         // alignSizeの変更
             enforce(query.length == 0, "Ignore subargs");
             ulong newAlignSize = reader.tryDeserialize!ulong.enforceIsNotNull("Cannot read align size").get;
+            if(newAlignSize == 0) {
+                reportf(ErrType.COMMAND_REJECTED, name, "alignSize of 0; alignSize not changed");
+                break;
+            }
             this._alignSize = newAlignSize;
 
             foreach(size_t i, ThreadType t; this.threadList) {
                 if(!t.invoke(function(CyclicRXControllerThread!C thread, ulong newAlignSize){
-                    thread._alignSize = newAlignSize;
-                    thread.alloc.disposeMultidimensionalArray(thread._receiveBuffers);
-                    thread._receiveBuffers = alloc.makeMultidimensionalArray!C((cast(shared) thread)._numTotalStream, thread._alignSize);
+                    thread._wantAlign = newAlignSize;
                 }, newAlignSize)) this.reportQueueFull();
             }
             break;
@@ -397,7 +449,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C)
     {
         // 受信要求を作成する
         auto buffer = cast(shared) alloc.makeMultidimensionalArray!C(numStream, numRecvSamples);
-        auto req = ThreadType.ReceiveRequest(buffer);
+        auto req = ThreadType.ReceiveRequest(_alignSize, buffer);
         return req;
     }
 
@@ -633,6 +685,200 @@ unittest
 }
 
 
+// alignSize の変更（#20）．サンプルの値は開始からの通し番号なので，結果の先頭と連続性から格子の位置が読める
+unittest
+{
+    import std;
+    import core.thread;
+    import core.time;
+    import errlog;
+    alias C = Complex!float;
+
+    class CountReceiver : IContinuousReceiver!C
+    {
+        size_t _numCh, _chunk;
+        ulong index;
+        shared ulong budget = ulong.max / 2;    // あと何サンプル出してよいか（処理中の要求を作るため）
+
+        this(size_t n, size_t chunk) { _numCh = n; _chunk = chunk; }
+
+        string nameImpl() shared const @nogc { return "CountReceiver"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return _numCh; }
+        void singleReceive(scope C[][] signal, scope const(ubyte)[] q, scope size_t[] rxsamples) @nogc {
+            assert(signal[0].length > 0);   // 空のバッファーは受け付けない（UHD の受信器と同じ）
+            ulong b, n;
+            do { b = atomicLoad(budget); n = min(signal[0].length, _chunk, b); } while(!cas(&budget, b, b - n));
+            foreach(i, e; signal) {
+                foreach(j; 0 .. n) e[j] = C(index + j, 0);
+                rxsamples[i] = n;
+            }
+            index += n;
+        }
+        void startContinuousReceive(scope const(ubyte)[] q) @nogc { index = 0; }
+        void stopContinuousReceive(scope const(ubyte)[] q) @nogc {}
+    }
+
+    ubyte[8] subargsLengthBinary = 0;
+
+    foreach(singleThread; [false, true]) {
+        auto ctrl = new CyclicRXController!C();
+        immutable nm = singleThread ? "TestAlign1T" : "TestAlign";
+        auto devs = [new CountReceiver(2, 3), new CountReceiver(1, 4)];
+        ctrl.setup(nm, devs.map!(a => cast(IStreamer) a).array(), ["alignSize": JSONValue(10), "singleThread": JSONValue(singleThread)]);
+        ctrl.spawnDeviceThreads();
+        scope(exit) ctrl.killDeviceThreads();
+
+        // タスクがすべて終わるまで待つ（固定の待ちは負荷で揺れる）
+        void settle() {
+            immutable deadline = MonoTime.currTime + 10.seconds;
+            bool done;
+            do {
+                done = true;
+                foreach(k; 0 .. ctrl.threadList.length)
+                    if(ctrl.threadList[k].tasksDone != ctrl.threadList[k].tasksPushed) done = false;
+                if(!done) Thread.sleep(100.usecs);
+            } while(!done && MonoTime.currTime < deadline);
+            assert(done);
+        }
+        // 条件が成り立つまで待つ（期限つき）
+        void waitFor(bool delegate() cond) {
+            immutable deadline = MonoTime.currTime + 10.seconds;
+            while(!cond()) { assert(MonoTime.currTime < deadline); Thread.yield(); }
+        }
+        void send(ubyte type, ulong[] args = []) {
+            ctrl.processMessage(subargsLengthBinary ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){});
+        }
+        void changeAlign(ulong a) { send(0b00010011, [a]); }
+        void request(ulong n) {
+            immutable(ubyte)[] resp;
+            ulong[1] num = [n];
+            ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[]) num[], (const(ubyte)[] buf){ resp ~= buf; });
+            assert(resp == [cast(ubyte)'S']);
+        }
+        // 結果を一つ取り出し，最初のストリームの先頭の番号を返す．各ストリームの先頭が al の倍数で，番号が連続していて NaN が無いことを確かめる
+        // （スレッドの間では，開始からの位置は揃わない．各ストリームを自分の位置で見る）
+        ulong fetch(ulong n, ulong al) {
+            waitFor(() => ctrl.threadList.all!(t => t._requestDoneQueue.length >= 1));
+            immutable(ubyte)[] resp;
+            ulong[2] minmax = [1, 1];
+            ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (const(ubyte)[] buf){ resp ~= buf; });
+            auto reader = BinaryReader(resp);
+            assert(reader.read!ulong == 1);
+            assert(reader.read!ulong == ctrl._numTotalStreamAllThread);
+            ulong first;
+            foreach(i; 0 .. ctrl._numTotalStreamAllThread) {
+                assert(reader.read!ulong == n);
+                auto recv = reader.readArray!C(n);
+                immutable f = cast(ulong) recv[0].re;
+                if(i == 0) first = f;
+                assert(f % al == 0);
+                foreach(j, e; recv) assert(e == C(f + j, 0));
+            }
+            return first;
+        }
+
+        // 0 は断り，前の値が残る
+        errlog.resetForTest();
+        changeAlign(0);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, nm, "alignSize of 0; alignSize not changed") == 1);
+        request(25);
+        ulong end = fetch(25, 10) + 25;
+        assert(end >= 25);
+
+        // 受信中に，待たずに変え続ける
+        foreach(a; [7UL, 16, 3, 10, 1]) {
+            changeAlign(a);
+            request(50);
+            immutable first = fetch(50, a);
+            assert(first >= end);
+            end = first + 50;
+        }
+
+        // 処理中の要求は古い alignSize で最後まで受け，変更より後の要求は新しい値の格子から始まる
+        changeAlign(10);
+        request(1);
+        fetch(1, 10);       // 枠を 10 に揃えてから絞る
+        foreach(d; devs) atomicStore(d.budget, 0);      // 流れを止める
+        request(25);
+        waitFor(() => ctrl.threadList.all!(t => t._requestWaitQueue.empty));    // 取り出された
+        // 15 サンプルしか流さない．25 に届かないので，1 件目は処理中のまま残る．枠が 10 なので，1 枠は写される
+        foreach(d; devs) atomicStore(d.budget, 15);
+        waitFor(() => ctrl.threadList.all!(t => t._requestNow.hasRequest && t._requestNow.remain < 25));
+        changeAlign(4);
+        request(8);
+        settle();
+        foreach(d; devs) atomicStore(d.budget, ulong.max / 2);
+        immutable first1 = fetch(25, 10);
+        immutable first2 = fetch(8, 4);
+        assert(first2 >= first1 + 25);
+
+        // 止めて変える：停止 → 変更 → 要求 → 開始．最初の枠から新しい alignSize
+        send(0b00010010);
+        changeAlign(16);
+        settle();
+        request(40);
+        send(0b00010001);
+        assert(fetch(40, 16) == 0);
+
+        // 受信中に変えてから止めて始める（変更 → 停止 → 要求 → 開始）
+        changeAlign(6);
+        send(0b00010010);
+        settle();
+        request(40);
+        send(0b00010001);
+        assert(fetch(40, 6) == 0);
+
+        // 枠を埋めたストリーマーに空のバッファーを渡さない（捨て読みで，返すサンプル数の違うストリーマーが先に埋まる）
+        foreach(_; 0 .. 6) {
+            changeAlign(5);
+            request(1);
+            fetch(1, 5);
+            changeAlign(9);
+            request(1);
+            fetch(1, 9);
+        }
+
+        // 一時停止の中の変更は，再開の最初の読みの前に効く
+        changeAlign(10);
+        request(1);
+        fetch(1, 10);
+        ctrl.pauseDeviceThreads();
+        waitFor(() => ctrl.threadList.all!(t => t.state == IControllerThread.State.PAUSE));
+        changeAlign(16);
+        request(1);
+        ctrl.resumeDeviceThreads();
+        assert(fetch(1, 16) == 0);
+
+        // 開始の前に積んだ要求は，その後の変更に関わらず，開始時刻 t0 から古い alignSize で受ける
+        changeAlign(10);
+        send(0b00010010);
+        settle();
+        request(10);
+        send(0b00010001);
+        changeAlign(16);
+        assert(fetch(10, 10) == 0);
+
+        changeAlign(10);
+        send(0b00010010);
+        settle();
+        ctrl.pauseDeviceThreads();
+        waitFor(() => ctrl.threadList.all!(t => t.state == IControllerThread.State.PAUSE));
+        request(10);
+        send(0b00010001);
+        changeAlign(16);
+        ctrl.resumeDeviceThreads();
+        assert(fetch(10, 10) == 0);
+
+        // 変更を続けても，それまでと同じように受けられる
+        changeAlign(9);
+        request(30);
+        fetch(30, 9);
+    }
+}
+
+
 // 装置に録る受信器（IAlignedCaptureReceiver）を使うとき
 unittest
 {
@@ -687,6 +933,16 @@ unittest
     assert(reader.read!ulong == 30);    // 受信サンプル数
     assert(reader.readArray!C(30).equal(iota(30).map!(j => C(j, 0))));
     assert(dev.lastAlignSize == 16);
+
+    // 変更の後の要求は新しい alignSize で録る．0 は断られ，前の値が残る
+    ulong[1] newAlign = [32];
+    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) newAlign[], (const(ubyte)[] buf){});
+    request(30);
+    assert(dev.lastAlignSize == 32);
+    newAlign[0] = 0;
+    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) newAlign[], (const(ubyte)[] buf){});
+    request(30);
+    assert(dev.lastAlignSize == 32);
 
     // 失敗した受信は長さ0で返る．記録は，その長さ0の結果が見えるより前に入っている
     import errlog;
