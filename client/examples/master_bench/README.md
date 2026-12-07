@@ -13,7 +13,7 @@ master に入った直しのうち、実機でまだ動かしていないもの�
 1. **M1（#26）**：同じUSRPを2つのデバイスとして開けるか。開けなければ、リリースの前に変換を「1つのTRXにまとめる」に改める（#26 Q2）。
 2. **M2（#38、#22）**：Replayで送信している最中の`docker stop`で、送信が止まるか。
 3. **M3（#16）**：受信の取得で永久に待たない（H1〜H7）。
-4. そのほか：M4〜M12。装置なしのもの（M4、M6a、M6c、M11）は、実機をつなぐ前に済ませてよい。
+4. そのほか：M4〜M13。装置なしのもの（M4、M6a、M6c、M11）は、実機をつなぐ前に済ませてよい。
 
 サーバの構成（下のS-A〜S-I）ごとにまとめて行うと、起動し直す回数が減ります。ただし上の1〜3は、順番どおり先に行います。
 
@@ -121,6 +121,7 @@ python3 master_bench.py [--host H] [--port P] [--yes] [--rate R] <cmd> [<sub>] [
 | M10c | #33：`USRP_TX_LoopDRAM`でM10aを繰り返す（受信のコントローラが無いので、スペクトラムアナライザで見る） | S-F。配線は`TX/RX` → アッテネータ → アナライザ | **アッテネータをオーナーに確認してから**、`python3 master_bench.py --rate 200e6 r33 t1 --no-rx`。スクリプトが`input()`で止まるので、そのたびにアナライザを見て、`[S1,S2]`を送る前後で、信号の周波数（中心 + 約1 MHz）が変わらないことを確かめてからEnterを押す。RF Bの`TX/RX`にも終端器（またはアッテネータ）を付ける | M10aと同じ記録（source `USRP_TX0:TX:0`）。アナライザで、差し替えの前後とも同じ周波数の信号（`-2.5 MHz`の信号が出ない） |
 | M11 | #23：Pythonの`typeConvert`（装置なし） | なし | `docker run --rm -v "$PWD/../..":/w:ro -w /w python:3.12-slim sh -c 'pip install -q numpy scipy matplotlib soundfile && python3 -B test_typeconvert.py'` | `ok`。実機の手順は無い（下の「手順なし」） |
 | M12 | #18：`MultiUSRP`の`clockref`・`timeref`・`subdev`が2台目以降に効く | USRP 2台（X310が1台のときは**省略可**） | 省略可。2台あるとき：`"args": "addr0=<A>,addr1=<B>"`、`"clockref": ["internal", "external"]`にして起動する。2台目に外部の10 MHzを入れていなければ、UHDが2台目で外部クロックのロックに失敗して起動が止まるはず（推測。UHDの文面は未確認）。外部の10 MHzとPPSを両方に入れたときは起動する | 変更前は2台目が内部クロックのままで、黙って起動していた。変更後は、2台目の`clockref`が効いたことが、上の挙動の差で分かる |
+| M13 | #31 段階3：装置を開いたあとのUHDの失敗が、`terminate`ではなく場所つきのエラーと終了コード1になる（**送信しない**） | USRP 2台（X310が1台のときは、下の2を省略してよい） | 1. `cfg_default_1ch.json`の`"args"`の`addr0=`を、つながっていないアドレス（例：`addr0=192.168.10.99`）にして起動する。2. `"type": "MultiUSRP"`で`"args": "addr0=<A>,addr1=<B>"`、`"clockref": ["internal", "nosuch"]`の設定で起動する（2026-12-07に`terminate called after throwing an instance of 'uhd::key_error'`で落ちた設定）。3. どちらの後も`echo $?`で終了コードを見る。`docker run`の`-t`なしで、標準エラーを`2>&1`で取る | 1・2とも、`terminate`と`Aborted`は出ない。標準エラーに`[EzSDR] Invalid config: devices.<名前>: <UHDの文面>`の行が出る（1は装置が見つからない旨、2は`nosuch`が`clock_source`として不正な旨。文面はUHD次第）。終了コードは1。`START`は出ない。2は、1台目を開いたあとの失敗なので、サーバのログに`Using Device:`の行は出るが、プロセスが残らず、`docker ps`にもX310を掴んだままのコンテナがない（直後に同じ装置で別のサーバを起動できる）<br>3. 別々の装置で、先の装置を開いてから後の装置で失敗する場合：`devices`に、#2（`MultiUSRP`、`"mode": "RX"`、`addr0=192.168.47.37`、受信だけ）を先に、存在しないアドレス（`addr0=127.0.0.2`）の装置を後に書いて起動する。送信はしない。そのあと`uhd_usrp_probe --args addr=192.168.47.37`で#2が開けることを確かめる（これは片付けが走ったことの証明にはならない。装置を掴んだままのプロセスが無い、ということだけを示す）。合否：標準エラーに`[EzSDR] Invalid config: devices.<後の装置の名前>: `で始まる行が出て、終了コードは1（`terminate`なし）。 |
 
 ### M4の入力
 
@@ -164,5 +165,5 @@ echo '{"version":3,"devices":{},"controllers":{},"port":8888,"prot":1}' | docker
 - 使った設定ファイル（`results/cfg_*.json`、`results/ex_*.json`）。
 - M2：アナライザの画面（`docker stop`の前、後）と、`time docker stop`の時間、終了コード。
 - 試験したイメージのコミット（`docker inspect -f '{{index .Config.Labels "ezsdr.commit"}}' ezsdr-master:uhd4.11`）、`UHD_VERSION`、X310のFPGA imageの版。
-- 合否と気づいたことは、issueごとにコメントする：#26（M1）、#38と#22（M2）、#16（M3）、#31（M4、M5）、#25（M6）、#19（M7）、#20（M8）、#21（M9）、#33（M10）。
+- 合否と気づいたことは、issueごとにコメントする：#26（M1）、#38と#22（M2）、#16（M3）、#31（M4、M5）、#25（M6）、#19（M7）、#20（M8）、#21（M9）、#33（M10）、#31 段階3（M13）。
 - 不合格のとき：サーバのログの該当部分、実行したコマンド、`ledger`の出力。

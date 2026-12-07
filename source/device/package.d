@@ -8,6 +8,27 @@ import utils : UniqueArray;
 import types;
 
 
+/// C++ の setup 系の関数（setupDevice，getTxStreamer など）は，失敗のとき null のハンドラを返し，理由をここで読む（cpp/errlog.hpp）．
+/// 返す文字列は次の失敗まで有効．main スレッドだけが呼ぶ．
+extern(C) const(char)* ezsdrLastSetupError() nothrow @nogc;
+
+
+/// 場所と理由から，設定の不備のエラーを作る（"[EzSDR] Invalid config: " は app.d の main が付ける）
+auto setupFailure(const(char)[] loc, const(char)[] reason)
+{
+    import settingfile : ConfigError;
+    return new ConfigError((loc ~ ": " ~ (reason.length ? reason : "unknown error")).idup);
+}
+
+
+/// C++ が直前に置いた理由を読んで，場所を付けたエラーにする
+auto lastSetupFailure(const(char)[] loc)
+{
+    import std.string : fromStringz;
+    return setupFailure(loc, fromStringz(ezsdrLastSetupError()));
+}
+
+
 interface IDevice
 {
     void construct();
@@ -304,4 +325,11 @@ IDevice newDevice(string type)
     }
 
     // return null;
+}
+
+
+unittest // setupFailure: 場所と理由を ": " でつなぐ．理由が空なら固定の文にする
+{
+    assert(setupFailure("devices.USRP0", "boom").msg == "devices.USRP0: boom");
+    assert(setupFailure("devices.USRP0.rx-streamers[1]", "").msg == "devices.USRP0.rx-streamers[1]: unknown error");
 }

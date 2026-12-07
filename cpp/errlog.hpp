@@ -44,6 +44,25 @@ inline void reportException(std::string const& source, char const* what, char co
     } catch(...) {}
 }
 
+// 装置を開く・ストリーマーを作る関数（setupDevice，getTxStreamer など）の失敗の理由．
+// それらの関数は失敗のとき null のハンドラを返し，理由はここに置く．D は ezsdrLastSetupError（sources.cpp）で読む．
+// 設定の処理は main スレッドだけで走る（source/app.d の mainImpl）ので，ロックしない．
+inline std::string& setupErrorStorage() { static std::string s; return s; }
+
+// 例外を止めた入口から呼ぶ．どれも例外を出さない
+inline void setSetupError(char const* msg) noexcept
+{
+    try { setupErrorStorage() = msg; } catch(...) {}
+}
+
+// 例外を止める入口で使う: try { return impl(...); } catch(...) { ezsdr::setSetupErrorFromCurrent(); } return {nullptr};
+inline void setSetupErrorFromCurrent() noexcept
+{
+    try { throw; }
+    catch(std::exception const& e) { setSetupError(e.what()); }
+    catch(...) { setSetupError("unknown C++ exception"); }
+}
+
 template<class... A> std::string cat(A const&... a)
 {
     std::ostringstream os;

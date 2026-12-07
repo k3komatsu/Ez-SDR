@@ -84,6 +84,7 @@ class UHDRFNoC : IDevice
         this._name = name;
         this.configJSON = configJSON;
         this.handler = setupDevice(name.toStringz(), JSONValue(configJSON).toString().toStringz());
+        if(this.handler._payload is null) throw lastSetupFailure("devices." ~ name);
     }
 
 
@@ -143,9 +144,11 @@ class UHDRFNoC : IDevice
         if(args[0] == "TX") {
             if(streamerType == "replay") {
                 auto shndlr = getTxReplayStreamer(streamerName.toStringz(), cast() handler, index);
+                if(shndlr._payload is null) throw lastSetupFailure(format!"devices.%s.tx-streamers[%s]"(this._name, index));
                 return new TxReplayStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
             } else if(streamerType == "default") {
                 auto shndlr = getTxDefaultStreamer(streamerName.toStringz(), cast() handler, index);
+                if(shndlr._payload is null) throw lastSetupFailure(format!"devices.%s.tx-streamers[%s]"(this._name, index));
                 auto et = getTxStreamerElementType(shndlr);
                 if(et == StreamerElementType.ComplexFloat32)
                     return new TxDefaultStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
@@ -166,6 +169,7 @@ class UHDRFNoC : IDevice
         } else {
             if(streamerType == "default") {
                 auto shndlr = getRxDefaultStreamer(streamerName.toStringz(), cast() handler, index);
+                if(shndlr._payload is null) throw lastSetupFailure(format!"devices.%s.rx-streamers[%s]"(this._name, index));
                 auto et = getRxStreamerElementType(shndlr);
                 if(et == StreamerElementType.ComplexFloat32)
                     return new RxDefaultStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
@@ -181,6 +185,7 @@ class UHDRFNoC : IDevice
                 }
             } else if(streamerType == "replay") {
                 auto shndlr = getRxReplayStreamer(streamerName.toStringz(), cast() handler, index);
+                if(shndlr._payload is null) throw lastSetupFailure(format!"devices.%s.rx-streamers[%s]"(this._name, index));
                 return new RxReplayStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
             } else {
                 enforce(0, "Unsupported RX streamer type: '" ~ streamerType ~ "' for streamer " ~ streamerName ~ ". Acceptable types are ['default', 'replay'].");

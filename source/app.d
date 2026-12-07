@@ -165,6 +165,17 @@ void mainImpl(C)(JSONValue[string] settings)
     JSONValue[] deviceList = getListOrAAFromJSON(settings["devices"]);
     JSONValue[] controllerList = getListOrAAFromJSON(settings["controllers"]);
 
+    // 後片付けは装置を開く前に登録する．2 台目の setup が失敗したときも，開いた 1 台目を閉じる
+    shared(IDevice)[] keepDevices;   // 後片付けで，スレッドが終わらなかった装置を入れる
+    scope(exit) {
+        foreach(tag, dev; devs) {
+            if(keepDevices.canFind!(d => d is dev.get)) continue;
+            (cast()dev.get).destruct();
+        }
+
+        devs = null;
+    }
+
     // Deviceの構築
     foreach(JSONValue deviceSettings; deviceList) {
         auto tag = deviceSettings["name"].str;
@@ -176,15 +187,6 @@ void mainImpl(C)(JSONValue[string] settings)
         newdev.setup(tag, deviceSettings.object);
         devs[tag] = cast(shared)newdev;
         std.stdio.stdout.flush();
-    }
-    shared(IDevice)[] keepDevices;   // 後片付けで，スレッドが終わらなかった装置を入れる
-    scope(exit) {
-        foreach(tag, dev; devs) {
-            if(keepDevices.canFind!(d => d is dev.get)) continue;
-            (cast()dev.get).destruct();
-        }
-
-        devs = null;
     }
 
     // Controllerの構築

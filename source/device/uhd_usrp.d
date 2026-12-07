@@ -74,6 +74,7 @@ class UHDMultiUSRP : IDevice
     {
         this._name = name;
         this.handler = setupDevice(name.toStringz(), JSONValue(configJSON).toString().toStringz());
+        if(this.handler._payload is null) throw lastSetupFailure("devices." ~ name);
     }
 
 
@@ -124,6 +125,7 @@ class UHDMultiUSRP : IDevice
 
         if(args[0] == "TX") {
             auto shndlr = getTxStreamer(streamerName.toStringz(), cast() handler, index);
+            if(shndlr._payload is null) throw lastSetupFailure(format!"devices.%s.tx-streamers[%s]"(this._name, index));
             if(getTxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat32)
                 return new TxStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
             else if(getTxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat64)
@@ -138,6 +140,7 @@ class UHDMultiUSRP : IDevice
             }
         } else {
             auto shndlr = getRxStreamer(streamerName.toStringz(), cast() handler, index);
+            if(shndlr._payload is null) throw lastSetupFailure(format!"devices.%s.rx-streamers[%s]"(this._name, index));
             if(getRxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat32)
                 return new RxStreamerImpl!(Complex!float)(streamerName, cast(shared) this, shndlr);
             else if(getRxStreamerElementType(shndlr) == StreamerElementType.ComplexFloat64)

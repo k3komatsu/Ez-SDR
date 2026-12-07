@@ -12,6 +12,8 @@
 #include <uhd/utils/graph_utils.hpp>
 #include <uhd/utils/math.hpp>
 #include <string>
+#include <memory>
+#include <format>
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <algorithm>
@@ -942,6 +944,9 @@ struct Device
                 for(size_t i = 0; i < baps.size(); ++i) {
                     // 指定ブロックから伸びているstatic connectionをすべて接続する
                     auto edges = uhd::rfnoc::get_block_chain(graph, baps[i].id, baps[i].port, false);
+                    // 静的な接続が無いと get_block_chain は空を返す（UHD 4.7〜4.11 とも）．back() の前に断る
+                    if(edges.empty())
+                        throw std::runtime_error(std::format("no static connection to {}:{} (UHD has no static connection there).", baps[i].id.to_string(), baps[i].port));
                     for(auto& edge: edges) {
                         // SEPブロックはスキップする
                         if(uhd::rfnoc::block_id_t(edge.src_blockid).match("SEP") || uhd::rfnoc::block_id_t(edge.dst_blockid).match("SEP"))
@@ -1039,6 +1044,9 @@ struct Device
                 for(size_t i = 0; i < baps.size(); ++i) {
                     // 指定ブロックから伸びているstatic connectionをすべて接続する
                     auto edges = uhd::rfnoc::get_block_chain(graph, baps[i].id, baps[i].port, true);
+                    // 静的な接続が無いと get_block_chain は空を返す（UHD 4.7〜4.11 とも）．back() の前に断る
+                    if(edges.empty())
+                        throw std::runtime_error(std::format("no static connection from {}:{} (UHD has no static connection there).", baps[i].id.to_string(), baps[i].port));
                     for(auto& edge: edges) {
                         // SEPブロックはスキップする
                         if(uhd::rfnoc::block_id_t(edge.src_blockid).match("SEP") || uhd::rfnoc::block_id_t(edge.dst_blockid).match("SEP"))
@@ -1352,7 +1360,7 @@ struct RxReplayStreamerHandler
 };
 
 
-DeviceHandler setupDevice(
+static DeviceHandler setupDeviceImpl(
     char const* name,
     char const* configJSON
 )
@@ -1363,7 +1371,8 @@ DeviceHandler setupDevice(
     std::vector<std::string> clockref = config.value("clockref", std::vector<std::string>{});
     std::vector<std::string> timeref = config.value("timeref", std::vector<std::string>{});
 
-    Device* dev = new Device;
+    std::unique_ptr<Device> devHolder(new Device);   // 途中で例外が出ても解放する
+    Device* dev = devHolder.get();
     dev->name = name;
     dev->config = config;
     dev->args = args;
@@ -1390,57 +1399,84 @@ DeviceHandler setupDevice(
 
     dev->setupRadios(config);
 
-    DeviceHandler handler = {dev};
+    DeviceHandler handler = {devHolder.release()};
     return handler;
+}
+
+
+// 失敗のとき null のハンドラを返し，理由は ezsdr::setSetupError に置く（D が ConfigError にする）
+DeviceHandler setupDevice(char const* name, char const* configJSON)
+{
+    try { return setupDeviceImpl(name, configJSON); }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return DeviceHandler{nullptr};
+}
+
+
+// streamers[index] を T として返す．範囲外と種類の違いは例外にする（getXxxStreamer が止める）
+template<class T, class V>
+static T* pickStreamer(V& v, uint32_t index, char const* name, char const* kind)
+{
+    if(index >= v.size())
+        throw std::runtime_error(std::format("streamer index {} is out of range ({} {} streamers are configured).", index, v.size(), kind));
+    T* s = dynamic_cast<T*>(v[index]);
+    if(!s)
+        throw std::runtime_error(std::format("{} streamer #{} does not have the requested type (check \"type\" in the config).", kind, index));
+    s->name = name;
+    return s;
 }
 
 
 
 TxReplayStreamerHandler getTxReplayStreamer(char const* name, DeviceHandler handler, uint32_t index)
 {
-    Device* dev = handler.dev;
-
-    TxReplayStreamerHandler tx_handler;
-    tx_handler.streamer = dynamic_cast<TxReplayStreamer*>(dev->tx_streamer_objects[index]);
-    if(tx_handler.streamer) tx_handler.streamer->name = name;
-
-    return tx_handler;
+    // 失敗のとき null のハンドラを返し，理由は ezsdr::setSetupError に置く（D が ConfigError にする）
+    try {
+        TxReplayStreamerHandler h;
+        h.streamer = pickStreamer<TxReplayStreamer>(handler.dev->tx_streamer_objects, index, name, "tx");
+        return h;
+    }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return TxReplayStreamerHandler{nullptr};
 }
 
 
 TxDefaultStreamerHandler getTxDefaultStreamer(char const* name, DeviceHandler handler, uint32_t index)
 {
-    Device* dev = handler.dev;
-
-    TxDefaultStreamerHandler tx_handler;
-    tx_handler.streamer = dynamic_cast<TxDefaultStreamer*>(dev->tx_streamer_objects[index]);
-    if(tx_handler.streamer) tx_handler.streamer->name = name;
-
-    return tx_handler;
+    // 失敗のとき null のハンドラを返し，理由は ezsdr::setSetupError に置く（D が ConfigError にする）
+    try {
+        TxDefaultStreamerHandler h;
+        h.streamer = pickStreamer<TxDefaultStreamer>(handler.dev->tx_streamer_objects, index, name, "tx");
+        return h;
+    }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return TxDefaultStreamerHandler{nullptr};
 }
 
 
 RxDefaultStreamerHandler getRxDefaultStreamer(char const* name, DeviceHandler handler, uint32_t index)
 {
-    Device* dev = handler.dev;
-
-    RxDefaultStreamerHandler rx_handler;
-    rx_handler.streamer = dynamic_cast<RxDefaultStreamer*>(dev->rx_streamer_objects[index]);
-    if(rx_handler.streamer) rx_handler.streamer->name = name;
-
-    return rx_handler;
+    // 失敗のとき null のハンドラを返し，理由は ezsdr::setSetupError に置く（D が ConfigError にする）
+    try {
+        RxDefaultStreamerHandler h;
+        h.streamer = pickStreamer<RxDefaultStreamer>(handler.dev->rx_streamer_objects, index, name, "rx");
+        return h;
+    }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return RxDefaultStreamerHandler{nullptr};
 }
 
 
 RxReplayStreamerHandler getRxReplayStreamer(char const* name, DeviceHandler handler, uint32_t index)
 {
-    Device* dev = handler.dev;
-
-    RxReplayStreamerHandler rx_handler;
-    rx_handler.streamer = dynamic_cast<RxReplayStreamer*>(dev->rx_streamer_objects[index]);
-    if(rx_handler.streamer) rx_handler.streamer->name = name;
-
-    return rx_handler;
+    // 失敗のとき null のハンドラを返し，理由は ezsdr::setSetupError に置く（D が ConfigError にする）
+    try {
+        RxReplayStreamerHandler h;
+        h.streamer = pickStreamer<RxReplayStreamer>(handler.dev->rx_streamer_objects, index, name, "rx");
+        return h;
+    }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return RxReplayStreamerHandler{nullptr};
 }
 
 

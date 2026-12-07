@@ -1,6 +1,7 @@
 #include <uhd/usrp/multi_usrp.hpp>
 #include <nlohmann/json.hpp>
 #include <uhd/types/ref_vector.hpp>
+#include <memory>
 #include <string>
 #include <chrono>
 #include <format>
@@ -318,13 +319,14 @@ void setupRxChannels(Device& dev, nlohmann::json& config)
 }
 
 
-DeviceHandler setupDevice(char const* name, char const* configJSON)
+static DeviceHandler setupDeviceImpl(char const* name, char const* configJSON)
 {
     nlohmann::json config = nlohmann::json::parse(configJSON);
 
     std::string args = config.value("args", "");
 
-    Device* dev = new Device;
+    std::unique_ptr<Device> devHolder(new Device);   // 途中で例外が出ても解放する
+    Device* dev = devHolder.get();
     dev->name = name;
     dev->config = config;
 
@@ -394,11 +396,20 @@ DeviceHandler setupDevice(char const* name, char const* configJSON)
         }
     }
     
-    return DeviceHandler{dev};
+    return DeviceHandler{devHolder.release()};
 }
 
 
-TxStreamerHandler getTxStreamer(char const* name, DeviceHandler handler, uint index)
+// 失敗のとき null のハンドラを返し，理由は ezsdr::setSetupError に置く（D が ConfigError にする）
+DeviceHandler setupDevice(char const* name, char const* configJSON)
+{
+    try { return setupDeviceImpl(name, configJSON); }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return DeviceHandler{nullptr};
+}
+
+
+static TxStreamerHandler getTxStreamerImpl(char const* name, DeviceHandler handler, uint index)
 {
     auto dev = handler.dev;
     auto streamer_settings = dev->config["tx-streamers"][index];
@@ -406,7 +417,8 @@ TxStreamerHandler getTxStreamer(char const* name, DeviceHandler handler, uint in
         throw std::runtime_error(std::format("tx-streamers[{}] is not an object.", index));
     }
 
-    TxStreamer* txstreamer = new TxStreamer;
+    std::unique_ptr<TxStreamer> txHolder(new TxStreamer);
+    TxStreamer* txstreamer = txHolder.get();
     txstreamer->dev = dev;
     txstreamer->name = name;
     // RFNoC の装置（X3xx など）は rfnoc_graph の property tree に /blocks がある．UHD 4.7〜4.11 の multi_usrp_rfnoc は
@@ -438,16 +450,25 @@ TxStreamerHandler getTxStreamer(char const* name, DeviceHandler handler, uint in
     md.has_time_spec = false;
     txstreamer->md = md;
 
-    TxStreamerHandler dst(txstreamer);
+    TxStreamerHandler dst(txHolder.release());
     return dst;
 }
 
 
-RxStreamerHandler getRxStreamer(char const* name, DeviceHandler handler, uint index)
+TxStreamerHandler getTxStreamer(char const* name, DeviceHandler handler, uint index)
+{
+    try { return getTxStreamerImpl(name, handler, index); }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return TxStreamerHandler{nullptr};
+}
+
+
+static RxStreamerHandler getRxStreamerImpl(char const* name, DeviceHandler handler, uint index)
 {
     auto dev = handler.dev;
     auto streamer_settings = dev->config["rx-streamers"][index];
-    RxStreamer* rxstreamer = new RxStreamer;
+    std::unique_ptr<RxStreamer> rxHolder(new RxStreamer);
+    RxStreamer* rxstreamer = rxHolder.get();
     rxstreamer->dev = dev;
     rxstreamer->name = name;
 
@@ -483,8 +504,16 @@ RxStreamerHandler getRxStreamer(char const* name, DeviceHandler handler, uint in
     md.has_time_spec = false;
     rxstreamer->md = md;
 
-    RxStreamerHandler dst(rxstreamer);
+    RxStreamerHandler dst(rxHolder.release());
     return dst;
+}
+
+
+RxStreamerHandler getRxStreamer(char const* name, DeviceHandler handler, uint index)
+{
+    try { return getRxStreamerImpl(name, handler, index); }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return RxStreamerHandler{nullptr};
 }
 
 
