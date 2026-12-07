@@ -17,14 +17,18 @@ RUN <<'EOF'
     fi
 EOF
 
-# install bladeRF
+# install bladeRF (libbladeRF 2.6.0 = タグ2025.10。bladeRF-cliはビルダー段に残す。実機試験の最初に版とFPGAを読むのに使う)
+# 2025.10のhost/utilitiesはbladeRF-fskのサブモジュールとlibcurl(bladeRF-update)・ncurses(bladeRF-power)を要求するので、
+# ライブラリとbladeRF-cliだけを作る(ランタイム段に入るのはlddが拾うlibbladeRF.soとその依存だけ)
 RUN <<EOF
     set -e
     cd ~
     mkdir -p tmp
     cd tmp
-    git clone -b 2023.02 https://github.com/Nuand/bladeRF.git ./bladeRF
+    git clone --depth 1 -b 2025.10 https://github.com/Nuand/bladeRF.git ./bladeRF
     cd bladeRF/host
+    sed -i 's|^add_subdirectory(utilities)|add_subdirectory(utilities/bladeRF-cli)|' CMakeLists.txt
+    grep -q '^add_subdirectory(utilities/bladeRF-cli)' CMakeLists.txt
     mkdir build
     cd build
     # CMake 4はcmake_minimum_required<3.5を拒否し、GCC 15は-Werrorで落ちる(Ubuntu 26.04)
@@ -32,15 +36,6 @@ RUN <<EOF
     make
     make install
     ldconfig
-    cd /opt
-    # mkdir bladeRF
-    # cd bladeRF
-    # wget https://www.nuand.com/fx3/bladeRF_fw_v2.4.0.img
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedxA4.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedxA5.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedxA9.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedx40.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedx115.rbf
 EOF
 
 # install HackRF (One / Pro)
@@ -115,7 +110,6 @@ COPY --from=builder /bundle /bundle
 COPY --from=builder /ld.so /lib64/ld-linux-x86-64.so.2
 COPY docker/v3_prebuild/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
-# COPY --from=0 /opt/bladeRF /opt/bladeRF
 ENV LD_LIBRARY_PATH=/bundle/lib/x86_64-linux-gnu:/bundle/usr/lib/x86_64-linux-gnu:/bundle/usr/local/lib
 WORKDIR /work
 ENTRYPOINT ["/entrypoint.sh"]

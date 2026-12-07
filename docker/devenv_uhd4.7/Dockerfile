@@ -1,27 +1,21 @@
 FROM ghcr.io/k3komatsu/uhd:v4.7
 
-# install bladeRF
+# install bladeRF (libbladeRF 2.6.0 = タグ2025.10。docker/v3_prebuild/Dockerfileと同じ。ライブラリとbladeRF-cliだけを作る)
 RUN <<EOF
+    set -e
     cd ~
     mkdir -p tmp
     cd tmp
-    git clone -b 2023.02 https://github.com/Nuand/bladeRF.git ./bladeRF
+    git clone --depth 1 -b 2025.10 https://github.com/Nuand/bladeRF.git ./bladeRF
     cd bladeRF/host
+    sed -i 's|^add_subdirectory(utilities)|add_subdirectory(utilities/bladeRF-cli)|' CMakeLists.txt
+    grep -q '^add_subdirectory(utilities/bladeRF-cli)' CMakeLists.txt
     mkdir build
     cd build
     cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DINSTALL_UDEV_RULES=ON -DBLADERF_GROUP=root ../
     make
     make install
     ldconfig
-    cd /opt
-    # mkdir bladeRF
-    # cd bladeRF
-    # wget https://www.nuand.com/fx3/bladeRF_fw_v2.4.0.img
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedxA4.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedxA5.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedxA9.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedx40.rbf
-    # wget https://www.nuand.com/fpga/v0.15.3/hostedx115.rbf
 EOF
 
 # install HackRF (One / Pro)
