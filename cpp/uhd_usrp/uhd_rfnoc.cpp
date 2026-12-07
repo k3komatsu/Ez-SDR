@@ -390,8 +390,23 @@ struct TxReplayStreamer : Streamer
 
     void stopTransmit()
     {
-        for(uint32_t i = 0; i < this->num_channels; ++i)
-            this->replay_ctrl[i]->stop(this->replay_chan[i]);
+        // 1チャネルの失敗で残りのチャネルの停止を飛ばさない．ループ内の記録は例外を外に出さず，文面は全チャネルを試したあとで組み立てる
+        std::vector<std::pair<uint32_t, std::string>> failed;
+        for(uint32_t i = 0; i < this->num_channels; ++i) {
+            try { this->replay_ctrl[i]->stop(this->replay_chan[i]); }
+            catch(std::exception const& e) { try { failed.emplace_back(i, e.what()); } catch(...) {} }
+            catch(...) { try { failed.emplace_back(i, "unknown exception"); } catch(...) {} }
+        }
+        if(failed.empty()) return;
+        // 記録簿は文面の先頭を残すので，失敗したチャネルの番号を先頭にまとめる
+        std::string ids, details;
+        for(auto const& [ch, what]: failed) {
+            ids += (ids.empty() ? "" : ", ") + std::to_string(ch);
+            details += " [channel " + std::to_string(ch) + ": " + what + "]";
+        }
+        std::string msg = "Replay stop failed on channel(s) " + ids + " of " + std::to_string(this->num_channels) + ".";
+        if(failed.size() < this->num_channels) msg += " stop was sent to the other channels.";
+        throw std::runtime_error(msg + details);
     }
 
 
@@ -1488,7 +1503,10 @@ void destroyDevice(DeviceHandler& handler)
         // TxReplayStreamerだったらstopTransmitを呼ぶ
         auto tx_replay_streamer = dynamic_cast<TxReplayStreamer*>(streamer);
         if(tx_replay_streamer) {
-            tx_replay_streamer->stopTransmit();
+            // 失敗しても残りのストリーマーの停止とdeleteまで進む（例外が出るとstd::terminateになる）
+            try { tx_replay_streamer->stopTransmit(); }
+            catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] destroyDevice: Replay stopTransmit failed: " << e.what() << std::endl; reportException(tx_replay_streamer->name, "destroyDevice Replay stopTransmit", e.what()); }
+            catch(...) { std::cout << "[uhd_rfnoc.cpp] destroyDevice: Replay stopTransmit failed: unknown exception" << std::endl; reportException(tx_replay_streamer->name, "destroyDevice Replay stopTransmit", "unknown exception"); }
         }
     }
 

@@ -19,6 +19,7 @@
 * 設定JSONの不備（`"devices"`・`"port"`の欠落，`"type"`の綴りの誤り，`streamers`の参照先がないなど）を，装置を開く前に検査し，場所つきの文面を標準エラーに出して終了コード1で終わるようにした．以前は何も出さずに落ちる（終了コード139）ことがあった．あわせて`--port`が32767より大きい値を受けなかった不具合を直した（#31 段階1）
 * 設定JSONのキーごとの型・必須・値の検査と，読まれないキー（綴りの誤りなど）の警告を加えた．以前は動いていた5種類の設定（`MultiUSRP`・`HackRF`の不正な`"mode"`，`CyclicTX`の`"alignSize"`，`"streamers": []`，`MultiUSRP`の`"mode"`と逆向きのストリーマー）と，32を超えるチャネル数は断る．設定例と`docs/v3.md`から，読まれない`"syncmode"`を消した（#31 段階2）
 * 装置を開いたあとのUHDの失敗（装置が見つからない，`"clockref"`などの名前が無い，チャネルが範囲外，レートを受けない，RFNoCのブロック名が無い，ストリーマーの作成の失敗）を，`terminate called after throwing an instance of ...`で落ちずに，場所つきのエラー（`[EzSDR] Invalid config: devices.<名前>: `で始まり，UHDの文面が続く）と終了コード1にした．`MultiUSRP`と`UHD_RFNoC`が対象（#31 段階3）
+* `UHD_RFNoC`の送信Replayの停止で，あるチャネルの停止が失敗しても，残りのチャネルに停止を試すようにした．サーバの終了時（起動に失敗したあとの片付けを含む）に停止が失敗しても，`std::terminate`で落ちずに，残りのストリーマーの停止と装置の破棄まで進む（#30）
 * `CyclicRX`の受信結果の取得が，受信が始まっていない，装置からサンプルが届かない，などのときに永久に待ってサーバが止まる不具合を修正．今は，すぐ，または60秒で諦めて長さ0の結果を返す．Pythonクライアントの`receiveResponseOnly`の`assert`は`RuntimeError`にした（#16）
 * Pythonクライアントと使用例の不具合を修正（#29）．`test_jupyter_TX1_RX1.ipynb`の`dtype=`，`onTime`の負の時刻，`sigdatafmt.compress`の全部0の信号，`docs/v3.md`の生のソケットの例とバイト列の説明．使えなかった`SimpleClientWithTimeSeriesPlot`などを削除
 * サーバの終わらせ方を修正（#22，#38）．`docker stop`（SIGTERM）でも終了の処理が走る．一時停止中・起動前のスレッドも止まる．終わらないスレッドの装置は破棄しない
