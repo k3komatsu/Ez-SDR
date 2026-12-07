@@ -78,13 +78,17 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 **12/7 の試験の決定（2026-12-06、オーナー決定）：** master のイメージは、当日の朝に master の最新から作り直す（`ezsdr-rxreplay:uhd4.11` は 5e624c4 の古いもの）。#16 の H1〜H7 は、#9 の T1〜T6 と E1〜E5 のあと、余裕があれば行う。さらに余裕があれば、#27 の B1、B3、B6 の「変更前」（置き換え前の LoopDRAM）の結果を、master のイメージで取っておく（手順は #27 のコメント）。master の未確認の直し（#26、#38、#16、#19〜#21、#25、#31、#33、#18）の手順書は `client/examples/master_bench/`（README の M1〜M12 と、台本 `master_bench.py`）。試す順番は README の冒頭にある（M1 の #26、M2 の #38 と #22、M3 の #16 を先に）。
 
-**2026-12-07 の実機試験はこの PC（usrp-lnx03）で、Claude が回す**（2026-12-06、オーナー決定）。オーナーは、配線とアッテネータの確認と、送信のたびの了承を担当する。当日の順番、道具、オーナーに打ってもらう 10 GbE の設定のコマンドは、リポジトリの外の `~/local_work/bench-2026-12-07/RUNBOOK.md` にある。Python の環境は `~/local_work/venv-ezsdr-bench`、master のイメージは `ezsdr-master:uhd4.11`（238cb6a）である。電波が消えたかは、X300 を別の Ez-SDR サーバ（ポート 8889）で開いて見る（X310 と X300 が 1 台ずつ使える。駄目なら HackRF One）。2 台あるので、master_bench の M12（#18）も行える。#39（配布イメージの土台を busybox に。master 9cb7d33）は、12/7 に短く確かめる（X300 の受信器を `ezsdr-slim:uhd4.11` で動かし、X310 で T2 の 10 MS/s を 1 回）。確かめるまでリリースしない。 先に master のイメージで #9 の T1〜T6 を行い、その後 `work/err-uhd` の 5bf4862 から作ったイメージで E1〜E5 を行う。late command の予約し直し（bfef8e8、E2a〜E2g）は 12/7 には試さず、後の機会に試す。実機で確かめたら、`work/err-uhd` を master に載せ直して取り込み、worktree とブランチを消す。
+**実機試験はこの PC（usrp-lnx03）で、Claude が回す**（2026-12-06、オーナー決定）。使える台は X310 ではなく、v4 と共用の X300 2 台（#1 347D545、192.168.40.36、slot A に OBX。#2 347D541、192.168.47.37、slot A に UBX-160 v2。どちらも slot B は空、FPGA 39.3、UHD 4.10。OctoClock-G が REF と PPS に入っている）。PC の UHD は FPGA と合わないので、UHD のコマンドは `ezsdr-v4-dev:uhd4.10` の中で打ち、サーバのイメージも UHD 4.10 で作る（`ezsdr-master:uhd4.10` が 238cb6a、`ezsdr-err:uhd4.10` が 5bf4862、`ezsdr-slim:uhd4.10` が 9cb7d33）。台の決まり、道具、順番は、リポジトリの外の `~/local_work/bench-2026-12-07/RUNBOOK.md`、結果は同じ場所の `results/RESULTS.md` にある。
+
+**12/7 に済んだもの（#2 の slot A の折り返し。結果は各 issue のコメント）：** M4、M6a、M6c、M11、M7a〜c、M3-H6、M1、E4a、#39 の受信だけの確認は合格。E1b は負荷なしでは overflow が起きず、判定なし（共用の PC に負荷をかけるには了承が要る）。M12 は 2 台が開けることだけ確かめた（#18 の修正の効果は、PLL のロック失敗を起こさずには見られない）。
+
+**残り（#9 T1〜T6、E1a、E4b、E5、#39 の T2、M3-H1〜H5・H7、M5、M6b、M8〜M10、#27 の B1・B3・B6、M2、E3、E7b）：** どれも slot A で送り slot B で受ける RFNoC の設定か、2 チャネルか、外の受信器が要る。#2 の UBX を #1 の slot B に移してから行う（12/7、オーナー決定：子基板は今日は移さない。移す日はオーナーが決める）。移すと #2 に子基板が無くなるので、外の受信器が要るもの（M2、E3、E7b、#27、M10c）は、その時に HackRF・アナライザ・子基板を戻すのどれにするかをオーナーに聞く。late command の予約し直し（bfef8e8、E2a〜E2g）は、その後の機会に試す。実機で確かめたら、`work/err-uhd` を master に載せ直して取り込み、worktree とブランチを消す。
 
 段階 5（`default` 送信の underflow、seq error、time error）：**`work/err-uhd` にコミット済み（cbfac6c。Sol のレビューと Opus の確かめ直しを通した）。** 通知は 10 ms 以上の間隔で読む（B2xx では空の読み取りも重いため）。RFNoC でない装置は待ち行列を共有するので、出どころを装置（`USRP0:TX`）とチャネル番号にする。実機の手順は err_bench の E9（送信の速さは master のイメージと `U` の数で比べる）。
 
 段階 6（文書）：**`work/err-uhd` にコミット済み（11f913c）。** `docs/v3.md` の TCP の例が版数を送らず、長さを big-endian で書いていたのを直した（Python クライアントと同じバイト列になることを確かめた）。`changelog/v3.0.N.md` はリリースのときに書く。
 
-#15 のコードと文書は、すべて `work/err-uhd` にある。次は実機での確認（E1〜E9）と、master への取り込み。12/7 のイメージは作ってある（`ezsdr-rxreplay:uhd4.11` が master、`ezsdr-err:uhd4.11` が 5bf4862。ラベル `ezsdr.commit`）。
+#15 のコードと文書は、すべて `work/err-uhd` にある。次は実機での確認（E1〜E9）と、master への取り込み。実機のイメージは上の UHD 4.10 のもの。
 
 後に回すもの：受信が流れてこないときの待ち方（#16）。
 
