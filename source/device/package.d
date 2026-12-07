@@ -13,6 +13,12 @@ import types;
 extern(C) const(char)* ezsdrLastSetupError() nothrow @nogc;
 
 
+/// setParam の値（JSON）の読み取り（cpp/uhd_usrp/param_value.hpp）．D の unittest が確かめるための入口．UHD には触れない．
+/// 成功なら 0（value と，対象の数。指定が無ければ 0）．断るなら 1 で，理由を err に NUL 終端で入れる
+extern(C) int ezsdrParseParamValue(const(char)* key, const(char)* json, ulong jsonLen, const(char)* targetField,
+                                   double* value, ulong* ntargets, char* err, ulong errCap) nothrow @nogc;
+
+
 /// 場所と理由から，設定の不備のエラーを作る（"[EzSDR] Invalid config: " は app.d の main が付ける）
 auto setupFailure(const(char)[] loc, const(char)[] reason)
 {
@@ -379,4 +385,61 @@ unittest // setupFailure: 場所と理由を ": " でつなぐ．理由が空な
 {
     assert(setupFailure("devices.USRP0", "boom").msg == "devices.USRP0: boom");
     assert(setupFailure("devices.USRP0.rx-streamers[1]", "").msg == "devices.USRP0.rx-streamers[1]: unknown error");
+}
+
+
+// setParam の値の読み取り（C++）。UHD は使わない
+unittest
+{
+    import std.string : fromStringz, toStringz;
+
+    // 成功なら null、断るなら理由を返す。v と n は読んだ値と対象の数
+    string parse(string key, string json, const(char)* field, out double v, out ulong n)
+    {
+        char[512] err;
+        if(ezsdrParseParamValue(key.toStringz, json.ptr, json.length, field, &v, &n, err.ptr, err.length) == 0) return null;
+        return fromStringz(err.ptr).idup;
+    }
+
+    double v;
+    ulong n;
+
+    // 数値だけ、{"value": ...}、対象つき
+    assert(parse("tx-freq", "2.45e9", "for-channels", v, n) is null && v == 2.45e9 && n == 0);
+    assert(parse("tx-freq", " 20 ", "for", v, n) is null && v == 20 && n == 0);
+    assert(parse("tx-gain", `{"value": 10}`, "for-channels", v, n) is null && v == 10 && n == 0);
+    assert(parse("tx-freq", `{"value": 2.45e9, "for-channels": [0, 1]}`, "for-channels", v, n) is null && v == 2.45e9 && n == 2);
+    assert(parse("rx-freq", `{"value": 1e9, "for": ["0/Radio#0:0"]}`, "for", v, n) is null && v == 1e9 && n == 1);
+    assert(parse("tx-freq", `{"value": 5, "for-channels": [3]}`, "for-channels", v, n) is null && n == 1);
+
+    // 生の NUL は読む前に断る（NUL 以降を黙って捨てない）
+    assert(parse("tx-gain", "10\0abc", "for", v, n) == "setParam tx-gain: invalid value: the value contains a NUL byte");
+
+    // JSON でない、数値でない、有限でない
+    enum p = "setParam tx-freq: invalid value: ";
+    assert(parse("tx-freq", "", "for", v, n) == p ~ "not valid JSON");
+    assert(parse("tx-freq", "abc", "for", v, n) == p ~ "not valid JSON");
+    assert(parse("tx-freq", "nan", "for", v, n) == p ~ "not valid JSON");
+    assert(parse("tx-freq", `"2.4e9"`, "for", v, n) == p ~ "must be a number or an object with 'value'");
+    assert(parse("tx-freq", "[1]", "for", v, n) == p ~ "must be a number or an object with 'value'");
+    assert(parse("tx-freq", "1e999", "for", v, n) !is null);
+    assert(parse("tx-freq", `{"value": "1"}`, "for", v, n) == p ~ "'value' must be a finite number");
+    assert(parse("tx-freq", `{"value": true}`, "for", v, n) == p ~ "'value' must be a finite number");
+    assert(parse("tx-freq", `{"for": ["0/Radio#0:0"]}`, "for", v, n) == p ~ "missing 'value'");
+
+    // 知らない項目（"time" など）。対象の名前は装置の型で決まる
+    assert(parse("tx-freq", `{"value": 1e9, "time": 1}`, "for", v, n) == p ~ "unknown field 'time'");
+    assert(parse("tx-freq", `{"value": 1e9, "for": ["0/Radio#0:0"]}`, "for-channels", v, n) == p ~ "unknown field 'for'");
+    assert(parse("tx-freq", `{"value": 1e9, "for-channels": [0]}`, "for", v, n) == p ~ "unknown field 'for-channels'");
+    assert(parse("tx-freq", `{"value": 1e9, "for-channels": [0]}`, null, v, n) == p ~ "unknown field 'for-channels'");
+
+    // 対象の書き方
+    enum ch = "'for-channels' must be a non-empty array of channel numbers";
+    assert(parse("tx-freq", `{"value": 1, "for-channels": 0}`, "for-channels", v, n) == p ~ ch);
+    assert(parse("tx-freq", `{"value": 1, "for-channels": []}`, "for-channels", v, n) == p ~ ch);
+    assert(parse("tx-freq", `{"value": 1, "for-channels": [-1]}`, "for-channels", v, n) == p ~ ch);
+    assert(parse("tx-freq", `{"value": 1, "for-channels": [0.5]}`, "for-channels", v, n) == p ~ ch);
+    assert(parse("tx-freq", `{"value": 1, "for-channels": ["0"]}`, "for-channels", v, n) == p ~ ch);
+    assert(parse("tx-freq", `{"value": 1, "for": "0/Radio#0:0"}`, "for", v, n) == p ~ "'for' must be a non-empty array of strings");
+    assert(parse("tx-freq", `{"value": 1, "for": [0]}`, "for", v, n) == p ~ "'for' must be a non-empty array of strings");
 }

@@ -70,6 +70,8 @@ USRPを制御する最も一般的な方法は，`MultiUSRP`デバイスイン�
 * `"tx-streamers": [...]`：コントローラインターフェイスが利用する送信ストリームをchannel番号で定義します．このchannel番号のリストは[`uhd::stream_args_t::channels`]([https://files.ettus.com/manual/structuhd_1_1stream__args__t.html](https://files.ettus.com/manual/structuhd_1_1stream__args__t.html#aebfb903c0cb6c040d78ef90917e55a61))に設定され，これを用いて[`uhd::tx_streamer`](https://files.ettus.com/manual/classuhd_1_1tx__streamer.html)が作成されます．たとえば`{ "channels": [0, 3] }`とすればchannel番号`0`と`3`を利用するストリームも定義可能です．
 * `"rx-streamers": [...]`：基本的には`"tx-streamers"`と同じで，受信用になります．
 
+実行中に周波数と利得を変えるとき（`setParam`の`tx-freq`，`rx-gain`など．`docs/v3.md`の「実行中に周波数と利得を変える」），対象は`"for-channels"`で書きます．数値だけなら，その向きに設定した全チャネルに効きます．周波数は，そのチャネルを含む`"tx-channels"`（`"rx-channels"`）の項目の`"lo_offset"`と`"int_n"`を，起動時と同じように使って合わせ直します．
+
 `"MultiUSRP"`デバイスインターフェイスで作成されるストリームは複数ありますので，これをコントローラに紐づける際には`"<DeviceName>:<TX or RX>:<Streamer Index>"`というように指定します．
 たとえば，デバイスインターフェイス名が`USRP0`であり，`"tx-streamers"`で設定した先頭のストリームをコントローラに紐づけたい場合は`"USRP0:TX:0"`とします．
 
@@ -149,6 +151,11 @@ USRP X系では，内部のFPGAに実装されているRFNoCのReplayBlockを用
 信号の長さは，このストリームの全チャネルで同じにします．違うと，そのストリームへの設定は断られ，前の信号が残ります（`TX_SIGNAL_REJECTED`，メッセージは`Replay TX signals must have the same length on all channels: ...`．出どころは，デバイスインターフェイス名が`USRP_TX0`なら`USRP_TX0:TX:0`です）．
 
 Replayが再生している間（開始してから，止めるか一時停止するまで．開始が断られたときは再生していません）は，再生中の信号と同じ長さへの差し替えだけを受けます．長さが違う設定は断られ（`TX_SIGNAL_REJECTED`，`cannot change the signal length while transmitting (playing N samples, got M); stop the transmission, set the signal, then start it again`），再生中の信号が続きます．長さを変えるには，止める → 設定 → 開始の順にします．同じ長さの差し替えは，書き込みの間は新旧の信号が混ざり，新しい信号は先頭からは始まりません．
+
+## UHD_RFNoC：周波数と利得の変更
+
+実行中に周波数と利得を変えるとき（`setParam`の`tx-freq`，`rx-gain`など．`docs/v3.md`の「実行中に周波数と利得を変える」），対象は`"for"`に，`"radios"`の`"for"`と同じ書き方でRadioのポートを書きます（`{"value": 2.45e9, "for": ["0/Radio#0:0"]}`）．数値だけなら，その向きに設定した全ポートに効きます．
+変えられるのは，`"radios"`のうち，その向きの`"tx-freq"`（`"rx-freq"`）を書いた項目の`"for"`に入っているポートです．周波数は，起動時と同じくRadioの周波数だけを合わせます（DDC，DUCの周波数は触りません）．`getParam`のキーは，`"for"`に書いた文字列です．`USRP_TX_LoopDRAM`は，書き下した後の`"radios"`で同じになります．
 
 ## UHD_RFNoC：Replayブロックを使った受信
 

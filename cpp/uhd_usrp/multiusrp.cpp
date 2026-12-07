@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <shared_mutex>
 #include <thread>
+#include <map>
+#include <climits>
 #include "addinfo.hpp"
 #include "../string.hpp"
 #include "../asynctaskpool.hpp"
@@ -16,12 +18,14 @@
 #include "../ezsdr_enums.hpp"
 #include "../errlog.hpp"
 #include "rx_grid.hpp"
+#include "param_value.hpp"
 
 
 namespace uhd_usrp_multiusrp
 {
 
 using ezsdr::reportException;
+using ezsdr::reportFailure;
 
 
 enum class Mode
@@ -549,6 +553,40 @@ ezsdr::StreamerElementType getRxStreamerElementType(RxStreamerHandler handler)
 }
 
 
+// 起動時の設定で，その向きに設定したチャネルと，それを含む設定の項目．同じチャネルが複数の項目にあれば，起動時と同じく後の項目
+static std::map<int, nlohmann::json const*> configuredChannels(Device const& dev, bool tx)
+{
+    std::map<int, nlohmann::json const*> m;
+    char const* key = tx ? "tx-channels" : "rx-channels";
+    bool dirOk = dev.mode == Mode::TRX || dev.mode == (tx ? Mode::TX : Mode::RX);
+    if(dirOk && dev.config.contains(key))
+        for(auto const& e: dev.config[key])
+            for(int c: e["for-channels"].get<std::vector<int>>()) m[c] = &e;
+    return m;
+}
+
+
+// setParam・getParam の対象（チャネルと，そのチャネルを含む設定の項目）．対象の指定が無ければ，その向きに設定した全チャネル
+static std::vector<std::pair<int, nlohmann::json const*>> pickChannels(Device const& dev, ezsdr::ParamKey k, ezsdr::ParamValue const* pv, std::string_view key, char const* verb)
+{
+    char const* dir = k.tx ? "TX" : "RX";
+    auto all = configuredChannels(dev, k.tx);
+    if(all.empty()) throw ezsdr::ParamReject(std::format("{} {}: this device has no {} channels", verb, key, dir));
+
+    std::vector<std::pair<int, nlohmann::json const*>> targets;
+    if(pv && pv->hasTargets) {
+        for(auto c: pv->channels) {
+            auto it = c <= INT_MAX ? all.find(static_cast<int>(c)) : all.end();
+            if(it == all.end()) throw ezsdr::ParamReject(std::format("{} {}: channel {} is not configured for {}", verb, key, c, dir));
+            targets.emplace_back(it->first, it->second);
+        }
+    } else {
+        targets.assign(all.begin(), all.end());
+    }
+    return targets;
+}
+
+
 void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char const* jsonvalue_, uint64_t jsonvaluelen, uint8_t const* info, uint64_t infolen)
 {
     // D側はnothrowなので，例外は必ずここで止める
@@ -556,9 +594,9 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
     Device* dev = handler.dev;
     std::string_view key(key_, keylen);
     std::string_view jsonstr(jsonvalue_, jsonvaluelen);
-    nlohmann::json value = nlohmann::json::parse(jsonstr);
 
     if(key == "set_time_unknown_pps_to_zero") {
+        ezsdr::requireJson(key, jsonstr);
         std::cout << "[multiusrp.cpp] set_time_unknown_pps_to_zero" << std::endl;
         dev->asyncTaskPool.removeDone();
         dev->asyncTaskPool.enqueue([dev](){
@@ -573,68 +611,46 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
             catch(...) { std::cout << "[multiusrp.cpp] set_time_unknown_pps_to_zero failed: unknown exception" << std::endl; reportException(dev->name, "set_time_unknown_pps_to_zero", "unknown exception"); }
         });
     }
-
-    if(key == "wait_set_time_unknown_pps") {
+    else if(key == "wait_set_time_unknown_pps") {
+        ezsdr::requireJson(key, jsonstr);
         std::cout << "[multiusrp.cpp] wait_set_time_unknown_pps" << std::endl;
         std::shared_lock<std::shared_mutex> lock(dev->timemtx);
         dev->asyncTaskPool.removeDone();
         std::cout << "[multiusrp.cpp] end wait_set_time_unknown_pps" << std::endl;
     }
+    else {
+        // 周波数と利得．UHD を呼ぶ前に，全対象の範囲を調べる（UHD は範囲外を黙って丸める）．1 つでも外なら何も変えない
+        auto k = ezsdr::parseParamKey(key);
+        if(!k) throw ezsdr::ParamReject(std::format("setParam: unknown key '{}'", key));
+        auto pv = ezsdr::parseParamValue(key, jsonstr, "for-channels");
+        auto targets = pickChannels(*dev, *k, &pv, key, "setParam");
+
+        // 時刻合わせの最中は待つ．これで，設定を変える文脈は一度に 1 つになる
+        std::shared_lock<std::shared_mutex> lock(dev->timemtx);
+        auto& u = *dev->usrp;
+
+        for(auto& [ch, cfg]: targets) {
+            auto who = "channel " + std::to_string(ch);
+            if(k->freq) ezsdr::checkParamRange(key, pv.value, k->tx ? u.get_tx_freq_range(ch) : u.get_rx_freq_range(ch), who);
+            else        ezsdr::checkParamRange(key, pv.value, k->tx ? u.get_tx_gain_range(ch) : u.get_rx_gain_range(ch), who);
+        }
+
+        for(auto& [ch, cfg]: targets) {
+            std::cout << "[multiusrp.cpp] setParam " << key << " = " << pv.value << " for the channel #" << ch << std::endl;
+            if(k->freq) {
+                // 起動時と同じく，そのチャネルの設定の "lo_offset" と "int_n" で合わせ直す
+                uhd::tune_request_t tr(pv.value, cfg->value("lo_offset", 0.0));
+                if(cfg->contains("int_n")) tr.args = uhd::device_addr_t("mode_n=integer");
+                if(k->tx) u.set_tx_freq(tr, ch); else u.set_rx_freq(tr, ch);
+            } else {
+                if(k->tx) u.set_tx_gain(pv.value, ch); else u.set_rx_gain(pv.value, ch);
+            }
+        }
     }
+    }
+    catch(ezsdr::ParamReject const& e) { reportFailure(ezsdr::COMMAND_REJECTED, handler.dev->name, "[multiusrp.cpp] ", e.what()); }
     catch(std::exception const& e) { std::cout << "[multiusrp.cpp] setParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "setParam", e.what()); }
     catch(...) { std::cout << "[multiusrp.cpp] setParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "setParam", "unknown exception"); }
-
-
-    // std::string_view jsonvalue(jsonvalue_, jsonvaluelen);
-    // nlohmann::json value = nlohmann::json::parse(jsonvalue);
-    // auto addinfo = parseAdditionalInfo(info, infolen);
-
-    // bool has_time_spec = addinfo.optCommandTimeInfo.size() > 0;
-    // uhd::time_spec_t time = uhd::time_spec_t(addinfo.optCommandTimeInfo.back().nsecs / 1000000000, (addinfo.optCommandTimeInfo.back().nsecs % 1000000000)/1000000000.0);
-
-    // int chindex = addinfo.optUSRPStreamerChannelInfo.size() > 0 ? addinfo.optUSRPStreamerChannelInfo.back().index : -1;
-
-    // if(key == "freq") {
-    //     double freq = value.get<double>();
-
-    //     uhd::tune_request_t tune_request;
-    //     tune_request = uhd::tune_request_t(freq, dev->lo_offset);
-
-    //     bool intN = dev->tuningIntN;
-    //     if(config.contains("integerN"))
-    //         intN = value["integerN"].get<bool>();
-
-    //     if(intN)
-    //         tune_request.args = uhd::device_addr_t("mode_n=integer");
-
-    //     if(has_time_spec) dev->usrp->set_command_time(time);
-
-    //     if(chindex < 0) {
-    //         for(int i = 0; i < dev->channels.size(); ++i)
-    //             dev->usrp->set_tx_freq(tune_request, dev->channels[i]);
-    //     } else {
-    //         dev->usrp->set_tx_freq(tune_request, dev->channels[chindex]);
-    //     }
-
-    //     if(has_time_spec) dev->usrp->clear_command_time();
-
-    //     dev->freq = freq;
-    //     dev->tuningIntN = intN;
-    // } else if(key == "gain") {
-    //     double gain = value.get<double>();
-
-    //     if(has_time_spec) dev->usrp->set_command_time(time);
-
-    //     if(chindex == -1) {
-    //         for(int i = 0; i < dev->channels.size(); ++i)
-    //             dev->usrp->set_tx_gain(gain, dev->channels[i]);
-    //     } else {
-    //         dev->usrp->set_tx_gain(gain, dev->channels[chindex]);
-    //     }
-
-    //     if(has_time_spec) dev->usrp->clear_command_time();
-    //     dev->gain = gain;
-    // }
 }
 
 
@@ -651,9 +667,22 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
             dev->asyncTaskPool.removeDone();
             std::cout << "[multiusrp.cpp] end wait_set_time_unknown_pps" << std::endl;
         }
+        else if(key != "set_time_unknown_pps_to_zero") {
+            auto k = ezsdr::parseParamKey(key);
+            if(!k) throw ezsdr::ParamReject(std::format("getParam: unknown key '{}'", key));
+            auto targets = pickChannels(*dev, *k, nullptr, key, "getParam");
+
+            std::shared_lock<std::shared_mutex> lock(dev->timemtx);
+            auto& u = *dev->usrp;
+            value = nlohmann::json::object();
+            for(auto& [ch, cfg]: targets)
+                value[std::to_string(ch)] = k->freq ? (k->tx ? u.get_tx_freq(ch) : u.get_rx_freq(ch))
+                                                    : (k->tx ? u.get_tx_gain(ch) : u.get_rx_gain(ch));
+        }
 
         return ezsdr::createString(value.dump());
     }
+    catch(ezsdr::ParamReject const& e) { reportFailure(ezsdr::COMMAND_REJECTED, handler.dev->name, "[multiusrp.cpp] ", e.what()); }
     catch(std::exception const& e) { std::cout << "[multiusrp.cpp] getParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "getParam", e.what()); }
     catch(...) { std::cout << "[multiusrp.cpp] getParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "getParam", "unknown exception"); }
     // 失敗の経路でも例外を出さない．空のStringはD側もC++側も空文字列として扱う

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <algorithm>
 #include <sstream>
+#include <map>
 
 #include "../string.hpp"
 #include "../asynctaskpool.hpp"
@@ -26,6 +27,7 @@
 #include "../ezsdr_enums.hpp"
 #include "../errlog.hpp"
 #include "rx_grid.hpp"
+#include "param_value.hpp"
 
 using namespace std::chrono_literals;
 
@@ -882,6 +884,14 @@ struct RxReplayStreamer : Streamer
 };
 
 
+// setParam・getParam の対象の Radio のポート．label は設定の "for" に書かれた文字列（getParam のキー）
+struct RadioTarget
+{
+    std::string label;
+    BlockAndPort bap;
+};
+
+
 struct Device
 {
     std::string name;
@@ -896,6 +906,10 @@ struct Device
 
     AsyncTaskPool asyncTaskPool;
     std::shared_mutex timemtx;      // set_time_unknown_pps実行中に他の動作を抑制するためのmutex
+
+    // setupRadios が実際にその向きを設定したポート（setParam・getParam の対象）．同じポートが複数の項目にあれば後の項目
+    std::map<std::pair<std::string, uint32_t>, RadioTarget> txRadios;
+    std::map<std::pair<std::string, uint32_t>, RadioTarget> rxRadios;
 
 
     ~Device()
@@ -1186,6 +1200,7 @@ struct Device
                 }
 
                 if(tx_freq >= 0) {
+                    this->txRadios[{bap.id.to_string(), bap.port}] = RadioTarget{radio_block_id_port, bap};
                     if(tx_args.size() > 0){
                         radio_ctrl->set_tx_tune_args(tx_args, bap.port);
                         std::cout << "\t* TX Tune Args: " << tx_args << std::endl;
@@ -1263,6 +1278,7 @@ struct Device
 
 
                 if(rx_freq >= 0) {
+                    this->rxRadios[{bap.id.to_string(), bap.port}] = RadioTarget{radio_block_id_port, bap};
                     if(rx_args.size() > 0){
                         radio_ctrl->set_rx_tune_args(rx_args, bap.port);
                         std::cout << "\t* RX Tune Args: " << rx_args << std::endl;
@@ -1515,6 +1531,46 @@ void destroyDevice(DeviceHandler& handler)
 }
 
 
+// setParam の "for" の要素．"<ブロック>:<ポート>"．ポートは全桁が数字で uint32_t に収まること（起動時の parseBlockAndPort は
+// 先頭の数字だけを読む・桁あふれで丸めるので，ここだけ厳しくする）．省略すると 0
+static BlockAndPort parseRadioPortStrict(std::string const& str)
+{
+    // block_id_t は NUL より後ろを見ないので，NUL を含む名前（JSON の \u0000）は断る
+    if(str.find('\0') != std::string::npos) throw std::runtime_error("the name contains a NUL byte");
+    auto pos = str.find(':');
+    if(pos == std::string::npos) return BlockAndPort{uhd::rfnoc::block_id_t(str), 0};
+
+    std::string digits = str.substr(pos + 1);
+    if(digits.empty() || digits.size() > 10 || digits.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error("the port must be a number");
+    unsigned long long port = std::stoull(digits);
+    if(port > UINT32_MAX) throw std::runtime_error("the port is too large");
+    return BlockAndPort{uhd::rfnoc::block_id_t(str.substr(0, pos)), static_cast<uint32_t>(port)};
+}
+
+
+static std::vector<RadioTarget> pickRadios(Device const& dev, ezsdr::ParamKey k, ezsdr::ParamValue const* pv, std::string_view key, char const* verb)
+{
+    char const* dir = k.tx ? "TX" : "RX";
+    std::vector<RadioTarget> all;
+    for(auto const& [id, t]: k.tx ? dev.txRadios : dev.rxRadios) all.push_back(t);
+    if(all.empty()) throw ezsdr::ParamReject(std::format("{} {}: this device has no {} channels", verb, key, dir));
+    if(!(pv && pv->hasTargets)) return all;
+
+    std::vector<RadioTarget> targets;
+    for(auto const& name: pv->names) {
+        BlockAndPort bap;
+        try { bap = parseRadioPortStrict(name); }
+        catch(std::exception const& e) { throw ezsdr::ParamReject(std::format("setParam {}: invalid value: '{}' is not a Radio port ({})", key, name, e.what())); }
+
+        auto it = std::find_if(all.begin(), all.end(), [&](RadioTarget const& t){ return t.bap.id == bap.id && t.bap.port == bap.port; });
+        if(it == all.end()) throw ezsdr::ParamReject(std::format("{} {}: {} is not configured for {}", verb, key, name, dir));
+        targets.push_back(*it);
+    }
+    return targets;
+}
+
+
 void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char const* value, uint64_t valuelen, uint8_t const* info, uint64_t infolen)
 {
     // D側はnothrowなので，例外は必ずここで止める
@@ -1522,9 +1578,9 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
         Device* dev = handler.dev;
         std::string_view key(key_, keylen);
         std::string_view jsonstr(value, valuelen);
-        nlohmann::json val = nlohmann::json::parse(jsonstr);
 
         if(key == "set_time_unknown_pps_to_zero") {
+            ezsdr::requireJson(key, jsonstr);
             std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero" << std::endl;
             dev->asyncTaskPool.removeDone();
             dev->asyncTaskPool.enqueue([dev](){
@@ -1544,14 +1600,42 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
                 catch(...) { std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero failed: unknown exception" << std::endl; reportException(dev->name, "set_time_unknown_pps_to_zero", "unknown exception"); }
             });
         }
-
-        if(key == "wait_set_time_unknown_pps") {
+        else if(key == "wait_set_time_unknown_pps") {
+            ezsdr::requireJson(key, jsonstr);
             std::cout << "[uhd_rfnoc.cpp] wait_set_time_unknown_pps" << std::endl;
             std::shared_lock<std::shared_mutex> lock(dev->timemtx);
             dev->asyncTaskPool.removeDone();
             std::cout << "[uhd_rfnoc.cpp] end wait_set_time_unknown_pps" << std::endl;
         }
+        else {
+            // 周波数と利得．UHD を呼ぶ前に，全対象の範囲を調べる（UHD は範囲外を黙って丸める）．1 つでも外なら何も変えない
+            auto k = ezsdr::parseParamKey(key);
+            if(!k) throw ezsdr::ParamReject(std::format("setParam: unknown key '{}'", key));
+            auto pv = ezsdr::parseParamValue(key, jsonstr, "for");
+            auto targets = pickRadios(*dev, *k, &pv, key, "setParam");
+
+            // 時刻合わせの最中は待つ．これで，設定を変える文脈は一度に 1 つになる
+            std::shared_lock<std::shared_mutex> lock(dev->timemtx);
+
+            std::vector<uhd::rfnoc::radio_control::sptr> radios;
+            for(auto& t: targets) {
+                auto radio = dev->graph->get_block<uhd::rfnoc::radio_control>(t.bap.id);
+                if(k->freq) ezsdr::checkParamRange(key, pv.value, k->tx ? radio->get_tx_frequency_range(t.bap.port) : radio->get_rx_frequency_range(t.bap.port), t.label);
+                else        ezsdr::checkParamRange(key, pv.value, k->tx ? radio->get_tx_gain_range(t.bap.port) : radio->get_rx_gain_range(t.bap.port), t.label);
+                radios.push_back(radio);
+            }
+
+            for(size_t i = 0; i < targets.size(); ++i) {
+                auto& radio = radios[i];
+                auto port = targets[i].bap.port;
+                std::cout << "[uhd_rfnoc.cpp] setParam " << key << " = " << pv.value << " for " << targets[i].label << std::endl;
+                // 周波数は起動時と同じく Radio の周波数だけを合わせる（DDC・DUC は触らない）
+                if(k->freq) { if(k->tx) radio->set_tx_frequency(pv.value, port); else radio->set_rx_frequency(pv.value, port); }
+                else        { if(k->tx) radio->set_tx_gain(pv.value, port);      else radio->set_rx_gain(pv.value, port); }
+            }
+        }
     }
+    catch(ezsdr::ParamReject const& e) { reportFailure(ezsdr::COMMAND_REJECTED, handler.dev->name, "[uhd_rfnoc.cpp] ", e.what()); }
     catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] setParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "setParam", e.what()); }
     catch(...) { std::cout << "[uhd_rfnoc.cpp] setParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "setParam", "unknown exception"); }
 }
@@ -1570,9 +1654,23 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
             dev->asyncTaskPool.removeDone();
             std::cout << "[uhd_rfnoc.cpp] end wait_set_time_unknown_pps" << std::endl;
         }
+        else if(key != "set_time_unknown_pps_to_zero") {
+            auto k = ezsdr::parseParamKey(key);
+            if(!k) throw ezsdr::ParamReject(std::format("getParam: unknown key '{}'", key));
+            auto targets = pickRadios(*dev, *k, nullptr, key, "getParam");
+
+            std::shared_lock<std::shared_mutex> lock(dev->timemtx);
+            value = nlohmann::json::object();
+            for(auto& t: targets) {
+                auto radio = dev->graph->get_block<uhd::rfnoc::radio_control>(t.bap.id);
+                value[t.label] = k->freq ? (k->tx ? radio->get_tx_frequency(t.bap.port) : radio->get_rx_frequency(t.bap.port))
+                                         : (k->tx ? radio->get_tx_gain(t.bap.port) : radio->get_rx_gain(t.bap.port));
+            }
+        }
 
         return ezsdr::createString(value.dump());
     }
+    catch(ezsdr::ParamReject const& e) { reportFailure(ezsdr::COMMAND_REJECTED, handler.dev->name, "[uhd_rfnoc.cpp] ", e.what()); }
     catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] getParam failed: " << e.what() << std::endl; reportException(handler.dev->name, "getParam", e.what()); }
     catch(...) { std::cout << "[uhd_rfnoc.cpp] getParam failed: unknown exception" << std::endl; reportException(handler.dev->name, "getParam", "unknown exception"); }
     // 失敗の経路でも例外を出さない．空のStringはD側もC++側も空文字列として扱う

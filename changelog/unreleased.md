@@ -26,6 +26,7 @@
 * サーバの終わらせ方を修正（#22，#38）．`docker stop`（SIGTERM）でも終了の処理が走る．一時停止中・起動前のスレッドも止まる．終わらないスレッドの装置は破棄しない
 * 配布イメージの土台をUbuntuからbusyboxにして小さくした（UHD 4.7で173MB→52MB，4.11で256MB→92MB）．`bash`と`apt`は無くなった（#39）
 * 命令のコマンドオプションの形を検査するようにした（#28）．長さの合わない時刻のオプションでサーバが落ちる，長さに`2^64-12`を書いたオプションでデバイススレッドが止まらなくなる，不具合を修正．形が壊れている，または知らないタグのオプションの付いた命令は，記録（`COMMAND_REJECTED`）して断り，接続を切る
+* `setParam`・`getParam`で，`MultiUSRP`，`UHD_RFNoC`，`HackRF`の中心周波数と利得を，サーバを起動し直さずに，実行中に変えたり読んだりできるようにした（#40）．キーは`tx-freq`，`rx-freq`，`tx-gain`，`rx-gain`
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
 
 ## 以前と動きが変わる点
@@ -66,6 +67,8 @@ v3.0.28で動いていたプログラムや設定のうち，このリリース�
   * ログの文面が変わります（接頭辞が`[uhd_rfnoc.cpp]`，`Lookup: UHD_RFNoC`など）．
 * 装置を開いたあとの失敗（#31 段階3）：`MultiUSRP`と`UHD_RFNoC`で，装置が見つからない，`"clockref"`などの名前が無い，チャネルが範囲外，レートを受けない，などのとき，以前は`terminate called after throwing an instance of 'uhd::key_error'`などを出して落ちていました（SIGABRT）．今は標準エラーに`[EzSDR] Invalid config: devices.<名前>: `で始まる行を出し，UHDの文面が続いて（複数行のことがあります），終了コード1で終わります．RFNoCの`"connect_from"`などで，UHDに静的な接続が無いブロックとポートを書いたときも，同じ形で断ります（以前は未定義動作でした）．ストリーマーの作成の失敗は`devices.<名前>.tx-streamers[<番号>]`（受信は`rx-streamers`）の場所になります．2台目以降の装置が失敗したときも，先に開いた装置は閉じてから終わります．`USRP_TX_LoopDRAM`は`UHD_RFNoC`として動くので，同じ形になります（#27）．
 * 形の壊れた・知らないタグのコマンドオプション（#28）：命令全体が断られ，接続が切れます．以前は，時刻のタグで値の長さが8バイトでないとサーバが落ち，知らないタグは黙って無視されていました（時刻のタグを書き間違えると，黙って「今すぐ」始まっていました）．書式は`docs/v3.md`の「コマンドオプションの書式」．`onTime`が作る正しい形のオプションは今までどおりです．
+* 知らないキーの`setParam`・`getParam`（#40）：`MultiUSRP`と`UHD_RFNoC`は，以前は黙って無視していました．今は`COMMAND_REJECTED`（`setParam: unknown key '<キー>'`）を記録します（`getParam`は`null`を返します）．`HackRF`は，以前はどのキーも黙って無視していましたが，時刻合わせの2つのキー（`set_time_unknown_pps_to_zero`，`wait_set_time_unknown_pps`）を除いて，知らないキーを記録します．キーを書き間違えていた命令は，Pythonクライアントの既定（`errors="warn"`）で`EzSDRWarning`が出ます．古いクライアント（記録を読まないもの）には見えません．
+* 値がJSONでない`setParam`（#40）：`MultiUSRP`と`UHD_RFNoC`で，以前は`DEVICE_EXCEPTION`（`setParam failed: [json.exception...]`）でした．今は`COMMAND_REJECTED`です．時刻合わせの2つのキーでも同じです（どちらも何もしないのは変わりません）．
 * `docker stop`（#22，#38）：終了の処理が走り，ループ送信も止まります．以前は10秒後にSIGKILLで落ち，送信が続くことがありました．`docker stop -t 40`を勧めます．
 * 配布イメージ（#39）：`bash`と`apt`が無くなりました．このイメージを`FROM`にして`apt-get`する使い方と，`docker exec ... bash`はできません．`/exported`に配るのは`ezsdr.py`と`sigdatafmt.py`だけです．
 
@@ -332,6 +335,31 @@ TCPのバイト列，命令，設定JSONは変わりません．
 * `docker run`の使い方（`cat settings.json | docker run -i --rm --init --net=host <image>`，`--port`などの引数）は変わりません．
 * イメージに`bash`と`apt`は無くなりました．このイメージを`FROM`にして`apt-get`する使い方はできません．中に入るときは`docker run -it --rm --entrypoint sh <image>`を使います．
 * `/exported`に配るのは`ezsdr.py`と`sigdatafmt.py`だけになりました．以前は`test_*.py`も入っていました．
+
+## 実行中に周波数と利得を変える（#40）
+
+`setParam`・`getParam`で，装置の中心周波数と利得を，サーバを起動し直さずに変えたり読んだりできます．対応する装置は`MultiUSRP`，`UHD_RFNoC`（`USRP_TX_LoopDRAM`は`UHD_RFNoC`として動くので同じです），`HackRF`です．TCPの命令の番号とバイト列，Pythonの関数は変わりません．
+
+```python
+import json
+c = ezsdr.EzSDRClient(ip, port)
+
+c.setParamToDevice("USRP0", "tx-freq", "2.452e9")                  # USRP0の送信の全チャネル
+c.setParamToDevice("USRP0", "rx-gain", json.dumps({"value": 20, "for-channels": [1]}))   # MultiUSRPの受信チャネル1だけ
+c.setParamToDevice("USRP1", "tx-gain", json.dumps({"value": 10, "for": ["0/Radio#0:0"]}))  # UHD_RFNoCのRadioのポート
+print(json.loads(c.getParamFromDevice("USRP0", "tx-freq")))        # {"0": 2452000000.0}
+```
+
+* キーは`tx-freq`，`rx-freq`（Hz）と`tx-gain`，`rx-gain`（dB．`HackRF`は送信がTX VGA，受信がLNA）です．レート，アンテナ，帯域幅，`"lo_offset"`は変えられません．
+* 変えられるのは，設定でその向きに設定したチャネル（Radioのポート）だけです．対象を絞る書き方は`"for-channels"`（`MultiUSRP`），`"for"`（`UHD_RFNoC`）で，`HackRF`は数値だけです．
+* 時刻を指定した変更はできません．値に`"time"`など知らない項目があると断ります．
+* 範囲外の値は，UHDのように丸めずに断ります（`COMMAND_REJECTED`）．何も変わりません．`HackRF`も，libhackrfを呼ぶ前に断ります（周波数は1 MHz〜7250.999999 MHz，送信の利得は0〜47，受信の利得は0〜40の整数）．UHDが範囲を複数の区間で返すときは，区間の間の値も断ります．
+* 送受信の最中でも変えられ，送受信は止まりません．切り替えの間は信号が乱れます．
+* `getParam`は，対象をキーにしたJSON（`{"0": 2450000000.0}`）で，実際に設定されている値を返します．`HackRF`は最後に設定した値です．
+* **送信の利得を上げると，送信の電力が上がります．** サーバは，範囲の検査のほかには止めません．
+* 古いサーバ（v3.0.28まで）は，黙って無視します．`getParamFromDevice`は`"null"`（`HackRF`は空の応答でPythonでは`None`）を返しますが，新しいサーバも断ったときは`"null"`を返すので，戻り値では見分けられません．知らないキーを送って，記録簿に`unknown key`が記録されるかで見分けます．
+* 限界：LOを複数のチャネルで共有する装置（B210，N310など）では，`"for-channels"`で1つだけ変えても，同じLOの他のチャネルも変わることがあります（UHDの文書に基づく．未確認）．`getParam`で確かめてください．X300・X310のUBX・OBXでは起きないと読めます（推測）．
+* 実機（X300，HackRF）で確かめる手順は`client/examples/setparam_bench/README.md`にあります．**未確認です．**
 
 ## ブランチ`work/err-uhd`（未取り込み．実機で未確認）
 

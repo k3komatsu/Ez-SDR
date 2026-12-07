@@ -10,6 +10,8 @@ import types;
 import utils : UniqueArray;
 import multithread;
 import core.atomic : atomicLoad, atomicStore, atomicOp;
+import core.stdc.stdio : snprintf;
+import core.stdc.math : floor;
 import errlog : report, reportf, ErrType;
 
 
@@ -123,6 +125,7 @@ class HackRF : IDevice
         hackrf_set_freq(_device, cast(ulong) configJSON["freq"].get!double)
             .enforceHackRFError("hackrf_set_freq failed.");
         writefln("\tfrequency set: %s", cast(ulong) configJSON["freq"].get!double);
+        atomicStore(_freq, cast(ulong) configJSON["freq"].get!double);
 
         // RF段のアンプを使うかどうかの設定(bool)
         if(auto p = "useRFAmp" in configJSON) {
@@ -142,10 +145,12 @@ class HackRF : IDevice
                 hackrf_set_txvga_gain(_device, p.get!uint)
                     .enforceHackRFError("hackrf_set_txvga_gain failed.");
                 writefln("\tTX VGA gain set: %s", p.get!uint);
+                atomicStore(_gain, cast(long) p.get!uint);
             } else {
                 hackrf_set_lna_gain(_device, p.get!uint)
                     .enforceHackRFError("hackrf_set_lna_gain failed.");
                 writefln("\tRX LNA gain set: %s", p.get!uint);
+                atomicStore(_gain, cast(long) (p.get!uint & ~7u));   // libhackrfと同じく8の倍数に切り下げる
             }
         }
 
@@ -177,9 +182,80 @@ class HackRF : IDevice
     }
 
 
-    // HackRFには設定できる値が無い。@alldevsへの一斉送信で毎回警告が出ないよう、記録せず何もしない
-    void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] optArgs) shared @nogc {}
-    UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] optArgs) shared @nogc { return typeof(return).init; }
+    // 周波数（"tx-freq"，"rx-freq"，Hz）と利得（"tx-gain"，"rx-gain"。TXはTX VGA、RXはLNA）。向きは"mode"と同じものだけ。
+    // 時刻合わせの2つのキーは、@alldevsへのsync()の一斉送信のために黙って無視する
+    void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] optArgs) shared @nogc
+    {
+        if(isTimeSyncKey(key)) return;
+
+        bool tx, freq;
+        if(!parseParamKey(key, tx, freq)) {
+            reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam: unknown key '%.*s'", cast(int) key.length, key.ptr);
+            return;
+        }
+        if(!directionMatches(key, tx, "setParam")) return;
+
+        double v;
+        const(char)* why = null;
+        if(!parseNumber(value, v)) why = "HackRF accepts only a finite number";
+        else if(!freq && v != floor(v)) why = "'value' must be a whole number";
+        if(why) {
+            reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam %.*s: invalid value: %s", cast(int) key.length, key.ptr, why);
+            return;
+        }
+
+        // 範囲外は、libhackrfを呼ぶ前に断る（libhackrfは周波数を検査せず、32ビットの欄に収まらない値を丸めて送り、
+        // ファームウェアは範囲外のとき無線部を一時的にstandbyにする）。
+        // 周波数：下限はHackRF Oneの仕様の1 MHz。上限はファームウェアv2024.02.1（firmware/common/tuning.c）が受ける7250 MHz台（freq_mhz <= 7250）
+        // 利得：TX VGAは0〜47、LNAは0〜40（8の倍数への切り下げは範囲の中の刻み）
+        const double lo = freq ? 1e6 : 0;
+        const double hi = freq ? 7250999999.0 : (tx ? 47 : 40);
+        if(!(v >= lo && v < hi + 1)) {
+            reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam %.*s: %.0f is out of range [%.0f, %.0f] for channel 0", cast(int) key.length, key.ptr, v, lo, hi);
+            return;
+        }
+
+        synchronized(this) {
+            auto h = (cast() this)._handler();
+            if(freq) {
+                const ret = hackrf_set_freq(h, cast(ulong) v);
+                if(ret == hackrf_error.HACKRF_SUCCESS) atomicStore(_freq, cast(ulong) v);
+                else reportHackRFCallFailure(nameImpl, "hackrf_set_freq", ret);
+            } else if(tx) {
+                const ret = hackrf_set_txvga_gain(h, cast(uint) v);
+                if(ret == hackrf_error.HACKRF_SUCCESS) atomicStore(_gain, cast(long) cast(uint) v);
+                else reportHackRFCallFailure(nameImpl, "hackrf_set_txvga_gain", ret);
+            } else {
+                const ret = hackrf_set_lna_gain(h, cast(uint) v);
+                if(ret == hackrf_error.HACKRF_SUCCESS) atomicStore(_gain, cast(long) (cast(uint) v & ~7u));
+                else reportHackRFCallFailure(nameImpl, "hackrf_set_lna_gain", ret);
+            }
+        }
+    }
+
+
+    // 最後に設定した値（libhackrfには読む関数が無い）。{"0": 2450000000.0}。起動時に利得を設定していなければ{"0": null}
+    UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] optArgs) shared @nogc
+    {
+        if(isTimeSyncKey(key)) return typeof(return).init;
+
+        bool tx, freq;
+        if(!parseParamKey(key, tx, freq)) {
+            reportf(ErrType.COMMAND_REJECTED, nameImpl, "getParam: unknown key '%.*s'", cast(int) key.length, key.ptr);
+            return text("null");
+        }
+        if(!directionMatches(key, tx, "getParam")) return text("null");
+
+        char[48] b = void;
+        int n;
+        if(freq) {
+            n = snprintf(b.ptr, b.length, `{"0": %llu.0}`, cast(ulong) atomicLoad(_freq));
+        } else {
+            const g = atomicLoad(_gain);
+            n = g < 0 ? snprintf(b.ptr, b.length, `{"0": null}`) : snprintf(b.ptr, b.length, `{"0": %lld.0}`, cast(long) g);
+        }
+        return text(b[0 .. n]);
+    }
     void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
 
 
@@ -194,10 +270,85 @@ class HackRF : IDevice
     string _name;
     HackRFMode _mode;
     size_t _bufferSize = 128*1024;
+    shared ulong _freq;         // 最後に設定した周波数（Hz）
+    shared long _gain = -1;     // 最後に設定した利得（"mode"の向き）。-1は未設定
 
     enum HackRFMode
     {
         TX, RX
+    }
+
+
+    static UniqueArray!char text(const(char)[] s) @nogc
+    {
+        auto r = UniqueArray!char(s.length);
+        r.array[] = s[];
+        return r;
+    }
+
+
+    static bool isTimeSyncKey(const(char)[] key) @nogc nothrow
+    {
+        return key == "set_time_unknown_pps_to_zero" || key == "wait_set_time_unknown_pps";
+    }
+
+
+    static bool parseParamKey(const(char)[] key, out bool tx, out bool freq) @nogc nothrow
+    {
+        if(key == "tx-freq") { tx = true;  freq = true;  return true; }
+        if(key == "rx-freq") { tx = false; freq = true;  return true; }
+        if(key == "tx-gain") { tx = true;  freq = false; return true; }
+        if(key == "rx-gain") { tx = false; freq = false; return true; }
+        return false;
+    }
+
+
+    // "mode"と違う向きのキーは断る（HackRFのチャネルは1つで、向きは"mode"で決まる）
+    private bool directionMatches(const(char)[] key, bool tx, const(char)* verb) shared @nogc
+    {
+        if(tx == (_mode == HackRFMode.TX)) return true;
+        reportf(ErrType.COMMAND_REJECTED, nameImpl, "%s %.*s: this device has no %s channels", verb, cast(int) key.length, key.ptr, tx ? "TX".ptr : "RX".ptr);
+        return false;
+    }
+
+
+    // JSONの数値だけを読む（{"value": ...}は受けない）。GCを使わない
+    static bool parseNumber(const(char)[] s, out double v) @nogc nothrow
+    {
+        import core.stdc.stdlib : strtod;
+        import core.stdc.math : isfinite;
+
+        static bool ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+        static bool digit(char c) { return c >= '0' && c <= '9'; }
+        while(s.length && ws(s[0])) s = s[1 .. $];
+        while(s.length && ws(s[$ - 1])) s = s[0 .. $ - 1];
+        if(s.length == 0 || s.length >= 64) return false;
+
+        // JSONの数値の文法：-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        size_t i = 0;
+        if(s[i] == '-') ++i;
+        if(i >= s.length || !digit(s[i])) return false;
+        if(s[i] == '0') ++i;
+        else while(i < s.length && digit(s[i])) ++i;
+        if(i < s.length && s[i] == '.') {
+            ++i;
+            if(i >= s.length || !digit(s[i])) return false;
+            while(i < s.length && digit(s[i])) ++i;
+        }
+        if(i < s.length && (s[i] == 'e' || s[i] == 'E')) {
+            ++i;
+            if(i < s.length && (s[i] == '+' || s[i] == '-')) ++i;
+            if(i >= s.length || !digit(s[i])) return false;
+            while(i < s.length && digit(s[i])) ++i;
+        }
+        if(i != s.length) return false;
+
+        char[64] buf = void;
+        buf[0 .. s.length] = s[];
+        buf[s.length] = 0;
+        char* end;
+        v = strtod(buf.ptr, &end);
+        return end == buf.ptr + s.length && isfinite(v);
     }
 
 
@@ -665,4 +816,81 @@ unittest // "mode"は"TX"か"RX"だけ
         try HackRF.parseMode("HackRF_0", bad); catch(Exception e) msg = e.msg;
         assert(msg.length && msg.indexOf("HackRF_0") >= 0 && msg.indexOf("\"" ~ bad ~ "\"") >= 0);
     }
+}
+
+// setParam・getParamの断る経路と、最後に設定した値の読み出し。装置は開かない（libhackrfを呼ぶ経路は確かめられない）
+unittest
+{
+    import errlog : resetForTest, testCount;
+
+    auto h = new HackRF;
+    h._name = "hrf";
+    h._mode = HackRF.HackRFMode.TX;
+    auto dev = cast(shared) h;
+
+    // 時刻合わせの2つは、値が何でも黙って無視する。getParamは空の応答
+    resetForTest();
+    dev.setParam("set_time_unknown_pps_to_zero", "not json", null);
+    dev.setParam("wait_set_time_unknown_pps", "{}", null);
+    assert(dev.getParam("set_time_unknown_pps_to_zero", null).length == 0);
+    assert(dev.getParam("wait_set_time_unknown_pps", null).length == 0);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf") == 0);
+
+    // 知らないキー
+    dev.setParam("ant", "1", null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam: unknown key 'ant'") == 1);
+    assert(dev.getParam("ant", null).array == "null");
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "getParam: unknown key 'ant'") == 1);
+
+    // "mode"と違う向き。libhackrfへは進まない（_deviceがnullで、進めば落ちる）
+    dev.setParam("rx-freq", "2.4e9", null);
+    dev.setParam("rx-gain", "16", null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam rx-freq: this device has no RX channels") == 1);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam rx-gain: this device has no RX channels") == 1);
+    assert(dev.getParam("rx-freq", null).array == "null");
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "getParam rx-freq: this device has no RX channels") == 1);
+
+    // 値が数値でない、JSONの数値の文法に合わない（+20、020、.5、5.、1e、生のNUL）、有限でない、利得が整数でない
+    foreach(bad; ["", "abc", "{\"value\": 1e9}", "\"2.4e9\"", "[1]", "null", "true", "0x10", "nan", "1e999", "1,5", "1 2",
+                  "+20", "020", ".5", "5.", "1e", "2.4e9\0abc"])
+        dev.setParam("tx-freq", bad, null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam tx-freq: invalid value: HackRF accepts only a finite number") == 18);
+    dev.setParam("tx-gain", "10.5", null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam tx-gain: invalid value: 'value' must be a whole number") == 1);
+
+    // 範囲外は、libhackrfを呼ぶ前に断る（周波数は1 MHz〜7250999999 Hz、TX VGAは0〜47）
+    foreach(bad; ["-1", "0", "999999", "7251e6", "1e30", "2e19", "4294969696000000"])
+        dev.setParam("tx-freq", bad, null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam tx-freq: ") == 18 + 7);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam tx-freq: 4294969696000000 is out of range [1000000, 7250999999] for channel 0") == 1);
+    foreach(bad; ["48", "-1", "5e9"])
+        dev.setParam("tx-gain", bad, null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam tx-gain: 48 is out of range [0, 47] for channel 0") == 1);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrf", "setParam tx-gain: -1 is out of range [0, 47] for channel 0") == 1);
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf") == 0);   // どれもlibhackrfへ進まない（_deviceがnullで、進めば落ちる）
+
+    // RX：LNAは0〜40
+    auto hr = new HackRF;
+    hr._name = "hrr";
+    hr._mode = HackRF.HackRFMode.RX;
+    (cast(shared) hr).setParam("rx-gain", "41", null);
+    (cast(shared) hr).setParam("rx-gain", "47", null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrr", "setParam rx-gain: ") == 2);
+    assert(testCount(ErrType.COMMAND_REJECTED, "hrr", "setParam rx-gain: 41 is out of range [0, 40] for channel 0") == 1);
+
+    // 最後に設定した値。利得を設定していなければnull
+    atomicStore(h._freq, 2450000000UL);
+    assert(dev.getParam("tx-freq", null).array == `{"0": 2450000000.0}`);
+    assert(dev.getParam("tx-gain", null).array == `{"0": null}`);
+    atomicStore(h._gain, 20L);
+    assert(dev.getParam("tx-gain", null).array == `{"0": 20.0}`);
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf") == 0);
+
+    // 数値の読み取り
+    double v;
+    assert(HackRF.parseNumber(" 2.45e9\n", v) && v == 2.45e9);
+    assert(HackRF.parseNumber("20", v) && v == 20);
+    assert(!HackRF.parseNumber("2.45e9x", v) && !HackRF.parseNumber("   ", v));
+    foreach(ok; ["0", "-0", "0.5", "1E+3", "10", "2.4e9"]) assert(HackRF.parseNumber(ok, v), ok);
+    foreach(bad; ["+20", "020", "00", ".5", "5.", "1e", "1e+", "-", "--1", "1.2.3", "0x1"]) assert(!HackRF.parseNumber(bad, v), bad);
 }
