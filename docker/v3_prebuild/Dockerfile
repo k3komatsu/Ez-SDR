@@ -43,15 +43,15 @@ RUN <<EOF
     # wget https://www.nuand.com/fpga/v0.15.3/hostedx115.rbf
 EOF
 
-# install HackRF One
+# install HackRF (One / Pro)
 RUN <<EOF
     set -e
     cd ~
     mkdir -p tmp
     cd tmp
-    wget https://github.com/greatscottgadgets/hackrf/releases/download/v2024.02.1/hackrf-2024.02.1.tar.xz
-    tar -xf hackrf-2024.02.1.tar.xz
-    cd hackrf-2024.02.1/host
+    wget https://github.com/greatscottgadgets/hackrf/releases/download/v2026.01.3/hackrf-2026.01.3.tar.xz
+    tar -xf hackrf-2026.01.3.tar.xz
+    cd hackrf-2026.01.3/host
     mkdir build
     cd build
     cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ..

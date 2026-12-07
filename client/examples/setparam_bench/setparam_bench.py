@@ -5,8 +5,14 @@ setParam・getParam で周波数と利得を変える機能（#40）の実機試
 
   get KEY                       getParam を読んで表示する
   set KEY VALUE                 setParam を送り，前後の getParam と，増えた記録を表示する（tx-* は毎回確認を求める）
-  tx start|stop [--ctrl TX0]    コントローラに周期 4096 の正弦波を設定して開始する，止める（開始は確認を求める）
-  rx [--ctrl RX0] [--n N]       受信し，スペクトルのピーク周波数（中心からの差）と平均電力を表示する（送信しない）
+  tx start|stop [--ctrl TX0] [--len N]
+                                コントローラに周期 N（既定 4096．HackRF の 256 の倍数でない長さの試験は 1337 など）の正弦波を設定して開始する，
+                                止める（開始は確認を求める）．stop は新しい接続で送る．止まったかは，受け手の rx で確かめる
+  rx [--ctrl RX0] [--n N] [--save FILE] [--hold S]
+                                受信し，スペクトルのピーク周波数（中心からの差），平均電力，0が続く最長の長さ，短い窓（64）のパワーの移動平均の最小と中央値の比（dip，dB）を表示する（送信しない）．
+                                --save は受信した IQ を .npy に保存する．--hold S は，最初の受信のあと S 秒間，受信を続け，
+                                開始前から終了後までの記録簿を表示して，TX_UNDERFLOW・RX_OVERFLOW・DEVICE_ERROR・DEVICE_EXCEPTION が
+                                増えていないことを PASS/FAIL で出す（同じ接続の観測区間）．--rate は設定のレートに合わせる（HackRF は 20e6）
   p6 --key KEY --a A --b B      同じ接続で，KEY の切り替えと受信の要求を交互に送り，受信結果が返ることを確かめる
                                 （KEY は tx-freq か rx-freq だけ．tx-freq は確認を求める）
   p7 --kind multi|rfnoc|hackrf  断られる命令を送り，種類と文面，値が変わらないことを確かめる（確認を求める）
@@ -87,11 +93,11 @@ def cmd_tx(a, c):
     tx = ezsdr.CyclicTransmitter(c, a.ctrl, dtype_wire=None)   # サーバの型に合わせる（HackRF は ComplexInt8）
     if a.sub == "start":
         confirm(a, f"{a.ctrl} の送信を開始します")
-        sig, f = tone(a.tone, 4096, a.rate)
+        sig, f = tone(a.tone, a.len, a.rate)
         tx.stopTransmitLoop()
         tx.setTransmitSignal([sig])
         tx.startTransmitLoop()
-        print(f"{a.ctrl} started: tone {f / 1e6:.3f} MHz from the center")
+        print(f"{a.ctrl} started: tone {f / 1e6:.3f} MHz from the center, {a.len} samples per period")
     else:
         tx.stopTransmitLoop()
         print(f"{a.ctrl} stopped")
@@ -102,14 +108,46 @@ def measure(rx, n, rate):
     p = np.abs(np.fft.fftshift(np.fft.fft(x * np.hanning(len(x))))) ** 2
     f = np.fft.fftshift(np.fft.fftfreq(len(x), 1 / rate))
     i = int(np.argmax(p))
-    return f[i], 10 * np.log10(p[i] + 1e-30), 10 * np.log10(np.mean(np.abs(x) ** 2) + 1e-30)
+    return f[i], 10 * np.log10(p[i] + 1e-30), 10 * np.log10(np.mean(np.abs(x) ** 2) + 1e-30), x
+
+
+def longest_zero_run(x):
+    """I と Q が両方 0 のサンプルが続く最長の長さ（周期的なゼロの区間の検出）"""
+    z = np.concatenate(([0], (np.asarray(x) == 0).astype(np.int8), [0]))
+    d = np.diff(z)
+    st, en = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+    return int((en - st).max()) if len(st) else 0
+
+
+def dip_db(x, win=64):
+    """窓 win サンプルの |x|^2 の移動平均の，最小と中央値の比 [dB]（0 以下．欠けやゼロの区間があると大きく負になる）"""
+    pw = np.abs(np.asarray(x)).astype(np.float64) ** 2
+    m = np.convolve(pw, np.ones(win) / win, mode="valid")
+    return 10 * np.log10((m.min() + 1e-30) / (np.median(m) + 1e-30))
 
 
 def cmd_rx(a, c):
     rx = ezsdr.CyclicReceiver(c, a.ctrl, dtype_wire=None)
     rx.startReceiveLoop()
-    pf, pdb, mdb = measure(rx, a.n, a.rate)
-    print(f"peak {pf / 1e6:+.3f} MHz, peak {pdb:.1f} dB, mean power {mdb:.1f} dB (re 1.0)")
+    fetch(c)    # 観測区間の始まり（ここから，終わりの fetch までの記録を見る）
+    pf, pdb, mdb, x = measure(rx, a.n, a.rate)
+    zr = longest_zero_run(x)
+    print(f"peak {pf / 1e6:+.3f} MHz, peak {pdb:.1f} dB, mean power {mdb:.1f} dB (re 1.0), longest run of zero samples {zr} (of {len(x)}), dip {dip_db(x):.1f} dB (min/median of the 64-sample moving power; pass if >= -6, a provisional value)")
+    if a.save:
+        os.makedirs(os.path.dirname(os.path.abspath(a.save)), exist_ok=True)
+        np.save(a.save, x)
+        print(f"saved {len(x)} samples to {a.save}")
+    if a.hold > 0:
+        t0, nrx = time.perf_counter(), 0
+        while time.perf_counter() - t0 < a.hold:
+            rx.receive(a.n)
+            nrx += 1
+        print(f"held the receive for {time.perf_counter() - t0:.1f} s ({nrx} more requests of {a.n} samples)")
+        recs = fetch(c)
+        for r in recs:
+            print(f"  ledger seq={r.seq} {r.type} count={r.count} source={r.source!r} message={r.message!r}")
+        bad = [r for r in recs if r.type in ("TX_UNDERFLOW", "RX_OVERFLOW", "DEVICE_ERROR", "DEVICE_EXCEPTION")]
+        verdict(not bad, f"no TX_UNDERFLOW / RX_OVERFLOW / DEVICE_ERROR / DEVICE_EXCEPTION over the observation window ({len(recs)} records)")
 
 
 def cmd_p6(a, c):
@@ -199,8 +237,9 @@ def main():
     q = sp.add_parser("get"); q.add_argument("key")
     q = sp.add_parser("set"); q.add_argument("key"); q.add_argument("value")
     q = sp.add_parser("tx"); q.add_argument("sub", choices=["start", "stop"]); q.add_argument("--tone", type=float, default=1e6)
-    q.add_argument("--ctrl", default="TX0")
+    q.add_argument("--ctrl", default="TX0"); q.add_argument("--len", type=int, default=4096, help="信号の長さ（サンプル）")
     q = sp.add_parser("rx"); q.add_argument("--n", type=int, default=1 << 16); q.add_argument("--ctrl", default="RX0")
+    q.add_argument("--save", default=None, help="受信した IQ の保存先（.npy）"); q.add_argument("--hold", type=float, default=0.0, help="秒．受信を続けて記録簿の増分を見る")
     q = sp.add_parser("p6"); q.add_argument("--a", required=True); q.add_argument("--b", required=True)
     q.add_argument("--key", choices=["tx-freq", "rx-freq"], required=True)
     q.add_argument("--n", type=int, default=100); q.add_argument("--interval", type=float, default=0.01)

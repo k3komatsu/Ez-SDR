@@ -1,0 +1,37 @@
+{
+    "version": 3,
+    "devices": {
+        "HackRF_0": {
+            "type": "HackRF",
+            "mode": "TX",
+            "serial": "00000000000000000000000000000001",
+            "rate": 20e6,
+            "freq": 2.4e9,
+            "useRFAmp": false,
+            "useANTPwr": false,
+            "gain": 31
+        },
+        "HackRF_1": {
+            "type": "HackRF",
+            "mode": "RX",
+            "serial": "00000000000000000000000000000002",
+            "rate": 20e6,
+            "freq": 2.4e9,
+            "useRFAmp": false,
+            "useANTPwr": false,
+            "gain": 40,
+            "clkout": true
+        }
+    },
+    "controllers": {
+        "TX0": {
+            "type": "CyclicTX:ComplexInt8",
+            "streamers": ["HackRF_0"]
+        },
+        "RX0": {
+            "type": "CyclicRX:ComplexInt8",
+            "streamers": ["HackRF_1"]
+        }
+    },
+    "port": 8888
+}

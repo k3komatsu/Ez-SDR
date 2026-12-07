@@ -27,6 +27,7 @@
 * 配布イメージの土台をUbuntuからbusyboxにして小さくした（UHD 4.7で173MB→52MB，4.11で256MB→92MB）．`bash`と`apt`は無くなった（#39）
 * 命令のコマンドオプションの形を検査するようにした（#28）．長さの合わない時刻のオプションでサーバが落ちる，長さに`2^64-12`を書いたオプションでデバイススレッドが止まらなくなる，不具合を修正．形が壊れている，または知らないタグのオプションの付いた命令は，記録（`COMMAND_REJECTED`）して断り，接続を切る
 * `setParam`・`getParam`で，`MultiUSRP`，`UHD_RFNoC`，`HackRF`の中心周波数と利得を，サーバを起動し直さずに，実行中に変えたり読んだりできるようにした（#40）．キーは`tx-freq`，`rx-freq`，`tx-gain`，`rx-gain`
+* HackRF Proに対応した（#36）．設定は`"type": "HackRF"`のままで，装置を開いた直後にboard idで見分ける．Dockerのlibhackrfをv2026.01.3に上げた．あわせて，HackRFの起動時の`"freq"`の範囲を検査するようにした（One・Pro）
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
 
 ## 以前と動きが変わる点
@@ -34,6 +35,8 @@
 v3.0.28で動いていたプログラムや設定のうち，このリリースで動きが変わるものです．以前から落ちる・止まる・範囲外を読むなどで動いていなかったものは，ここには含めません（各節を参照してください）．
 
 **影響の大きいもの**
+
+* **`HackRF`の起動時の`"freq"`が範囲外だと断られる（#36）．** Oneは1 MHz〜7250.999999 MHz，Proは100 kHz〜7250 MHzの外です．**Oneで`"freq"`が1 MHz未満の設定は，以前は起動しましたが，今は断られます**（`[EzSDR] Invalid config: devices.<名前>.freq: ... is out of range [1000000, 7250999999] for HackRF One.`，終了コード1）．上限を超える値は，古いファームウェア（v2024.02.1まで）では以前も`hackrf_set_freq failed.`で起動が止まりました（例外：Oneの旧版で，`4294969696000000` Hzのように32ビットに収まらない値は，旧libhackrfが32ビットに切り詰めて，別の周波数（この例は2.4 GHz）で起動していました．今は範囲外として断ります）．ファームウェアv2026.01.xでは，以前は起動し，送受信が黙って動きませんでした（ソースからの判断．未確認）．`setParam`は#40で同じ範囲を検査しています．
 
 * **Replay送信の再生中に，長さの違う信号を設定すると断られる（#34）．** 以前は断られず，前の信号の残りが続く，または新しい信号の先頭だけが送られていました．今は`TX_SIGNAL_REJECTED`（`cannot change the signal length while transmitting (playing N samples, got M); ...`）で断り，再生中の信号が続きます．長さを変えるときは，送信を止める → 設定 → 開始の順にしてください（Pythonの`transmit()`はこの順です）．同じ長さの差し替えは今までどおり受けます．書き込みの間は新旧の信号が混ざり，先頭からは始まりません（書き込みが終わったあとは新しい信号だけです）．この断りでは前の信号が残り，止めて開始すればまた送られます（領域超過などでデバイスが断ったときの「次の開始は何もしない」とは違います）．送信の停止が失敗したときは，長さの違う設定は断られ続けます．もう一度「開始 → 停止」を送り，停止が成功してから設定し直してください．対象は`UHD_RFNoC`のReplay送信と`USRP_TX_LoopDRAM`で，`MultiUSRP`などの`default`送信とHackRFは変わりません．
 
@@ -45,6 +48,8 @@ v3.0.28で動いていたプログラムや設定のうち，このリリース�
 * **送信ReplayのDRAMへの書き込みに5秒の期限（#11）．** 大きな信号を遅い回線（1 GbEなど）で書くと，以前は時間がかかっても成功していたものが，失敗することがあります．
 
 **そのほか**
+
+* `HackRF`（#36）：起動時の標準出力に`board: ...`の1行が増えます．`hackrf_board_id_read`が失敗する装置は起動しません．Dockerイメージのlibhackrfがv2024.02.1からv2026.01.3になります（Ez-SDRが呼ぶ関数の動きは変わりません．One，Proの実機では未確認）．
 
 * 送信中の信号の差し替え（#19）：`MultiUSRP`，`UHD_RFNoC`の`"default"`，`HackRF`では，差し替えた信号を必ず先頭から送ります．以前は，同じか長い信号なら，その時の位置から続けていました．
 * 長さ0の信号（#19）：`UHD_RFNoC`のReplayと`USRP_TX_LoopDRAM`で，長さ0の信号を設定して前の信号を無効にすることはできなくなりました．今は断られ，前の信号が残ります．
@@ -360,6 +365,35 @@ print(json.loads(c.getParamFromDevice("USRP0", "tx-freq")))        # {"0": 24520
 * 古いサーバ（v3.0.28まで）は，黙って無視します．`getParamFromDevice`は`"null"`（`HackRF`は空の応答でPythonでは`None`）を返しますが，新しいサーバも断ったときは`"null"`を返すので，戻り値では見分けられません．知らないキーを送って，記録簿に`unknown key`が記録されるかで見分けます．
 * 限界：LOを複数のチャネルで共有する装置（B210，N310など）では，`"for-channels"`で1つだけ変えても，同じLOの他のチャネルも変わることがあります（UHDの文書に基づく．未確認）．`getParam`で確かめてください．X300・X310のUBX・OBXでは起きないと読めます（推測）．
 * 実機（X300，HackRF）で確かめる手順は`client/examples/setparam_bench/README.md`にあります．**未確認です．**
+
+## HackRF Proに対応（#36）
+
+HackRF Proを，HackRF Oneと同じ`"type": "HackRF"`で使えます．装置を開いた直後に`hackrf_board_id_read`で種類を見分けます（Proはboard id 5）．TCPの命令，Pythonクライアント，設定のキーは変わりません．**実機では未確認です**（`client/examples/setparam_bench/README.md`の「HackRF Pro」）．
+
+```json
+"HackRF_0": {"type": "HackRF", "mode": "TX", "serial": "<ProのシリアルNo.>", "rate": 20e6, "freq": 2.4e9, "useRFAmp": false, "gain": 31}
+```
+
+設定例は`config_examples/hackrf_pro_tx_rx.json`です．起動すると，次の1行が出ます．
+
+```
+	board: HackRF Pro (board id 5), firmware: 2026.01.3
+```
+
+* **libhackrfをv2026.01.3に上げた**（配布イメージ`docker/v3_prebuild/Dockerfile`と開発用の`docker/devenv_uhd4.7/Dockerfile`）．上流がProに求める版です．v2024.02.1からの差で，Ez-SDRが呼ぶ関数のコードは変わっていません（ソースの差分を読んだ）．Oneのファームウェアを上げる必要はありません．Proのファームウェアはv2026.01.3を勧めます（v2026.01.1より前はProに対応しません）．
+* **周波数の範囲**：Oneは1 MHz〜7250.999999 MHz（今までどおり），Proは100 kHz〜7250 MHz．周波数は整数Hzに丸めて装置へ渡し，上限は「装置へ渡す整数Hzの上限」です（Proの`7250000000.5`は`7250000000` Hzになります）．Proの公称の動作範囲は100 kHz〜6 GHzで，6 GHzより上はファームウェアが受けるだけです．起動時の`"freq"`と`setParam`の`tx-freq`・`rx-freq`の両方に使い，外れると断ります（起動は`devices.<名前>.freq`，`setParam`は`COMMAND_REJECTED`）．Proの`COMMAND_REJECTED`は`setParam tx-freq: 7250000001 is out of range [100000, 7250000000] for channel 0`の形です．
+* **Proで`"HW_sync": true`は起動時に断ります**（`devices.<名前>.HW_sync: not supported on HackRF Pro in this version ...`）．Proのトリガーは，P1・P2の端子に割り当てないと入らず，この版にはその設定が無いためです．`false`は通ります．
+* **One用の設定はProでも受けますが，効かない値には起動時に警告を出します**（起動は止めません．Oneでは出ません）．
+  * `"bw"`：Proでは無視されます（フィルタ幅は`"rate"`から決まります）．
+  * 送信の`"gain"`が32〜47：31と同じです（TX gainは31で頭打ち）．
+  * 受信の`"gain"`（LNA）が8，24，40（8の倍数に切り下げた値）：それぞれ0，16，32と同じです（LNAは3段で，0と8，16と24，32と40が同じ）．
+  * 実行中の`setParam`で`tx-gain`に32〜47を送るのは，今までどおり受けます（警告も記録もありません）．`getParam`は最後に設定した値を返します．
+  ```
+  [EzSDR] WARNING: devices.HackRF_0.gain: 47 has the same effect as 31 on HackRF Pro (the TX gain stops rising at 31).
+  ```
+* **給電と向きの切り替え（ソースで確かめた．実機で未確認）**：v2024.02.1以降のファームウェア（One・Pro．`user_config.c`はv2024.02.1にもあります）は，別のツールが設定した「モード切り替え時のBias-T」を適用し，`"useANTPwr": false`を上書きしうるので，RF機器をつなぐ前に装置をリセットしてください．また，サーバを起動する前に，毎回，装置をリセットしてください．v2026.01.3のファームウェアは同じ中心周波数への設定で再同調を省くため，リセットせずに同じ周波数のまま向き（RXからTX，TXからRX）を替えると，前の同調が残りうるためです．
+* **対応していないもの**：拡張精度・半精度（libhackrfにAPIが無い），P1・P2の割り当て，clkinの切り替え，狭帯域フィルタ，FPGAの差し替え．
+* 既知の問題（上流）：Proの受信をちょうど2580 MHzに合わせると約220 MHz低くなる報告（上流#1825）は，v2026.01.3に入っているか未確認です．Proで送信できない報告（上流#1782）も未確認です．
 
 ## ブランチ`work/err-uhd`（未取り込み．実機で未確認）
 

@@ -72,6 +72,9 @@ void reportHackRFTxUnderflow(const(char)[] source) @nogc nothrow
 
 public:
 
+enum ubyte BOARD_ID_PRALINE = 5;   // HackRF Pro。libhackrf-d 0.0.3のenumに無い
+
+
 class HackRF : IDevice
 {
     this(){}
@@ -101,7 +104,29 @@ class HackRF : IDevice
         hackrf_open_by_serial(configJSON["serial"].get!string.toStringz(), &_device)
             .enforceHackRFError("hackrf_open_by_serial failed.");
         writefln("HackRF device %s is opened as %s mode...", configJSON["serial"].get!string, _mode == HackRFMode.TX ? "TX" : "RX");
-        
+
+        // 装置の種類（HackRF One・Proは同じVID/PIDなので、開いたあとにboard idで見分ける）
+        hackrf_board_id_read(_device, &_boardId).enforceHackRFError("hackrf_board_id_read failed.");
+        const boardName = hackrf_board_id_name(cast(hackrf_board_id) _boardId).fromStringz().idup;
+        char[256] ver = 0;
+        const verRet = hackrf_version_string_read(_device, ver.ptr, 255);
+        writefln("\tboard: %s (board id %s), firmware: %s", boardName, _boardId, verRet == hackrf_error.HACKRF_SUCCESS ? fromStringz(ver.ptr).idup : "unknown");
+
+        // 装置を呼ぶ前の検査。ファームウェアv2026.01.xは、範囲外の周波数を起動時に断らず、送受信が黙って動かなくなる
+        {
+            double lo, hi;
+            freqRange(_boardId, lo, hi);
+            const f = configJSON["freq"].get!double;
+            if(!(f >= lo && f < hi + 1))
+                throw setupFailure("devices." ~ name ~ ".freq", format("%.0f is out of range [%.0f, %.0f] for %s.", f, lo, hi, boardName));
+            if(_boardId == BOARD_ID_PRALINE)
+                if(auto p = "HW_sync" in configJSON)
+                    if(p.get!bool)
+                        throw setupFailure("devices." ~ name ~ ".HW_sync", "not supported on HackRF Pro in this version (the trigger needs P1/P2 routing); remove it or set it to false.");
+        }
+        foreach(w; compatWarnings(_boardId, name, _mode == HackRFMode.TX, configJSON))
+            writeln(w);
+
         // デバイスのサンプリングレートの設定
         hackrf_set_sample_rate(_device, configJSON["rate"].get!double)
             .enforceHackRFError("hackrf_set_sample_rate failed.");
@@ -111,7 +136,10 @@ class HackRF : IDevice
         if(auto p = "bw" in configJSON) {
             hackrf_set_baseband_filter_bandwidth(_device, cast(uint) p.get!double)
                 .enforceHackRFError("hackrf_set_baseband_filter_bandwidth failed.");
-            writefln("\tbaseband filter bandwidth set: %s", p.get!double);
+            if(_boardId == BOARD_ID_PRALINE)
+                writefln("\tbaseband filter bandwidth requested: %s (ignored on HackRF Pro)", p.get!double);
+            else
+                writefln("\tbaseband filter bandwidth set: %s", p.get!double);
         }
 
         // ハードウェア同期モードの設定
@@ -206,10 +234,10 @@ class HackRF : IDevice
 
         // 範囲外は、libhackrfを呼ぶ前に断る（libhackrfは周波数を検査せず、32ビットの欄に収まらない値を丸めて送り、
         // ファームウェアは範囲外のとき無線部を一時的にstandbyにする）。
-        // 周波数：下限はHackRF Oneの仕様の1 MHz。上限はファームウェアv2024.02.1（firmware/common/tuning.c）が受ける7250 MHz台（freq_mhz <= 7250）
+        // 周波数：freqRange（下限は仕様、上限はファームウェアが受ける値）
         // 利得：TX VGAは0〜47、LNAは0〜40（8の倍数への切り下げは範囲の中の刻み）
-        const double lo = freq ? 1e6 : 0;
-        const double hi = freq ? 7250999999.0 : (tx ? 47 : 40);
+        double lo = 0, hi = tx ? 47 : 40;
+        if(freq) freqRange(_boardId, lo, hi);
         if(!(v >= lo && v < hi + 1)) {
             reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam %.*s: %.0f is out of range [%.0f, %.0f] for channel 0", cast(int) key.length, key.ptr, v, lo, hi);
             return;
@@ -259,6 +287,40 @@ class HackRF : IDevice
     void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
 
 
+    // 周波数の範囲。下限は仕様、上限はファームウェア（firmware/common/tuning.c）が受ける値。
+    // Pro以外は今までどおりOneの範囲（One：freq_mhz <= 7250なので7250999999 Hzまで。Pro：freq > 7250e6を断る）
+    static void freqRange(ubyte boardId, out double lo, out double hi) @nogc nothrow pure
+    {
+        if(boardId == BOARD_ID_PRALINE) { lo = 1e5; hi = 7250000000.0; }
+        else { lo = 1e6; hi = 7250999999.0; }
+    }
+
+
+    // HackRF Pro（MAX2831）で、One用の設定の効かない値への警告。起動は止めない。
+    // "bw"は無視される（フィルタ幅はレートから決まる）。TX VGAは値が(gain<<1)|1で6ビットに頭打ち（31以上が同じ）。
+    // LNAはlibhackrfが8の倍数に切り下げた値で、0と8、16と24、32と40が同じ段になる（firmware/common/max2831.c）
+    static string[] compatWarnings(ubyte boardId, string name, bool tx, JSONValue[string] cfg)
+    {
+        string[] w;
+        if(boardId != BOARD_ID_PRALINE) return w;
+        const loc = "[EzSDR] WARNING: devices." ~ name ~ ".";
+        if("bw" in cfg)
+            w ~= loc ~ "bw: ignored on HackRF Pro (the filter width follows the sample rate); remove it.";
+        if(auto p = "gain" in cfg) {
+            const g = p.get!uint;
+            // 受け付ける範囲（送信0〜47、受信0〜40）の値にだけ出す。範囲外はこのあとlibhackrfが断る
+            if(tx && g >= 32 && g <= 47)
+                w ~= loc ~ format("gain: %s has the same effect as 31 on HackRF Pro (the TX gain stops rising at 31).", g);
+            else if(!tx && g <= 40) {
+                const a = g & ~7u;
+                if(a == 8 || a == 24 || a == 40)
+                    w ~= loc ~ format("gain: %s has the same effect as %s on HackRF Pro (the LNA has 3 steps: 0 and 8, 16 and 24, 32 and 40 are the same).", g, a - 8);
+            }
+        }
+        return w;
+    }
+
+
     private hackrf_device* _handler() @nogc
     {
         return _device;
@@ -267,6 +329,7 @@ class HackRF : IDevice
 
   private:
     hackrf_device* _device;
+    ubyte _boardId;             // hackrf_board_id_readの値。0（未読）は、Oneの範囲で扱う
     string _name;
     HackRFMode _mode;
     size_t _bufferSize = 128*1024;
@@ -893,4 +956,75 @@ unittest
     assert(!HackRF.parseNumber("2.45e9x", v) && !HackRF.parseNumber("   ", v));
     foreach(ok; ["0", "-0", "0.5", "1E+3", "10", "2.4e9"]) assert(HackRF.parseNumber(ok, v), ok);
     foreach(bad; ["+20", "020", "00", ".5", "5.", "1e", "1e+", "-", "--1", "1.2.3", "0x1"]) assert(!HackRF.parseNumber(bad, v), bad);
+}
+
+
+// 周波数の範囲は、board idがProのときだけ変わる。ほかは今までどおりOneの範囲
+unittest
+{
+    double lo, hi;
+    ubyte[] others = [2, 4, 0, 0xFE, 1, 3];
+    foreach(id; others) {
+        HackRF.freqRange(id, lo, hi);
+        assert(lo == 1e6 && hi == 7250999999.0);
+    }
+    HackRF.freqRange(BOARD_ID_PRALINE, lo, hi);
+    assert(lo == 1e5 && hi == 7250000000.0);
+}
+
+// HackRF Pro：setParamの範囲は装置で変わる。libhackrfへは進まない。利得の範囲はOneと同じ
+unittest
+{
+    import errlog : resetForTest, testCount;
+
+    resetForTest();
+    auto h = new HackRF;
+    h._name = "pro";
+    h._mode = HackRF.HackRFMode.TX;
+    h._boardId = BOARD_ID_PRALINE;
+    auto dev = cast(shared) h;
+
+    foreach(bad; ["99999", "7250000001", "7250999999", "0"])
+        dev.setParam("tx-freq", bad, null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "pro", "setParam tx-freq: ") == 4);
+    assert(testCount(ErrType.COMMAND_REJECTED, "pro", "setParam tx-freq: 7250000001 is out of range [100000, 7250000000] for channel 0") == 1);
+    assert(testCount(ErrType.COMMAND_REJECTED, "pro", "setParam tx-freq: 99999 is out of range [100000, 7250000000] for channel 0") == 1);
+    dev.setParam("tx-gain", "48", null);
+    assert(testCount(ErrType.COMMAND_REJECTED, "pro", "setParam tx-gain: 48 is out of range [0, 47] for channel 0") == 1);
+    assert(testCount(ErrType.DEVICE_ERROR, "pro") == 0);   // _deviceがnullで、libhackrfへ進めば落ちる
+}
+
+// HackRF Proでの、One用の設定への警告（どの値で出るか）。Oneでは出ない
+unittest
+{
+    import std.algorithm : startsWith;
+    import std.conv : to;
+    JSONValue[string] cfg(string json) { return parseJSON(json).object; }
+    const w = "[EzSDR] WARNING: devices.H.";
+
+    // One（2、4）と未読（0）は、何を書いても出ない
+    ubyte[] ones = [0, 2, 4];
+    foreach(id; ones)
+        assert(HackRF.compatWarnings(id, "H", true, cfg(`{"bw": 20e6, "gain": 47}`)).length == 0);
+
+    // Pro：書かなければ出ない。"bw"は書いてあれば出る
+    assert(HackRF.compatWarnings(BOARD_ID_PRALINE, "H", true, cfg(`{"rate": 20e6}`)).length == 0);
+    auto bw = HackRF.compatWarnings(BOARD_ID_PRALINE, "H", false, cfg(`{"bw": 20e6}`));
+    assert(bw.length == 1 && bw[0].startsWith(w ~ "bw: ignored on HackRF Pro"), bw.to!string);
+
+    // 送信の利得は31まで出ない。32以上は31と同じ
+    foreach(g; [0, 16, 31]) assert(HackRF.compatWarnings(BOARD_ID_PRALINE, "H", true, cfg(`{"gain": ` ~ g.to!string ~ `}`)).length == 0);
+    foreach(g; [48, 100]) assert(HackRF.compatWarnings(BOARD_ID_PRALINE, "H", true, cfg(`{"gain": ` ~ g.to!string ~ `}`)).length == 0);   // 範囲外は警告しない
+    foreach(g; [41, 47]) assert(HackRF.compatWarnings(BOARD_ID_PRALINE, "H", false, cfg(`{"gain": ` ~ g.to!string ~ `}`)).length == 0);
+    foreach(g; [32, 47]) {
+        auto r = HackRF.compatWarnings(BOARD_ID_PRALINE, "H", true, cfg(`{"gain": ` ~ g.to!string ~ `}`));
+        assert(r.length == 1 && r[0].startsWith(w ~ "gain: " ~ g.to!string ~ " has the same effect as 31 on HackRF Pro"), r.to!string);
+    }
+
+    // 受信の利得：8の倍数に切り下げた値が8、24、40のとき、0、16、32と同じ。ほかは出ない
+    foreach(g; [0, 7, 16, 20, 32, 36]) assert(HackRF.compatWarnings(BOARD_ID_PRALINE, "H", false, cfg(`{"gain": ` ~ g.to!string ~ `}`)).length == 0, g.to!string);
+    foreach(t; [[8, 0], [15, 0], [24, 16], [40, 32]]) {
+        auto r = HackRF.compatWarnings(BOARD_ID_PRALINE, "H", false, cfg(`{"gain": ` ~ t[0].to!string ~ `}`));
+        assert(r.length == 1 && r[0].startsWith(w ~ "gain: " ~ t[0].to!string ~ " has the same effect as " ~ t[1].to!string ~ " on HackRF Pro"), r.to!string);
+    }
 }
