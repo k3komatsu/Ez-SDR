@@ -76,7 +76,7 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 5. 受信の late command の後、alignSize の格子の上で受信を予約し直す（Q5 を改めた。設計と Q-1〜Q-6 の決定は #15 のコメント 7433597086）。MultiUSRP の捨て読みのバグ #17 を含む。**`work/err-uhd` にコミット済み（bfef8e8。Sol のレビューを 7 回、Opus の確かめ直しを通した）。** 実機は未確認。試験の手順は、そのブランチの `client/examples/err_bench/README.md`（E2a〜E2g）。記録簿がまとめる条件に文面の一致を加えた（段階 1 で決めた挙動の変更）。
    - 採らなかった指摘：stop/start をまたいだ要求でデータが混ざること（master と同じ）、止まった受信で要求を待ち続けること（#16）。
 
-**12/7 の試験の決定（2026-12-06、オーナー決定）：** master のイメージは、当日の朝に master の最新から作り直す（`ezsdr-rxreplay:uhd4.11` は 5e624c4 の古いもの）。#16 の H1〜H7 は、#9 の T1〜T6 と E1〜E5 のあと、余裕があれば行う。さらに余裕があれば、#27 の B1、B3、B6 の「変更前」（置き換え前の LoopDRAM）の結果を、master のイメージで取っておく（手順は #27 のコメント）。master の未確認の直し（#26、#38、#16、#19〜#21、#25、#31、#33、#18）の手順書は `client/examples/master_bench/`（README の M1〜M12 と、台本 `master_bench.py`）。試す順番は README の冒頭にある（M1 の #26、M2 の #38 と #22、M3 の #16 を先に）。
+**12/7 の試験の決定（2026-12-06、オーナー決定）：** master のイメージは、当日の朝に master の最新から作り直す（`ezsdr-rxreplay:uhd4.11` は 5e624c4 の古いもの）。#16 の H1〜H7 は、#9 の T1〜T6 と E1〜E5 のあと、余裕があれば行う。さらに余裕があれば、#27 の B1、B3、B6 の「変更前」（置き換え前の LoopDRAM）の結果を、master のイメージで取っておく（手順は #27 のコメント）。master の未確認の直し（#38、#16、#20、#21、#25、#31、#33、#18）の手順書は `client/examples/master_bench/`（README の M1〜M12 と、台本 `master_bench.py`）。#26（M1）、#19（M7）、#23（M11）は 12/7 に確かめて閉じた。試す順番は README の冒頭にある（M1 の #26、M2 の #38 と #22、M3 の #16 を先に）。
 
 **実機試験はこの PC（usrp-lnx03）で、Claude が回す**（2026-12-06、オーナー決定）。使える台は X310 ではなく、v4 と共用の X300 2 台（#1 347D545、192.168.40.36、slot A に OBX。#2 347D541、192.168.47.37、slot A に UBX-160 v2。どちらも slot B は空、FPGA 39.3、UHD 4.10。OctoClock-G が REF と PPS に入っている）。PC の UHD は FPGA と合わないので、UHD のコマンドは `ezsdr-v4-dev:uhd4.10` の中で打ち、サーバのイメージも UHD 4.10 で作る（`ezsdr-master:uhd4.10` が 238cb6a、`ezsdr-err:uhd4.10` が 5bf4862、`ezsdr-slim:uhd4.10` が 9cb7d33）。台の決まり、道具、順番は、リポジトリの外の `~/local_work/bench-2026-12-07/RUNBOOK.md`、結果は同じ場所の `results/RESULTS.md` にある。
 
@@ -94,9 +94,9 @@ USRP X3xx の Replay ブロック（装置の DRAM）を使った受信を、`UH
 
 **v3 の欠陥の調査（2026-12-05）：** Sonnet の調査役 4 つで洗い出し、#18〜#30 にした。#18（MultiUSRP の 2 台目以降に clockref などが効かない）は master で直した（c0c9854。2 台の実機では未確認）。直す順の候補（重いもの）：#19（ループ送信の 0 での割り算と範囲外）、#23（Python の typeConvert が信号を壊す）、#20（alignSize の変更）、#21（受信の命令の値の検査）、#24（HackRF の送信にゼロが入る）。#26 の 1（v2・v1 の設定の変換）は master で直した（起動時に自動で変換し、`SimpleClient` の名前 `TX{i}`・`RX{i}`・`USRP{n}` に合わせる。決定は #26 のコメント。`SimpleClient.sync()` が全デバイスの時刻合わせを待つ直し（#29 の 2）を含む）。実機では未確認で、最初に確かめるのは、同じ USRP を 2 つのデバイスとして開けるか（`config_examples/old/x310_UBX_TXRX.json`）である。開けなければ、リリース前に「1 つの TRX にまとめる」に改める。
 
-#19（ループ送信の 0 での割り算と範囲外）は master で直した（方針は #19 のコメント。実機では未確認）。
+#19（ループ送信の 0 での割り算と範囲外）は master で直し、12/7 に実機で確かめて閉じた。
 
-#23（Python の `typeConvert` の飽和・丸め・int8⇔int16 のスケール）は master で直した（方針は #23 のコメント。自己試験は `client/test_typeconvert.py`）。
+#23（Python の `typeConvert` の飽和・丸め・int8⇔int16 のスケール）は master で直し、12/7 に M11 で確かめて閉じた（自己試験は `client/test_typeconvert.py`）。
 
 #20（受信の alignSize の変更。0 を断る、受信中の変更を格子に揃える）は master で直した（方針は #20 のコメント。実機では未確認）。`work/err-uhd` を載せ直すときは、`cyclicrx.d` の `_loadRequest()` と、枠を埋めたストリーマーを飛ばす処理がぶつかる。#20 の設計の 6.3 にある `_regrid()` の 2 行（`_blockPos = k * _alignSize; _filler = false;`）と、それを守る unittest を足す。
 
