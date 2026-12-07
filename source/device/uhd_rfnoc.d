@@ -37,7 +37,7 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     TxReplayStreamerHandler getTxReplayStreamer(const(char)* name, DeviceHandler handler, uint index);
     ulong setTransmitSignal(TxReplayStreamerHandler handler, const(void**) signals, ulong sample_size, ulong num_samples);
     void startTransmit(TxReplayStreamerHandler handler, const(ubyte)* optArgs, ulong optArgsLength);
-    void stopTransmit(TxReplayStreamerHandler handler);
+    bool stopTransmit(TxReplayStreamerHandler handler);
     uint getNumChannels(TxReplayStreamerHandler handler);
     void checkTransmitError(TxReplayStreamerHandler handler);
 
@@ -243,17 +243,26 @@ class UHDRFNoC : IDevice
                 return;
             }
 
+            // 再生中の信号と長さが違うと，UHD の record() は再生側（先頭と大きさ）に触れないので，新旧が混ざって送られる（#34）
+            if(replayLengthChangeRejected(_playLen, signals[0].length)) {
+                reportf(ErrType.TX_SIGNAL_REJECTED, _name, "cannot change the signal length while transmitting (playing %llu samples, got %llu); stop the transmission, set the signal, then start it again", cast(ulong) _playLen, cast(ulong) signals[0].length);
+                return;
+            }
+
             // const(void*)[1] arr = [signals[0].ptr];
             const(void)*[32] arr;
             foreach(i; 0 .. signals.length)
                 arr[i] = signals[i].ptr;
 
-            this._handler.setTransmitSignal(arr.ptr, 4, signals[0].length);
+            // C++ は成功なら信号の長さ，断る・失敗するなら 0 を返し，前の信号を無効にする（開始も断られる）
+            _validLen = this._handler.setTransmitSignal(arr.ptr, 4, signals[0].length);
         }
 
 
         void startLoopTransmit(scope const(ubyte)[] q)
         {
+            // 有効な信号が無いと C++ が開始を断る．開始が途中で失敗した場合は，再生中とみなす側に倒す（止めれば戻る）
+            _playLen = playLenAfterStart(_playLen, _validLen);
             this._handler.startTransmit(q.ptr, q.length);
         }
 
@@ -262,7 +271,8 @@ class UHDRFNoC : IDevice
         {
             assert(q.length == 0, "additional arguments is not supported");
 
-            this._handler.stopTransmit();
+            // 停止が失敗したら，再生が残っているかもしれないので印を残す（長さの違う設定を断り続ける）
+            _playLen = playLenAfterStop(_playLen, this._handler.stopTransmit());
         }
 
 
@@ -279,6 +289,8 @@ class UHDRFNoC : IDevice
         shared(UHDRFNoC) _dev;
         TxReplayStreamerHandler _handler;
         size_t _numCh;
+        size_t _validLen;   // 最後の設定が成功した信号の長さ．無い・失敗したら 0
+        size_t _playLen;    // 再生中の信号の長さ．止まっているなら 0（#34）
     }
 
 

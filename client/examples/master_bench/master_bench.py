@@ -3,7 +3,7 @@ master に入った直しのうち，実機で未確認のものの試験の台�
 
   python3 master_bench.py [--host H] [--port P] [--yes] [--rate R] <cmd> [<sub>] [opts]
 
-装置なしで動くのは r25 big と ledger だけ．送信するのは m26 --tx，txstart，r19 swap，r33（--yes で確認を省く）．
+装置なしで動くのは r25 big と ledger だけ．送信するのは m26 --tx，txstart，r19 swap，r33，r34（--yes で確認を省く）．
 """
 import argparse
 import random
@@ -372,6 +372,51 @@ def cmd_r33(a, c):
     ledger(a.host, a.port)
 
 
+def cmd_r34(a, c):
+    """#34：再生中は同じ長さの差し替えだけを受ける．CyclicTransmitter.setTransmitSignal は全チャネルに同じ長さを送るので，これで足りる"""
+    confirm(a)
+    tx = ezsdr.CyclicTransmitter(c, "TX0")
+    rx = None if a.no_rx else ezsdr.CyclicReceiver(c, "RX0")
+    s1, f1 = tone(1e6, 16384, a.rate)
+    s2, f2 = tone(-2.5e6, 8192, a.rate)       # 半分の長さ，S1 と違う周波数
+    s3, f3 = tone(-2.5e6, 16384, a.rate)      # 同じ長さで別の周波数
+
+    def look(name, expect, absent):
+        if rx is None:
+            input(f"{name}：アナライザで確かめて Enter（出るのは {expect / 1e6:.3f} MHz，出ないのは {absent / 1e6:.3f} MHz）: ")
+            return
+        x = rx.receive(1 << 18)
+        pf, db = peak(x, a.rate)
+        dab = bin_db(x, a.rate, absent)
+        verdict(abs(pf - expect) < 20e3 and db > 20 and dab < 10,
+                f"{name}: {pf / 1e6:.3f} MHz (expect {expect / 1e6:.3f}), {db:.1f} dB, other tone {dab:.1f} dB")
+
+    try:
+        tx.stopTransmitLoop()
+        tx.setTransmitSignal([s1, s1])
+        tx.startTransmitLoop()
+        time.sleep(1)
+        look("before", f1, f2)
+        if a.sub == "t4":
+            tx.setTransmitSignal([s2, s2])    # 長さが違う：断られ，S1 が続く
+            time.sleep(1)
+            look("after the shorter set (rejected)", f1, f2)
+        elif a.sub == "t5":
+            tx.setTransmitSignal([s3, s3])    # 同じ長さ：その場で S3 になる．命令が戻ってから 2 秒あとに受ける
+            time.sleep(2)
+            look("after the same-length set", f3, f1)
+        else:
+            tx.stopTransmitLoop()             # S1 の再生中から止めて，S1 と違う周波数の短い S2 を設定する
+            tx.setTransmitSignal([s2, s2])
+            tx.startTransmitLoop()
+            time.sleep(1)
+            look("after stop, set, start", f2, f1)
+    finally:
+        close(c)
+        stop_tx(a.host, a.port)
+    ledger(a.host, a.port)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", default="127.0.0.1")
@@ -386,12 +431,12 @@ def main():
     sp.add_parser("pause")
     sp.add_parser("ledger")
     for name, subs in (("r16", "h1 h2 h3 h4 h5 h6 h7"), ("r19", "nosig empty swap"), ("r20", "zero big live"),
-                       ("r21", "zero count maxbytes"), ("r25", "big stall"), ("r33", "t1 t2")):
+                       ("r21", "zero count maxbytes"), ("r25", "big stall"), ("r33", "t1 t2"), ("r34", "t4 t5 t6")):
         q = sp.add_parser(name)
         q.add_argument("sub", choices=subs.split())
         q.add_argument("--n", type=int, default=int(2e8), help="h4，h5，r25 stall の受信サンプル数")
         q.add_argument("--maxbytes", type=float, default=100e6, help="サーバの maxReceiveBytes")
-        q.add_argument("--no-rx", action="store_true", help="r33：受信のコントローラが無い構成")
+        q.add_argument("--no-rx", action="store_true", help="r33，r34：受信のコントローラが無い構成")
     a = p.parse_args()
     if a.cmd == "stop":
         return cmd_stop(a, None)

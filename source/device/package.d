@@ -218,6 +218,56 @@ size_t firstMismatchedChannel(C)(scope const C[][] signals) @nogc nothrow pure
 }
 
 
+/// Replay 送信で，再生中（playLen != 0）に長さの違う信号への差し替えを断るか（#34）．止まっているときは常に受ける
+bool replayLengthChangeRejected(size_t playLen, size_t newLen) @nogc nothrow pure
+{
+    return playLen != 0 && newLen != playLen;
+}
+
+
+/// 開始後の再生中の長さ．有効な信号が無いとき（validLen == 0）は，停止に失敗して残った再生の長さを消さない
+size_t playLenAfterStart(size_t playLen, size_t validLen) @nogc nothrow pure
+{
+    return validLen != 0 ? validLen : playLen;
+}
+
+
+/// 停止後の再生中の長さ．停止が失敗したら残す
+size_t playLenAfterStop(size_t playLen, bool stopped) @nogc nothrow pure
+{
+    return stopped ? 0 : playLen;
+}
+
+
+unittest
+{
+    assert(playLenAfterStart(0, 8) == 8);
+    assert(playLenAfterStart(0, 0) == 0);       // 有効な信号が無く，開始は C++ が断る
+    assert(playLenAfterStart(8, 0) == 8);       // 停止に失敗した再生が残っている
+    assert(playLenAfterStart(8, 4) == 4);
+    assert(playLenAfterStop(8, true) == 0);
+    assert(playLenAfterStop(8, false) == 8);
+    // 停止の失敗 → 長さの違う設定は断られ続ける → 開始 → 停止の成功で戻る
+    size_t p = playLenAfterStop(8, false);
+    assert(replayLengthChangeRejected(p, 4));
+    p = playLenAfterStart(p, 0);
+    assert(replayLengthChangeRejected(p, 4));
+    p = playLenAfterStop(p, true);
+    assert(!replayLengthChangeRejected(p, 4));
+}
+
+
+unittest
+{
+    assert(!replayLengthChangeRejected(0, 8));      // 止まっている：どの長さも受ける
+    assert(!replayLengthChangeRejected(0, 0));
+    assert(!replayLengthChangeRejected(8, 8));      // 再生中で同じ長さ：その場で差し替える
+    assert(replayLengthChangeRejected(8, 4));       // 短い
+    assert(replayLengthChangeRejected(8, 16));      // 長い
+    assert(replayLengthChangeRejected(8, 0));
+}
+
+
 unittest
 {
     int[8] buf;

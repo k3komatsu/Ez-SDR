@@ -1631,13 +1631,16 @@ void startTransmit(TxReplayStreamerHandler handler, uint8_t const* optArgs, uint
     catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay startTransmit failed: unknown exception" << std::endl; reportException(handler.streamer->name, "Replay startTransmit", "unknown exception"); }
 }
 
-void stopTransmit(TxReplayStreamerHandler handler)
+// 停止が全チャネルで成功したら true．例外を受けたら false（Dは再生が残っているかもしれないとみなす）
+bool stopTransmit(TxReplayStreamerHandler handler)
 {
     try {
         handler.streamer->stopTransmit();
+        return true;
     }
     catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: " << e.what() << std::endl; reportException(handler.streamer->name, "Replay stopTransmit", e.what()); }
     catch(...) { std::cout << "[uhd_rfnoc.cpp] Replay stopTransmit failed: unknown exception" << std::endl; reportException(handler.streamer->name, "Replay stopTransmit", "unknown exception"); }
+    return false;
 }
 
 
