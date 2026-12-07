@@ -1,7 +1,8 @@
 # Ez-SDRにおけるUSRPについて
 
-現在のEz-SDRでは，USRPを制御するために以下の`MultiUSRP`と`USRP_TX_LoopDRAM`という二つのデバイスインターフェイスを定義しています．
-`MultiUSRP`は一般的な送受信用途であり，`USRP_TX_LoopDRAM`は高速に同じ信号をループして送信する用途に利用できます．
+現在のEz-SDRでは，USRPを制御するために以下の`MultiUSRP`と`UHD_RFNoC`という二つのデバイスインターフェイスを定義しています．
+`MultiUSRP`は一般的な送受信用途であり，`UHD_RFNoC`はRFNoCのブロックを自分でつないで使う用途（Replayブロックを使った高速なループ送信や受信など）に利用できます．
+`USRP_TX_LoopDRAM`は，起動時に`UHD_RFNoC`の設定に書き換えられて動きます（下の「USRP_TX_LoopDRAM」）．
 
 ## MultiUSRP
 
@@ -74,27 +75,76 @@ USRPを制御する最も一般的な方法は，`MultiUSRP`デバイスイン�
 
 ## USRP_TX_LoopDRAM
 
-USRP X系では，内部のFPGAに実装されているRFNoCのReplayBlockを用いて高速に信号を送受信できます．
-`"USRP_TX_LoopDRAM"`デバイスインターフェイスでは，このReplayBlockを利用して信号を繰り返し送信します．
+USRP X系では，内部のFPGAに実装されているRFNoCのReplayBlockを用いて高速に信号を送信できます．
+`"USRP_TX_LoopDRAM"`は，このReplayBlockで信号を繰り返し送信するための設定の書き方です．
+**起動すると，`UHD_RFNoC`の送信Replay（`"tx-streamers"`の`"replay"`）の設定に書き換えられ，`UHD_RFNoC`として動きます．** 設定JSONはそのまま使えます．コントローラの`"streamers"`も`"<デバイス名>:<番号>"`のままで動きます（書き換えのとき`"<デバイス名>:TX:<番号>"`に直されます）．
+起動時には，書き換えた後の`UHD_RFNoC`の設定が標準出力に出ます．`UHD_RFNoC`の設定に移りたいときは，それを保存してください．
 
-設定用JSONの記述は以下の通りです．
+設定用JSONの記述は以下の通りです（全体は`config_examples/x310_UBX_DRAM_TX2x1_v3.json`と`config_examples/x310_UBX_DRAM_TX1x2_v3.json`）．
 
 ```json
 {
     "type": "USRP_TX_LoopDRAM",
-    "args": "addr0=192.168.44.34",
-    "rate": 200e6,
-    "freq": 2.4e9,
-    "gain": 30,
-    "ant": "TX/RX"
+    "args": "addr0=192.168.10.2",
+    "timeref": ["internal"],
+    "clockref": ["internal"],
+    "tx-streamers": [
+        {
+            "tx_args": ["", ""],
+            "radio_id": [0, 1],
+            "radio_ch": [0, 0],
+            "replay_id": [0, 0],
+            "replay_ch": [0, 1],
+            "rate": [200e6, 200e6],
+            "freq": [2.4e9, 2.4e9],
+            "gain": [0, 0],
+            "ant": ["", ""],
+            "bw": [200e6, 200e6]
+        }
+    ]
 }
 ```
 
 * `"type": "..."`：このデバイスインターフェイスが`USRP_TX_LoopDRAM`であることを表します．
-* `"args": "..."`：記述方法は`uhd::multi_usrp::make`に従いますので，詳細は[https://files.ettus.com/manual/page_multiple.html#multiple_setup](https://files.ettus.com/manual/page_multiple.html#multiple_setup)や[https://files.ettus.com/manual/page_configuration.html#config_devaddr](https://files.ettus.com/manual/page_configuration.html#config_devaddr)を参照してください．
-* `"rate"`, `"freq"`, `"gain"`, `"ant"`：それぞれサンプリングレート，周波数，利得，ポートを表します．
+* `"args"`，`"clockref"`，`"timeref"`：`UHD_RFNoC`と同じです．
+* `"tx-streamers"`：要素ごとに一つのストリームが作られます．要素の中の配列は，チャネルごとの値で，`"radio_id"`と同じ長さにします（`"tx_args"`以外は省くと，`"radio_id"`が1要素のときだけ既定値になります）．
+  * `"radio_id"`，`"radio_ch"`，`"replay_id"`，`"replay_ch"`：このチャネルを`0/Replay#<replay_id>:<replay_ch>`から`0/Radio#<radio_id>:<radio_ch>`へつなぎます（既定は0）．
+  * `"tx_args"`，`"freq"`，`"rate"`，`"gain"`，`"ant"`，`"bw"`：`UHD_RFNoC`の`"radios"`の`"tx-args"`，`"tx-freq"`，`"tx-rate"`，`"tx-gain"`，`"tx-ant"`，`"tx-bw"`になります．`"freq"`が無い，または負のチャネルと，同じストリームの後ろのチャネルには，Radioの設定をしません（起動時に警告が出ます）．
 
-`"tx-streamers"`の要素ごとに一つのストリームが作られます．これをコントローラに紐づける際には，`"<デバイスインターフェイス名>:<番号>"`の形で指定します（例：`"USRP_TX0:0"`）．番号は`"tx-streamers"`の何番目かです．名前だけ（`"USRP_TX0"`）の指定は，起動時に`use 'USRP_TX0:0'`と直し方を添えて断られます．
+これをコントローラに紐づける際には，`"<デバイスインターフェイス名>:<番号>"`の形で指定します（例：`"USRP_TX0:0"`）．番号は`"tx-streamers"`の何番目かです．名前だけ（`"USRP_TX0"`）や`"USRP_TX0:TX:0"`の形の指定は，起動時に断られます（`use 'USRP_TX0:0'`など）．
+
+上の設定を書き下すと，次の`UHD_RFNoC`の設定になります（`"tx-streamers"`が1要素，2チャネルの場合）．新しく書くときは，こちらの形で書いても同じです．
+
+```json
+{
+    "type": "UHD_RFNoC",
+    "args": "addr0=192.168.10.2",
+    "timeref": ["internal"],
+    "clockref": ["internal"],
+    "connections": [
+        "0/Replay#0:0 => 0/Radio#0:0",
+        "0/Replay#0:1 => 0/Radio#1:0"
+    ],
+    "radios": [
+        { "for": ["0/Radio#0:0"], "tx-args": "", "tx-freq": 2.4e9, "tx-rate": 200e6, "tx-gain": 0, "tx-ant": "", "tx-bw": 200e6 },
+        { "for": ["0/Radio#1:0"], "tx-args": "", "tx-freq": 2.4e9, "tx-rate": 200e6, "tx-gain": 0, "tx-ant": "", "tx-bw": 200e6 }
+    ],
+    "tx-streamers": [
+        { "type": "replay", "connect_to": ["0/Replay#0:0", "0/Replay#0:1"] }
+    ]
+}
+```
+
+コントローラは`"streamers": ["USRP_TX0:TX:0"]`になります．デバイス名は変わりません．
+
+`UHD_RFNoC`として動くので，次の点は`UHD_RFNoC`の送信Replayと同じです．
+
+* `"rate"`は，Radioの隣のDUCに設定されます（以前の`USRP_TX_LoopDRAM`は，X310ではDUCを設定していませんでした）．
+* 時刻つきの開始（`onTime(t)`）はその時刻に始まります（以前は時刻を無視して，すぐ始めていました）．`SimpleClient.sync()`も使えます．
+* サーバの終了で再生を止めます．
+* 領域（DRAMを使っているポート数で割った大きさ）より大きい信号，Replayの語の倍数でない長さの信号は断られます．DRAMへの書き込みが5秒進まないときも断ります（`TX_SIGNAL_REJECTED`）．
+* 存在しない`"replay_id"`や`"radio_id"`は，起動時に`[EzSDR] Invalid config: devices.<名前>: `で始まるUHDの例外の文を出して，終了コード1で終わります．
+* ログの接頭辞は`[uhd_rfnoc.cpp]`になります．エラーの記録の種類と文面は，`UHD_RFNoC`のReplay送信のものです（`docs/v3.md`の「エラーの通知」）．
 
 信号の長さは，このストリームの全チャネルで同じにします．違うと，そのストリームへの設定は断られ，前の信号が残ります（`TX_SIGNAL_REJECTED`，メッセージは`Replay TX signals must have the same length on all channels: ...`．出どころは，デバイスインターフェイス名が`USRP_TX0`なら`USRP_TX0:TX:0`です）．
 

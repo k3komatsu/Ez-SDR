@@ -7,6 +7,7 @@
 
 * `UHD_RFNoC`に，ReplayブロックのDRAMに録ってから読み出す受信（`"rx-streamers"`の`"replay"`）を追加（#9）
 * `UHD_RFNoC`の送信Replayと設定の入口で，黙って失敗する・サーバが落ちる不具合を修正（#10〜#14）
+* `USRP_TX_LoopDRAM`は，起動時に`UHD_RFNoC`の送信Replayの設定に書き換えて動かすようにした（#27）．設定JSONはそのまま使えます．`"rate"`がDUCに効く，時刻つきの開始が効く，サーバの終了で再生を止める，など動きが変わる点があります（下の「以前と動きが変わる点」）．
 * `MultiUSRP`で，`"clockref"`，`"timeref"`，`"tx-subdev"`，`"rx-subdev"`が2台目以降のUSRPに効かなかった不具合を修正（#18）
 * ループ送信で，信号を設定する前の開始と長さ0の信号によるサーバの停止，送信中の差し替えでの範囲外の読み出しを修正（#19）
 * v2・v1形式の設定JSONを，起動時にv3の設定へ自動で変換するようにした（#26）．あわせて`SimpleClient.sync()`が全デバイスの時刻合わせを待ってから戻るようにした（#29）
@@ -52,7 +53,14 @@ v3.0.28で動いていたプログラムや設定のうち，このリリース�
 * 応答の送信の時間切れ（#25）：応答を読まずに60秒以上止まるクライアントは，接続を切られます．以前はサーバが待ち続けていました．
 * v1形式の設定（#26）：`tx-args`，`rx-args`，`timesync`，`recv_align`を変換後の設定へ写すようになりました．以前は捨てていました．
 * 読まれないキー（#31）：`"syncmode"`など，読まれないキーがあると警告の行が出ます（起動はします）．
-* 装置を開いたあとの失敗（#31 段階3）：`MultiUSRP`と`UHD_RFNoC`で，装置が見つからない，`"clockref"`などの名前が無い，チャネルが範囲外，レートを受けない，などのとき，以前は`terminate called after throwing an instance of 'uhd::key_error'`などを出して落ちていました（SIGABRT）．今は標準エラーに`[EzSDR] Invalid config: devices.<名前>: `で始まる行を出し，UHDの文面が続いて（複数行のことがあります），終了コード1で終わります．RFNoCの`"connect_from"`などで，UHDに静的な接続が無いブロックとポートを書いたときも，同じ形で断ります（以前は未定義動作でした）．ストリーマーの作成の失敗は`devices.<名前>.tx-streamers[<番号>]`（受信は`rx-streamers`）の場所になります．2台目以降の装置が失敗したときも，先に開いた装置は閉じてから終わります．`USRP_TX_LoopDRAM`は対象外です．
+* `USRP_TX_LoopDRAM`（#27）：`UHD_RFNoC`として動くようになったので，次が変わります（詳しくは「`USRP_TX_LoopDRAM`を`UHD_RFNoC`として動かす」）．
+  * `"rate"`が，Radioの隣のDUCに設定されます．X310では，以前は設定されず，Radioのレートで再生されていたと読めます（推測．実機で確かめます）．設定例の`200e6`では同じです．`"rate"`にRadioのレートと違う値を書いていた設定は，信号の帯域と周期が変わります．
+  * 時刻つきの開始（`onTime(t)`）が効きます．以前は時刻を捨てて，すぐ始めていました．装置の時刻を合わせずに小さい`t`を渡していた設定は，late commandになり，送信が始まらないことがあります．`SimpleClient.sync()`でサーバが落ちなくなりました．
+  * サーバの終了で再生を止めます．以前は止めなかったと読めます（推測）．
+  * 領域より大きい信号とReplayの語の倍数でない長さの信号は断られます（以前は，隣のポートの領域に書き込む，または`uhd::value_error`で落ちていました）．DRAMへの書き込みが5秒進まないときも断ります（以前は永久に待っていました）．
+  * 存在しない`"replay_id"`で，何も出さずに落ちることが無くなりました．`UHD_RFNoC`と同じに，UHDの例外の文を出して終了コード1で終わります．
+  * ログの文面が変わります（接頭辞が`[uhd_rfnoc.cpp]`，`Lookup: UHD_RFNoC`など）．
+* 装置を開いたあとの失敗（#31 段階3）：`MultiUSRP`と`UHD_RFNoC`で，装置が見つからない，`"clockref"`などの名前が無い，チャネルが範囲外，レートを受けない，などのとき，以前は`terminate called after throwing an instance of 'uhd::key_error'`などを出して落ちていました（SIGABRT）．今は標準エラーに`[EzSDR] Invalid config: devices.<名前>: `で始まる行を出し，UHDの文面が続いて（複数行のことがあります），終了コード1で終わります．RFNoCの`"connect_from"`などで，UHDに静的な接続が無いブロックとポートを書いたときも，同じ形で断ります（以前は未定義動作でした）．ストリーマーの作成の失敗は`devices.<名前>.tx-streamers[<番号>]`（受信は`rx-streamers`）の場所になります．2台目以降の装置が失敗したときも，先に開いた装置は閉じてから終わります．`USRP_TX_LoopDRAM`は`UHD_RFNoC`として動くので，同じ形になります（#27）．
 * 形の壊れた・知らないタグのコマンドオプション（#28）：命令全体が断られ，接続が切れます．以前は，時刻のタグで値の長さが8バイトでないとサーバが落ち，知らないタグは黙って無視されていました（時刻のタグを書き間違えると，黙って「今すぐ」始まっていました）．書式は`docs/v3.md`の「コマンドオプションの書式」．`onTime`が作る正しい形のオプションは今までどおりです．
 * `docker stop`（#22，#38）：終了の処理が走り，ループ送信も止まります．以前は10秒後にSIGKILLで落ち，送信が続くことがありました．`docker stop -t 40`を勧めます．
 * 配布イメージ（#39）：`bash`と`apt`が無くなりました．このイメージを`FROM`にして`apt-get`する使い方と，`docker exec ... bash`はできません．`/exported`に配るのは`ezsdr.py`と`sigdatafmt.py`だけです．
@@ -128,6 +136,28 @@ v3.0.28で動いていたプログラムや設定のうち，このリリース�
 * 例外がC++の入口を越えてサーバが落ちる不具合を直しました（#14）．
 * `"default"`のストリーマで，`"srvfmt"`がfc32以外のときにUHDとD側でサンプルの形式が食い違っていたのを直しました（#13）．Replayのストリーマは，`"srvfmt"`はfc32，`"devfmt"`はsc16に限ります（それ以外は起動時に断られます）．
 * 受信の停止時の捨て読みが，2チャネル以上でバッファの外へ書いていたのを直しました．
+
+## `USRP_TX_LoopDRAM`を`UHD_RFNoC`として動かす（#27）
+
+`USRP_TX_LoopDRAM`の専用のコード（C++の`looptx_rfnoc_replay_block.cpp`とDの`uhd_loop_tx_dram.d`）を無くしました．起動時に，事前検査（#31）を通ったあとで，設定を同じ意味の`UHD_RFNoC`の設定に書き換えます．設定JSON，コントローラの`"streamers"`（`"USRP_TX0:0"`），デバイス名は変えなくてかまいません．`config_examples/x310_UBX_DRAM_TX*_v3.json`もそのまま動きます．
+
+起動すると，標準出力に次の文と，書き換えた後の設定の全体が出ます．移りたいときは，それを保存してください．「非推奨」ではありません．これからも書けます．
+
+```
+[EzSDR] devices.USRP_TX0: "USRP_TX_LoopDRAM" now runs on the UHD_RFNoC device. Your config keeps working. Equivalent UHD_RFNoC config (save it to migrate):
+```
+
+書き換えでは，`"tx-streamers"`の各チャネルが，`"connections"`の`"0/Replay#<replay_id>:<replay_ch> => 0/Radio#<radio_id>:<radio_ch>"`，`"radios"`の要素（`"tx-freq"`など），`"tx-streamers"`の`"replay"`の`"connect_to"`になります．コントローラの`"USRP_TX0:0"`は`"USRP_TX0:TX:0"`になります．`"freq"`が無い，または負のチャネルと，同じストリームの後ろのチャネルは，Radioの設定をしません（警告を出します）．以前のLoopDRAMも同じチャネルでRadioの設定を打ち切っていましたが，打ち切るチャネルでも先に`"tx_args"`を適用していました．書き換えた後は，そのチャネルの`"tx_args"`も適用しません．書き下した例は`docs/v3/usrp.md`の`USRP_TX_LoopDRAM`の節にあります．
+
+`UHD_RFNoC`の送信Replayでできることは，`USRP_TX_LoopDRAM`でもできます．
+
+* `"rate"`がDUCに効きます．時刻つきの開始が効きます．`SimpleClient.sync()`でサーバが落ちません．
+* サーバの終了で再生を止めます．
+* 領域より大きい信号，語の倍数でない信号を断ります．DRAMへの書き込みの待ちに5秒の期限が付きます（#27 の1）．
+* 存在しない`"replay_id"`で，何も出さずに落ちることが無くなりました（#27 の3）．存在しないブロックを書くと，`UHD_RFNoC`と同じに，`[EzSDR] Invalid config: devices.<名前>: `で始まるUHDの例外の文を出して，終了コード1で終わります．
+* ログの文面が変わります．エラーの記録は`UHD_RFNoC`のReplay送信のもの（`docs/v3.md`の「エラーの通知」）になります．
+
+実機の比較（同じ設定から同じ信号が出るか）は，次の実機の機会に行います．通るまでリリースしません．
 
 ## Replay送信とLoopDRAMで長さの違う信号を断る（#33）
 
@@ -304,12 +334,11 @@ TCPのバイト列，命令，設定JSONは変わりません．
 * `UHD_RFNoC`と`MultiUSRP`のエラーを記録します（受信のoverflow，録音の失敗，C++の例外など）．
 * 受信の開始時刻に間に合わなかったとき（late command），`UHD_RFNoC`の`"default"`受信と`MultiUSRP`の受信は，`alignSize`の格子の先の時刻へ自動で予約し直します．5回で諦め，そのとき抱えていた受信要求は長さ0で返し，`RX_LATE_COMMAND`を記録します（`docs/v3/usrp.md`の「受信の開始に間に合わなかったとき」）．
 * `MultiUSRP`の受信の停止時の捨て読みが，2チャネル以上かfc32より大きい型でバッファの外へ書いていたのを直しました（#17）．
-* `HackRF`と`USRP_TX_LoopDRAM`のエラーを記録します．`USRP_TX_LoopDRAM`の`setParam`・`getParam`・`query`でサーバが落ちなくなりました．設定に失敗した信号は，次の送信開始で再生しません．
+* `HackRF`のエラーを記録します（`USRP_TX_LoopDRAM`は`UHD_RFNoC`として動くので，`UHD_RFNoC`のReplay送信と同じ記録になります）．
 * `UHD_RFNoC`と`MultiUSRP`の`"default"`送信のunderflow・seq error・time errorを記録します（最大10 ms程度遅れて記録されます）．
 * `docs/v3.md`の「まずは使ってみる」のTCPの例が，版数を送らず，長さをbig-endianで書いていたのを直しました．
 * 以前と動きが変わる点（取り込んだら上の「以前と動きが変わる点」へ移す）：
   * `UHD_RFNoC`の受信が開始時刻に間に合わなかったとき，以前は時刻なしですぐに始め直していたので，データは返るものの`alignSize`の格子からずれていました．今は格子の先の時刻へ予約し直し，5回で諦めたら長さ0の結果を返します．
   * 受信のoverflow，送信のunderflowなどが記録され，既定の`errors="warn"`では`EzSDRWarning`として表示されます（`errors="raise"`では例外）．
   * `HackRF`の送信の`"bufferSize"`が効くようになります（下限1024）．以前は無視されていました．
-  * `USRP_TX_LoopDRAM`で信号の設定に失敗すると，次の送信開始では何も送りません．以前は前の信号を送っていました．
 * `HackRF`の送信で，ループ信号の途中（長さが256の倍数でないとき）と開始の直後に，ゼロが入っていたのを直しました．送信の待ち行列の長さは`bufferSize`に従います（下限1024）．`"mode"`は`"TX"`か`"RX"`だけを受け付けます．送信の`onTime`は，指定の時刻を待たずに，待ち行列が満ちたら開始します（#24）．

@@ -137,6 +137,18 @@ void run(string[] args)
             catch(ConfigError ex) errs ~= ex.msg.idup;
             throwIfInvalid(errs, source, converted);
 
+            // 検査は利用者が書いた形で行う．通ったあとで，LoopDRAM を同じ意味の UHD_RFNoC に書き下す（#27）
+            string[] lowerWarnings;
+            const lowered = lowerLoopDRAMToRFNoC(settings, lowerWarnings);
+            if(lowered.length) {
+                foreach(n; lowered)
+                    writefln(`[EzSDR] devices.%s: "USRP_TX_LoopDRAM" now runs on the UHD_RFNoC device. Your config keeps working. Equivalent UHD_RFNoC config (save it to migrate):`, n);
+                writeln(JSONValue(settings).toPrettyString(JSONOptions.doNotEscapeSlashes));
+                foreach(w; lowerWarnings)
+                    writeln(w);
+                stdout.flush();
+            }
+
             mainImpl!(Complex!float)(settings);
         }
         catch(RestartWithConfigData ex) {

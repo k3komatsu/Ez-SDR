@@ -306,9 +306,6 @@ IDevice newDevice(string type)
     writefln("Lookup: %s", type);
 
     switch(type) {
-        case "USRP_TX_LoopDRAM":
-            import device.uhd_loop_tx_dram;
-            return new UHDLoopTransmitterFromDRAM();
         case "MultiUSRP":
             import device.uhd_usrp;
             return new UHDMultiUSRP();

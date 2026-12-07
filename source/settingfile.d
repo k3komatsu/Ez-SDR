@@ -646,6 +646,101 @@ JSONValue[] getListOrAAFromJSON(JSONValue json, string nameKey = "name")
 }
 
 
+// ---- USRP_TX_LoopDRAM の書き下し（#27）：UHD_RFNoC の設定に書き換える ----
+
+private
+void eachElem(ref JSONValue root, string nameKey, scope void delegate(string name, ref JSONValue elem) f)
+{
+    if(root.type == JSONType.array) {
+        foreach(ref e; root.array)
+            if(e.type == JSONType.object) f(nameKey in e.object && e.object[nameKey].type == JSONType.string ? e.object[nameKey].str : "", e);
+    } else if(root.type == JSONType.object) {
+        foreach(k, ref e; root.object)
+            if(!k.startsWith("__") && e.type == JSONType.object) f(k, e);
+    }
+}
+
+private
+long idOf(JSONValue v)
+{
+    switch(v.type) {
+    case JSONType.integer:  return v.integer;
+    case JSONType.uinteger: return cast(long)v.uinteger;
+    default:                return cast(long)v.floating;
+    }
+}
+
+// 事前検査を通った設定の USRP_TX_LoopDRAM を，同じ意味の UHD_RFNoC に書き換える．書き換えた装置の名前を返す．
+// freq が無いか負のチャネルは，LoopDRAM がそのストリーマーの残りのチャネルの Radio の設定を飛ばすので，その radios を出さない
+string[] lowerLoopDRAMToRFNoC(ref JSONValue[string] settings, out string[] warnings)
+{
+    string[] names;
+    auto devs = "devices" in settings;
+    if(devs is null) return names;
+
+    eachElem(*devs, "name", (string name, ref JSONValue dev) {
+        auto src = dev.object;
+        auto ty = "type" in src;
+        if(ty is null || ty.type != JSONType.string || ty.str != "USRP_TX_LoopDRAM") return;
+
+        JSONValue[string] dst;
+        // 写すのは共通のキー，name，コメントだけ．未知のキー（"rx-streamers" など）は，UHD_RFNoC が読んでしまうので写さない
+        foreach(k, v; src)
+            if(k == "args" || k == "clockref" || k == "timeref" || k == "name" || k.startsWith("__")) dst[k] = v;
+        dst["type"] = "UHD_RFNoC";
+
+        JSONValue[] conns, radios, streamers;
+        auto sts = "tx-streamers" in src;
+        if(sts !is null && sts.type == JSONType.array) foreach(si, st; sts.array) {
+            auto o = st.object;
+            const n = "radio_id" in o ? o["radio_id"].array.length : 1;
+            JSONValue[] connectTo;
+            bool skipRadios;
+            foreach(i; 0 .. n) {
+                JSONValue at(string k, long dflt) { return k in o ? o[k].array[i] : JSONValue(dflt); }
+                const rep = format("0/Replay#%s:%s", idOf(at("replay_id", 0)), idOf(at("replay_ch", 0)));
+                const rad = format("0/Radio#%s:%s", idOf(at("radio_id", 0)), idOf(at("radio_ch", 0)));
+                conns ~= JSONValue(rep ~ " => " ~ rad);
+                connectTo ~= JSONValue(rep);
+                if(skipRadios) continue;
+                auto f = "freq" in o;
+                if(f is null || numOf(f.array[i]) < 0) {
+                    skipRadios = true;
+                    warnings ~= format("[EzSDR] WARNING: devices.%s.tx-streamers[%s].freq[%s]: is missing or negative; the radio settings of channel %s and later of this streamer are not applied.", name, si, i, i);
+                    continue;
+                }
+                JSONValue[string] r;
+                r["for"] = JSONValue([JSONValue(rad)]);
+                foreach(kv; [["tx_args", "tx-args"], ["freq", "tx-freq"], ["rate", "tx-rate"], ["gain", "tx-gain"], ["ant", "tx-ant"], ["bw", "tx-bw"]])
+                    if(kv[0] in o) r[kv[1]] = o[kv[0]].array[i];
+                radios ~= JSONValue(r);
+            }
+            streamers ~= JSONValue(["type": JSONValue("replay"), "connect_to": JSONValue(connectTo)]);
+        }
+        dst["connections"] = JSONValue(conns);
+        dst["radios"] = JSONValue(radios);
+        dst["tx-streamers"] = JSONValue(streamers);
+        dev = JSONValue(dst);
+        names ~= name;
+    });
+    if(names.length == 0) return names;
+
+    // コントローラの "<name>:<n>[:...]" を "<name>:TX:<n>" に直す（3 番目以降は今も読まれていない）
+    auto ctrls = "controllers" in settings;
+    if(ctrls !is null) eachElem(*ctrls, "name", (string _n, ref JSONValue c) {
+        auto ss = "streamers" in c.object;
+        if(ss is null || ss.type != JSONType.array) return;
+        foreach(ref s; ss.array) {
+            if(s.type != JSONType.string) continue;
+            auto p = s.str.split(":");
+            if(p.length >= 2 && names.canFind(p[0]) && parseIndex(p[1]) >= 0)
+                s = JSONValue(format("%s:TX:%s", p[0], parseIndex(p[1])));
+        }
+    });
+    return names;
+}
+
+
 // ---- 事前検査（#31 段階1）：装置を開く前に，設定全体の骨組みと参照先を検査する ----
 
 enum string[] deviceTypes = ["MultiUSRP", "UHD_RFNoC", "USRP_TX_LoopDRAM", "HackRF"];
@@ -1002,7 +1097,7 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
                 err(d.loc ~ ".rx-channels", `required key is missing (needed when mode is "RX" or "TRX". Without "mode", the mode is "TRX"; write "mode": "TX" for a transmit-only device).`);
         }
 
-        // USRP_TX_LoopDRAM は setup（looptx_rfnoc_replay_block.cpp:353）が全要素を読み，配列の長さが揃わなければ断る（:104-129）
+        // USRP_TX_LoopDRAM は書き下す前の形の決まり：全要素を読み，配列の長さが揃わなければ断る（lowerLoopDRAMToRFNoC が書き下す）
         if(t == "USRP_TX_LoopDRAM") {
             auto a = "tx-streamers" in d.obj;
             if(a !is null && a.type == JSONType.array) foreach(i, e; a.array) {
@@ -1997,4 +2092,106 @@ unittest
     // Known keys に同じキーを二度出さない
     auto w2 = warningsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "foo": 1 } }`, `{}`));
     assert(w2.length == 1 && w2[0].count("'tx-streamers'") == 1 && w2[0].count("'type'") == 1, w2.to!string);
+}
+
+
+// USRP_TX_LoopDRAM の書き下し（#27）
+unittest
+{
+    string[] w;
+    // 書き下して，事前検査を通ることも確かめる
+    JSONValue[string] lower(string json, out string[] names, out string[] warn) {
+        auto s = J(json);
+        names = lowerLoopDRAMToRFNoC(s, warn);
+        string[] cw;
+        auto c = s.dup;
+        if("port" !in c) c["port"] = 8888;
+        auto e = validateSettingsV3(c, cw);
+        assert(e.length == 0, e.to!string);
+        return s;
+    }
+    bool same(JSONValue[string] a, string json) { return JSONValue(a) == JSONValue(J(json)); }
+    enum chan2 = `"tx_args": ["", ""], "radio_id": [0, 1], "radio_ch": [0, 0], "replay_id": [0, 0], "replay_ch": [0, 1],
+                  "rate": [200e6, 200e6], "freq": [0, 0], "gain": [0, 0], "ant": ["", ""], "bw": [200e6, 200e6]`;
+    enum chan1(int r, int c) = `"tx_args": [""], "radio_id": [` ~ r.stringof ~ `], "radio_ch": [0], "replay_id": [0], "replay_ch": [` ~ c.stringof
+        ~ `], "rate": [200e6], "freq": [0], "gain": [0], "ant": [""], "bw": [200e6]`;
+    enum radios = `"radios": [
+        { "for": ["0/Radio#0:0"], "tx-args": "", "tx-freq": 0, "tx-rate": 200e6, "tx-gain": 0, "tx-ant": "", "tx-bw": 200e6 },
+        { "for": ["0/Radio#1:0"], "tx-args": "", "tx-freq": 0, "tx-rate": 200e6, "tx-gain": 0, "tx-ant": "", "tx-bw": 200e6 }]`;
+    enum conns = `"connections": ["0/Replay#0:0 => 0/Radio#0:0", "0/Replay#0:1 => 0/Radio#1:0"]`;
+    string[] names, warn;
+
+    // 1, 2. 設定例 2 つ
+    auto r = lower(`{ "version": 3, "devices": { "USRP_TX0": { "type": "USRP_TX_LoopDRAM", "args": "addr0=192.168.10.2", "timeref": ["internal"], "clockref": ["internal"],
+        "tx-streamers": [{ ` ~ chan2 ~ ` }] } },
+        "controllers": { "TX0": { "type": "CyclicTX", "streamers": ["USRP_TX0:0"] } }, "port": 8888 }`, names, warn);
+    assert(names == ["USRP_TX0"] && warn.length == 0);
+    assert(same(r, `{ "version": 3, "devices": { "USRP_TX0": { "type": "UHD_RFNoC", "args": "addr0=192.168.10.2", "timeref": ["internal"], "clockref": ["internal"], ` ~ conns ~ `, ` ~ radios ~ `,
+        "tx-streamers": [{ "type": "replay", "connect_to": ["0/Replay#0:0", "0/Replay#0:1"] }] } },
+        "controllers": { "TX0": { "type": "CyclicTX", "streamers": ["USRP_TX0:TX:0"] } }, "port": 8888 }`));
+    r = lower(`{ "version": 3, "devices": { "USRP_TX0": { "type": "USRP_TX_LoopDRAM", "args": "addr0=192.168.10.2", "timeref": ["internal"], "clockref": ["internal"],
+        "tx-streamers": [{ ` ~ chan1!(0, 0) ~ ` }, { ` ~ chan1!(1, 1) ~ ` }] } },
+        "controllers": { "TX0": { "type": "CyclicTX", "streamers": ["USRP_TX0:0"] }, "TX1": { "type": "CyclicTX", "streamers": ["USRP_TX0:1"] } }, "port": 8888 }`, names, warn);
+    assert(warn.length == 0);
+    assert(same(r, `{ "version": 3, "devices": { "USRP_TX0": { "type": "UHD_RFNoC", "args": "addr0=192.168.10.2", "timeref": ["internal"], "clockref": ["internal"], ` ~ conns ~ `, ` ~ radios ~ `,
+        "tx-streamers": [{ "type": "replay", "connect_to": ["0/Replay#0:0"] }, { "type": "replay", "connect_to": ["0/Replay#0:1"] }] } },
+        "controllers": { "TX0": { "type": "CyclicTX", "streamers": ["USRP_TX0:TX:0"] }, "TX1": { "type": "CyclicTX", "streamers": ["USRP_TX0:TX:1"] } }, "port": 8888 }`));
+
+    // 3. 省いたキーの既定．freq が無いので radios は出ず，警告が 1 行
+    r = lower(`{ "version": 3, "devices": { "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }] } }, "controllers": {} }`, names, warn);
+    assert(same(r, `{ "version": 3, "devices": { "D": { "type": "UHD_RFNoC", "connections": ["0/Replay#0:0 => 0/Radio#0:0"], "radios": [],
+        "tx-streamers": [{ "type": "replay", "connect_to": ["0/Replay#0:0"] }] } }, "controllers": {} }`));
+    assert(warn.length == 1 && warn[0].canFind("devices.D.tx-streamers[0].freq[0]"), warn.to!string);
+
+    // 4. freq が負のチャネル：その streamer の残りの radios は出ない．次の streamer は出る
+    string two(string f0) {
+        return `{ "version": 3, "devices": { "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [
+            { "tx_args": ["", ""], "radio_id": [0, 1], "freq": ` ~ f0 ~ `, "radio_ch": [0, 0], "replay_id": [0, 0], "replay_ch": [0, 1], "rate": [1e6, 1e6], "gain": [0, 0], "ant": ["", ""], "bw": [1e6, 1e6] }, { "tx_args": [""], "radio_id": [2], "freq": [1e9] }] } }, "controllers": {} }`;
+    }
+    r = lower(two(`[1e9, -1]`), names, warn);
+    assert(r["devices"]["D"]["radios"].array.length == 2 && r["devices"]["D"]["radios"][0]["for"][0].str == "0/Radio#0:0"
+        && r["devices"]["D"]["radios"][1]["for"][0].str == "0/Radio#2:0" && warn.length == 1);
+    r = lower(two(`[-1, 1e9]`), names, warn);
+    assert(r["devices"]["D"]["radios"].array.length == 1 && r["devices"]["D"]["radios"][0]["for"][0].str == "0/Radio#2:0" && warn.length == 1);
+    assert(r["devices"]["D"]["connections"].array.length == 3);
+
+    // 5. ストリーマー名．ほかの装置の指定は変わらない
+    r = lower(`{ "version": 3, "devices": { "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }, { "tx_args": [""] }] },
+        "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [{ "for-channels": [0], "rate": 1e6, "freq": 1e9 }], "tx-streamers": [{ "channels": [0] }] },
+        "H": { "type": "HackRF", "mode": "TX", "serial": "x", "rate": 1e6, "freq": 1e9 } },
+        "controllers": { "A": { "type": "CyclicTX", "streamers": ["D:0", "D:1", "D:0:x", "D:01", "U:TX:0", "H"] } } }`, names, warn);
+    assert(r["controllers"]["A"]["streamers"].array.map!(x => x.str).array == ["D:TX:0", "D:TX:1", "D:TX:0", "D:TX:1", "U:TX:0", "H"]);
+    assert(r["devices"]["U"]["type"].str == "MultiUSRP" && r["devices"]["H"]["type"].str == "HackRF");
+
+    // 6. 配列の形．name が残る
+    r = lower(`{ "version": 3, "devices": [{ "name": "D", "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }] }],
+        "controllers": [{ "name": "C", "type": "CyclicTX", "streamers": ["D:0"] }] }`, names, warn);
+    assert(names == ["D"] && r["devices"][0]["name"].str == "D" && r["devices"][0]["type"].str == "UHD_RFNoC");
+    assert(r["controllers"][0]["name"].str == "C" && r["controllers"][0]["streamers"][0].str == "D:TX:0");
+
+    // 7. LoopDRAM が無い設定は変えない
+    const plain = `{ "version": 3, "devices": { "H": { "type": "HackRF", "mode": "TX", "serial": "x", "rate": 1e6, "freq": 1e9 } },
+        "controllers": { "C": { "type": "CyclicTX", "streamers": ["H"] } } }`;
+    auto p = J(plain);
+    assert(lowerLoopDRAMToRFNoC(p, warn).length == 0 && warn.length == 0 && same(p, plain));
+
+    // 8. 2 台と混在
+    r = lower(`{ "version": 3, "devices": { "A": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }] },
+        "B": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }] }, "H": { "type": "HackRF", "mode": "TX", "serial": "x", "rate": 1e6, "freq": 1e9 } },
+        "controllers": { "C": { "type": "CyclicTX", "streamers": ["A:0", "B:0"] } } }`, names, warn);
+    assert(names == ["A", "B"] && r["devices"]["A"]["type"].str == "UHD_RFNoC" && r["devices"]["B"]["type"].str == "UHD_RFNoC"
+        && r["devices"]["H"]["type"].str == "HackRF" && r["controllers"]["C"]["streamers"][1].str == "B:TX:0");
+
+    // 9. replay_id が 2 種類
+    r = lower(`{ "version": 3, "devices": { "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": ["", ""], "radio_id": [0, 1], "radio_ch": [0, 0], "replay_id": [0, 1], "replay_ch": [0, 0], "freq": [0, 0], "rate": [1e6, 1e6], "gain": [0, 0], "ant": ["", ""], "bw": [1e6, 1e6] }] } },
+        "controllers": {} }`, names, warn);
+    assert(r["devices"]["D"]["tx-streamers"][0]["connect_to"].array.map!(x => x.str).array == ["0/Replay#0:0", "0/Replay#1:0"]);
+
+    // 10. コメントのキー
+    r = lower(`{ "version": 3, "devices": { "__c": "x", "D": { "__note": "n", "type": "USRP_TX_LoopDRAM", "tx-streamers": [] } }, "controllers": {} }`, names, warn);
+    assert(r["devices"]["D"]["__note"].str == "n" && r["devices"]["__c"].str == "x");
+
+    // 未知のキーは写さない．結果は事前検査を通る
+    r = lower(`{ "version": 3, "devices": { "D": { "type": "USRP_TX_LoopDRAM", "rx-streamers": [0], "foo": 1, "tx-streamers": [{ "tx_args": [""] }] } }, "controllers": {} }`, names, warn);
+    assert("rx-streamers" !in r["devices"]["D"].object && "foo" !in r["devices"]["D"].object);
 }

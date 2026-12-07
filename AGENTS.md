@@ -30,7 +30,7 @@ Ez-SDR は複数の SDR を管理する実験用ランタイムで、系統が�
 |---|---|
 | `source/app.d` | エントリポイント。設定 JSON を読み込み、v1・v2 の設定を v3 に変換して（変換の関数は `source/settingfile.d`）起動する |
 | `source/controller/` | コントローラ（`cyclictx.d`、`cyclicrx.d`） |
-| `source/device/` | デバイス（`uhd_usrp.d`、`uhd_rfnoc.d`、`uhd_loop_tx_dram.d`、`uhd_rx.d`、`hackrf.d`） |
+| `source/device/` | デバイス（`uhd_usrp.d`、`uhd_rfnoc.d`、`uhd_rx.d`、`hackrf.d`） |
 | `source/*.d` | TCP インタフェース、ディスパッチャ、メッセージキュー、設定ファイル、共通処理 |
 | `cpp/` | UHD の C++ 側。`dub.json` の `preBuildCommands` が `cpp/sources.cpp` を `sources.o` にコンパイルする（`clang++ -std=c++20`） |
 | `client/ezsdr.py`、`client/sigdatafmt.py` | Python クライアント（Docker イメージの `/bundle` にも同梱される） |
