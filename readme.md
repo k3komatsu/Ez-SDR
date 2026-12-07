@@ -13,7 +13,7 @@ $ cat setting.json | docker run -i --rm --init --net=host ghcr.io/k3komatsu/ezsd
 
 ## 対応ソフトウェア無線機
 
-現在のところはUSRP（UHD）にのみ対応していますが，今後はHackRF及びBladeRFへの対応を予定しております（現在実装中）．
+現在のところUSRP（UHD）とHackRFに対応しています．bladeRF 2.0 microは受信と`setParam`に対応し，送信は実装中です．
 
 
 ## Ez-SDRのアーキテクチャ

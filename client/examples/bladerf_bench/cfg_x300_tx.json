@@ -1,0 +1,16 @@
+{
+    "version": 3,
+    "devices": {
+        "USRP0": {
+            "type": "MultiUSRP",
+            "mode": "TX",
+            "args": "addr0=192.168.47.37",
+            "tx-channels": [{ "for-channels": [0], "rate": 10e6, "freq": 2.45e9, "gain": 0, "ant": "TX/RX" }],
+            "tx-streamers": [{ "channels": [0] }]
+        }
+    },
+    "controllers": {
+        "TX0": { "type": "CyclicTX", "streamers": ["USRP0:TX:0"] }
+    },
+    "port": 8889
+}

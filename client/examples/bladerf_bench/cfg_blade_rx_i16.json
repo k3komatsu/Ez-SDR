@@ -1,0 +1,16 @@
+{
+    "version": 3,
+    "devices": {
+        "BLADE0": {
+            "type": "BladeRF",
+            "serial": "<bladeRFのシリアル番号（bladeRF-cli -p で読む）>",
+            "rate": 10e6,
+            "rx-freq": 2.45e9, "rx-gain": 30, "rx-bw": 10e6,
+            "srvfmt": "ComplexInt16"
+        }
+    },
+    "controllers": {
+        "RX0": { "type": "CyclicRX:ComplexInt16", "streamers": ["BLADE0:RX:0"], "alignSize": 4096 }
+    },
+    "port": 8888
+}

@@ -371,10 +371,13 @@ IDevice newDevice(string type)
         case "UHD_RFNoC":
             import device.uhd_rfnoc;
             return new UHDRFNoC();
+        case "BladeRF":
+            import device.bladerf;
+            return new BladeRF();
         default:
             // 事前検査（settingfile.validateSettingsV3）を通れば届かない．表に足し忘れても segfault にしない
             import settingfile : ConfigError;
-            throw new ConfigError("Cannot find device type '" ~ type ~ "'. Available: 'MultiUSRP', 'UHD_RFNoC', 'USRP_TX_LoopDRAM', 'HackRF'.");
+            throw new ConfigError("Cannot find device type '" ~ type ~ "'. Available: 'MultiUSRP', 'UHD_RFNoC', 'USRP_TX_LoopDRAM', 'HackRF', 'BladeRF'.");
     }
 
     // return null;

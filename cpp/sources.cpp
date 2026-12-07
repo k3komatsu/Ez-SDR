@@ -3,6 +3,7 @@
 #include "uhd_usrp/param_value.hpp"
 #include "uhd_usrp/multiusrp.cpp"
 #include "uhd_usrp/uhd_rfnoc.cpp"
+#include "bladerf/bladerf.cpp"
 
 // 直前の setup 系の失敗の理由．次の失敗まで有効な NUL 終端の文字列．D は直ちに複製する．main スレッドだけが呼ぶ（cpp/errlog.hpp）
 extern "C" char const* ezsdrLastSetupError() noexcept
@@ -29,3 +30,21 @@ extern "C" int ezsdrParseParamValue(char const* key, char const* json, uint64_t 
     }
     return 1;
 }
+
+// D の unittest が bladeRF の純粋な計算（bladerf/bladerf_calc.hpp）を確かめるための入口．libbladeRF にも UHD にも触れない
+extern "C" int16_t ezsdrBladeF32ToQ11(float x) noexcept { return ezsdr::bladerf::f32ToQ11(x); }
+extern "C" float ezsdrBladeQ11ToF32(int16_t q) noexcept { return ezsdr::bladerf::q11ToF32(q); }
+extern "C" int16_t ezsdrBladeI16ToQ11(int16_t x) noexcept { return ezsdr::bladerf::i16ToQ11(x); }
+extern "C" int16_t ezsdrBladeQ11ToI16(int16_t q) noexcept { return ezsdr::bladerf::q11ToI16(q); }
+extern "C" uint64_t ezsdrBladeNsToTicks(uint64_t ns, uint32_t rate) noexcept { return ezsdr::bladerf::nsToTicks(ns, rate); }
+extern "C" uint32_t ezsdrBladeBufferSamples(uint32_t rate) noexcept { return ezsdr::bladerf::bufferSamples(rate); }
+extern "C" uint64_t ezsdrBladeNextGridIndex(int64_t now, int64_t t0, uint64_t align, int64_t margin) noexcept { return ezsdr::bladerf::nextGridIndex(now, t0, align, margin); }
+// 0：受ける，1：整数でない，2：範囲外．lo，hi は整数で指せる範囲
+extern "C" int ezsdrBladeCheckGain(double v, int64_t rmin, int64_t rmax, double scale, int* lo, int* hi) noexcept
+{
+    return static_cast<int>(ezsdr::bladerf::checkGain(v, rmin, rmax, scale, *lo, *hi));
+}
+// 原点の状態（D 側は同じ配置の struct）
+extern "C" uint64_t ezsdrBladeOriginDecide(ezsdr::bladerf::TimeOrigin* o, uint64_t nowTick) noexcept { return o->decide(nowTick); }
+extern "C" void ezsdrBladeOriginReset(ezsdr::bladerf::TimeOrigin* o) noexcept { o->reset(); }
+extern "C" bool ezsdrBladeTimedStartIsPast(uint64_t target, uint64_t now) noexcept { return ezsdr::bladerf::timedStartIsPast(target, now); }

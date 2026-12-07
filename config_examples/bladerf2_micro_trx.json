@@ -1,0 +1,17 @@
+{
+    "version": 3,
+    "devices": {
+        "BLADE0": {
+            "type": "BladeRF",
+            "serial": "f12ce1037830a1b27f3ceeba1f521413",
+            "rate": 10e6,
+            "tx-freq": 2.45e9, "tx-gain": 30, "tx-bw": 10e6,
+            "rx-freq": 2.45e9, "rx-gain": 30, "rx-bw": 10e6,
+            "srvfmt": "ComplexFloat32"
+        }
+    },
+    "controllers": {
+        "RX0": { "type": "CyclicRX", "streamers": ["BLADE0:RX:0"], "alignSize": 4096 }
+    },
+    "port": 8888
+}

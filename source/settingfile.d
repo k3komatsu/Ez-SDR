@@ -743,7 +743,7 @@ string[] lowerLoopDRAMToRFNoC(ref JSONValue[string] settings, out string[] warni
 
 // ---- 事前検査（#31 段階1）：装置を開く前に，設定全体の骨組みと参照先を検査する ----
 
-enum string[] deviceTypes = ["MultiUSRP", "UHD_RFNoC", "USRP_TX_LoopDRAM", "HackRF"];
+enum string[] deviceTypes = ["MultiUSRP", "UHD_RFNoC", "USRP_TX_LoopDRAM", "HackRF", "BladeRF"];
 enum string[] controllerTypes = ["CyclicTX", "CyclicRX"];
 enum string[] controllerElemTypes = ["ComplexFloat32", "ComplexFloat64", "ComplexInt16", "ComplexInt8"];
 
@@ -856,6 +856,11 @@ KeySpec[] specsOf(string tbl)
         return [mode(["TX", "RX"], true), s("serial", K.str, true), s("rate", K.num, true, "sampling rate in Hz"), s("freq", K.num, true, "center frequency in Hz"),
                 s("bw", K.num), s("HW_sync", K.boolean), s("useRFAmp", K.boolean), s("useANTPwr", K.boolean), s("clkout", K.boolean),
                 s("gain", K.nonNegInt), s("bufferSize", K.nonNegInt)];
+    // bladeRF 2.0 micro（cpp/bladerf/bladerf.cpp）．"mode" は無く，tx-freq・rx-freq の有無で向きが決まる．利得は必須（下の検査）
+    case "BladeRF":
+        return [s("serial", K.str), s("rate", K.num, true, "sampling rate in Hz"),
+                s("tx-freq", K.num), s("tx-gain", K.num), s("tx-bw", K.num),
+                s("rx-freq", K.num), s("rx-gain", K.num), s("rx-bw", K.num), fmt("srvfmt")];
     // コントローラ（cyclictx.d:125，cyclicrx.d:431-443）．CyclicTX に alignSize は無い
     case "CyclicTX":
         return [s("singleThread", K.boolean)];
@@ -1097,6 +1102,26 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
                 err(d.loc ~ ".rx-channels", `required key is missing (needed when mode is "RX" or "TRX". Without "mode", the mode is "TRX"; write "mode": "TX" for a transmit-only device).`);
         }
 
+        // BladeRF：向きは "tx-freq"・"rx-freq" の有無で決まる（"mode" は無い）．利得は必須（受信は常に手動で，AGC のまま測らない）
+        if(t == "BladeRF") {
+            const hasTx = ("tx-freq" in d.obj) !is null, hasRx = ("rx-freq" in d.obj) !is null;
+            if(!hasTx && !hasRx) err(d.loc, `needs "tx-freq" or "rx-freq" (or both).`);
+            foreach(dir; ["tx", "rx"]) {
+                const f = dir ~ "-freq", g = dir ~ "-gain";
+                if(f in d.obj) {
+                    if(g !in d.obj)
+                        err(d.loc ~ "." ~ g, format(`required key is missing (needed when "%s" is set; %s).`, f,
+                            dir == "tx" ? "the transmit gain must be set explicitly" : "the receive gain is always manual"));
+                } else {
+                    foreach(k; [g, dir ~ "-bw"])
+                        if(k in d.obj) warn(d.loc ~ "." ~ k, format(`is ignored because "%s" is not set.`, f));
+                }
+            }
+            auto sf = "srvfmt" in d.obj;
+            if(sf !is null && sf.type == JSONType.string && controllerElemTypes.canFind(sf.str) && sf.str != "ComplexFloat32" && sf.str != "ComplexInt16")
+                err(d.loc ~ ".srvfmt", format("BladeRF supports 'ComplexFloat32' and 'ComplexInt16', got '%s'.", sf.str));
+        }
+
         // USRP_TX_LoopDRAM は書き下す前の形の決まり：全要素を読み，配列の長さが揃わなければ断る（lowerLoopDRAMToRFNoC が書き下す）
         if(t == "USRP_TX_LoopDRAM") {
             auto a = "tx-streamers" in d.obj;
@@ -1128,6 +1153,7 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
             err(loc, format("has %s entries, but a streamer can have at most %s channels (%s).", n, maxStreamerChannels, what));
     }
     bool[string] refChecked;
+    string[string] bladeUsedBy;     // BladeRF の <名前>:TX|RX を最初に参照した場所（同じストリーマーは 1 つのコントローラだけが使える）
 
     // 参照先の検査．strはストリーマーの指定の全体
     // cdir はコントローラが扱う向き（"TX"，"RX"，型が不明なら ""）
@@ -1170,6 +1196,29 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
                 return;
             }
             break;
+        case "BladeRF":
+            // 番号は 0 だけ（ライブラリの同期ストリームが向きごとに一つ）．その向きを使えるかは tx-freq・rx-freq の有無で決まる
+            if(!(rest.length == 2 && (rest[0] == "TX" || rest[0] == "RX") && parseIndex(rest[1]) == 0)) {
+                err(sloc, format("'%s' must be '%s:TX:0' or '%s:RX:0' for a BladeRF device.", str, dev, dev));
+                return;
+            }
+            if(cdir.length && cdir != rest[0]) {
+                err(sloc, format("'%s' is %s streamer, but this controller is %s and needs %s streamer.", str, aN(rest[0]), cdir == "TX" ? "CyclicTX" : "CyclicRX", aN(cdir)));
+                return;
+            }
+            if((rest[0].toLower ~ "-freq") !in devByName[dev].obj) {
+                err(sloc, format(`'%s' is %s streamer, but %s has no "%s-freq".`, str, aN(rest[0]), devByName[dev].loc, rest[0].toLower));
+                return;
+            }
+            // 同じ向きのストリーマーを二つ以上が参照すると，一方の停止が他方の受信状態を止め，作業バッファーも競合する
+            const used = dev ~ ":" ~ rest[0];
+            if(auto prev = used in bladeUsedBy) {
+                err(sloc, format("'%s' is already used by %s; a BladeRF streamer can be used by only one controller.", str, *prev));
+                return;
+            }
+            bladeUsedBy[used] = sloc;
+            if(rest[0] == "TX") err(sloc, format("'%s': transmit is not implemented yet for the BladeRF type.", str));    // B2 で消す
+            return;
         default:
             // HackRF：名前のあとは読まれない．向きは mode が決める
             auto hm = "mode" in devByName[dev].obj;
@@ -1630,7 +1679,7 @@ unittest
 unittest
 {
     // type
-    assert(hasErr(errorsOf3(cfg3(`{ "A": {} }`, `{}`)), `devices.A.type: required key is missing. Available device types: 'MultiUSRP', 'UHD_RFNoC', 'USRP_TX_LoopDRAM', 'HackRF'.`));
+    assert(hasErr(errorsOf3(cfg3(`{ "A": {} }`, `{}`)), `devices.A.type: required key is missing. Available device types: 'MultiUSRP', 'UHD_RFNoC', 'USRP_TX_LoopDRAM', 'HackRF', 'BladeRF'.`));
     assert(hasErr(errorsOf3(cfg3(`{ "A": { "type": 1 } }`, `{}`)), `devices.A.type: must be a string, got integer 1.`));
     auto e = errorsOf3(cfg3(`{ "A": { "type": "MultiUSPR" } }`, `{}`));
     assert(hasErr(e, `devices.A.type: unknown device type 'MultiUSPR'. Did you mean 'MultiUSRP'? Available:`), e.to!string);
@@ -1814,6 +1863,7 @@ version(unittest)
             TblCase("USRP_TX_LoopDRAM", `{ "D": ELEM }`, noCtrl, `{ "type": "USRP_TX_LoopDRAM" }`, "devices.D"),
             TblCase("LoopDRAM.streamer", `{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [ELEM] } }`, noCtrl, `{ "tx_args": [""] }`, "devices.D.tx-streamers[0]"),
             TblCase("HackRF", `{ "H": ELEM }`, noCtrl, `{ "type": "HackRF", "mode": "RX", ` ~ hackrfBase ~ ` }`, "devices.H"),
+            TblCase("BladeRF", `{ "B": ELEM }`, noCtrl, `{ "type": "BladeRF", "rate": 10e6, "rx-freq": 2.45e9, "rx-gain": 30 }`, "devices.B"),
             TblCase("CyclicTX", hackrfTX, `{ "C": ELEM }`, `{ "type": "CyclicTX", "streamers": ["H"] }`, "controllers.C"),
             TblCase("CyclicRX", hackrfRX, `{ "C": ELEM }`, `{ "type": "CyclicRX", "streamers": ["H"] }`, "controllers.C"),
         ];
@@ -2194,4 +2244,65 @@ unittest
     // 未知のキーは写さない．結果は事前検査を通る
     r = lower(`{ "version": 3, "devices": { "D": { "type": "USRP_TX_LoopDRAM", "rx-streamers": [0], "foo": 1, "tx-streamers": [{ "tx_args": [""] }] } }, "controllers": {} }`, names, warn);
     assert("rx-streamers" !in r["devices"]["D"].object && "foo" !in r["devices"]["D"].object);
+}
+
+
+// BladeRF（bladeRF 2.0 micro）の検査（#37 段階 B1）
+unittest
+{
+    enum rxOnly = `"type": "BladeRF", "rate": 10e6, "rx-freq": 2.45e9, "rx-gain": 30`;
+    enum trx = rxOnly ~ `, "tx-freq": 2.45e9, "tx-gain": 30, "serial": "f12c"`;
+    string one(string body_) { return `{ "B": { ` ~ body_ ~ ` } }`; }
+    string ctrl(string ty, string st) { return `{ "C": { "type": "` ~ ty ~ `", "streamers": ["` ~ st ~ `"] } }`; }
+
+    // 正しい設定：エラーも警告も無い．型の名前は事前検査を通る
+    assert(errorsOf3(cfg3(one(rxOnly), ctrl("CyclicRX", "B:RX:0"))).length == 0);
+    assert(warningsOf3(cfg3(one(trx), ctrl("CyclicRX:ComplexInt16", "B:RX:0"))).length == 0);
+    assert(errorsOf3(cfg3(one(rxOnly ~ `, "srvfmt": "ComplexInt16"`), `{}`)).length == 0);
+
+    // 向きが一つも無い
+    assert(hasErr(errorsOf3(cfg3(one(`"type": "BladeRF", "rate": 10e6`), `{}`)), `devices.B: needs "tx-freq" or "rx-freq" (or both).`));
+
+    // 利得は必須（向きがあるとき）
+    auto e = errorsOf3(cfg3(one(`"type": "BladeRF", "rate": 10e6, "rx-freq": 2.45e9`), `{}`));
+    assert(e.length == 1 && hasErr(e, `devices.B.rx-gain: required key is missing (needed when "rx-freq" is set; the receive gain is always manual).`), e.to!string);
+    e = errorsOf3(cfg3(one(`"type": "BladeRF", "rate": 10e6, "tx-freq": 2.45e9`), `{}`));
+    assert(e.length == 1 && hasErr(e, `devices.B.tx-gain: required key is missing (needed when "tx-freq" is set; the transmit gain must be set explicitly).`), e.to!string);
+
+    // 向きが無いのに書いた利得・帯域幅は読まれない（警告）
+    auto w = warningsOf3(cfg3(one(rxOnly ~ `, "tx-gain": 10, "tx-bw": 1e6`), `{}`));
+    assert(anyWarn(w, `devices.B.tx-gain: is ignored because "tx-freq" is not set.`) && anyWarn(w, `devices.B.tx-bw: is ignored because "tx-freq" is not set.`));
+
+    // srvfmt は ComplexFloat32 と ComplexInt16 だけ
+    assert(hasErr(errorsOf3(cfg3(one(rxOnly ~ `, "srvfmt": "ComplexInt8"`), `{}`)), `devices.B.srvfmt: BladeRF supports 'ComplexFloat32' and 'ComplexInt16', got 'ComplexInt8'.`));
+    assert(hasErr(errorsOf3(cfg3(one(rxOnly ~ `, "srvfmt": "ComplexFloat64"`), `{}`)), `devices.B.srvfmt: BladeRF supports 'ComplexFloat32' and 'ComplexInt16', got 'ComplexFloat64'.`));
+    assert(hasErr(errorsOf3(cfg3(one(rxOnly ~ `, "srvfmt": "ComplexInt9"`), `{}`)), `devices.B.srvfmt: unknown format 'ComplexInt9'.`));
+
+    // "mode" は無い（読まれないキーの警告）
+    assert(anyWarn(warningsOf3(cfg3(one(rxOnly ~ `, "mode": "RX"`), `{}`)), `devices.B: unknown key 'mode' is ignored.`));
+
+    // ストリーマーの書式・番号・向き
+    foreach(bad; ["B", "B:RX", "B:RX:1", "B:XX:0", "B:RX:x", "B:RX:0:1"])
+        assert(hasErr(errorsOf3(cfg3(one(trx), ctrl("CyclicRX", bad))), `'` ~ bad ~ `' must be 'B:TX:0' or 'B:RX:0' for a BladeRF device.`), bad);
+    assert(hasErr(errorsOf3(cfg3(one(trx), ctrl("CyclicRX", "B:TX:0"))), `'B:TX:0' is a TX streamer, but this controller is CyclicRX and needs an RX streamer.`));
+    assert(hasErr(errorsOf3(cfg3(one(trx), ctrl("CyclicTX", "B:RX:0"))), `'B:RX:0' is an RX streamer, but this controller is CyclicTX and needs a TX streamer.`));
+    // rx-freq の無い装置の RX ストリーマー
+    enum txOnly = `"type": "BladeRF", "rate": 10e6, "tx-freq": 2.45e9, "tx-gain": 30`;
+    assert(hasErr(errorsOf3(cfg3(one(txOnly), ctrl("CyclicRX", "B:RX:0"))), `'B:RX:0' is an RX streamer, but devices.B has no "rx-freq".`));
+
+    // B1：送信ストリーマーの参照は起動時に断る（B2 で消す）．設定そのもの（tx-freq）は受け付ける
+    assert(errorsOf3(cfg3(one(txOnly), `{}`)).length == 0);
+    assert(hasErr(errorsOf3(cfg3(one(trx), ctrl("CyclicTX", "B:TX:0"))), `controllers.C.streamers[0]: 'B:TX:0': transmit is not implemented yet for the BladeRF type.`));
+    assert(errorsOf3(cfg3(one(trx), ctrl("CyclicRX", "B:RX:0"))).length == 0);      // 同じ装置の受信は通る
+
+    // 同じ BladeRF の RX を二つのコントローラ，または同じコントローラの二か所が参照する設定は断る
+    string two(string st2) {
+        return `{ "A": { "type": "CyclicRX", "streamers": ["B:RX:0"] }, "C": { "type": "CyclicRX", "streamers": [` ~ st2 ~ `] } }`;
+    }
+    auto e2 = errorsOf3(cfg3(one(rxOnly), two(`"B:RX:0"`)));
+    assert(e2.length == 1 && hasErr(e2, `controllers.C.streamers[0]: 'B:RX:0' is already used by controllers.A.streamers[0]; a BladeRF streamer can be used by only one controller.`), e2.to!string);
+    e2 = errorsOf3(cfg3(one(rxOnly), `{ "A": { "type": "CyclicRX", "streamers": ["B:RX:0", "B:RX:0"] } }`));
+    assert(e2.length == 1 && hasErr(e2, `controllers.A.streamers[1]: 'B:RX:0' is already used by controllers.A.streamers[0]`), e2.to!string);
+    // 別の装置の RX は通る（A は B，C は D）
+    assert(errorsOf3(cfg3(`{ "B": { ` ~ rxOnly ~ ` }, "D": { ` ~ rxOnly ~ ` } }`, two(`"D:RX:0"`))).length == 0);
 }

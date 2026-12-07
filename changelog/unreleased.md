@@ -28,6 +28,7 @@
 * 命令のコマンドオプションの形を検査するようにした（#28）．長さの合わない時刻のオプションでサーバが落ちる，長さに`2^64-12`を書いたオプションでデバイススレッドが止まらなくなる，不具合を修正．形が壊れている，または知らないタグのオプションの付いた命令は，記録（`COMMAND_REJECTED`）して断り，接続を切る
 * `setParam`・`getParam`で，`MultiUSRP`，`UHD_RFNoC`，`HackRF`の中心周波数と利得を，サーバを起動し直さずに，実行中に変えたり読んだりできるようにした（#40）．キーは`tx-freq`，`rx-freq`，`tx-gain`，`rx-gain`
 * HackRF Proに対応した（#36）．設定は`"type": "HackRF"`のままで，装置を開いた直後にboard idで見分ける．Dockerのlibhackrfをv2026.01.3に上げた．あわせて，HackRFの起動時の`"freq"`の範囲を検査するようにした（One・Pro）
+* bladeRF 2.0 micro（xA4）に`"type": "BladeRF"`で対応した（#37．受信と`setParam`・`getParam`．送信は実装中）．DockerのlibbladeRFを2025.10（2.6.0）に上げた．FPGAの画像はイメージに入れない
 * サーバで起きたエラーを記録し，Pythonクライアントから読めるようにした（#15．段階1〜4aは`master`，残りはブランチ`work/err-uhd`）
 
 ## 以前と動きが変わる点
@@ -394,6 +395,25 @@ HackRF Proを，HackRF Oneと同じ`"type": "HackRF"`で使えます．装置を
 * **給電と向きの切り替え（ソースで確かめた．実機で未確認）**：v2024.02.1以降のファームウェア（One・Pro．`user_config.c`はv2024.02.1にもあります）は，別のツールが設定した「モード切り替え時のBias-T」を適用し，`"useANTPwr": false`を上書きしうるので，RF機器をつなぐ前に装置をリセットしてください．また，サーバを起動する前に，毎回，装置をリセットしてください．v2026.01.3のファームウェアは同じ中心周波数への設定で再同調を省くため，リセットせずに同じ周波数のまま向き（RXからTX，TXからRX）を替えると，前の同調が残りうるためです．
 * **対応していないもの**：拡張精度・半精度（libhackrfにAPIが無い），P1・P2の割り当て，clkinの切り替え，狭帯域フィルタ，FPGAの差し替え．
 * 既知の問題（上流）：Proの受信をちょうど2580 MHzに合わせると約220 MHz低くなる報告（上流#1825）は，v2026.01.3に入っているか未確認です．Proで送信できない報告（上流#1782）も未確認です．
+
+## bladeRF 2.0 microに対応（#37．受信と`setParam`．送信は実装中）
+
+bladeRF 2.0 micro（xA4）を`"type": "BladeRF"`で使えます．**この版でできるのは受信（`<名前>:RX:0`）と`setParam`・`getParam`で，送信（`<名前>:TX:0`）は実装中です**（参照すると起動時に断ります）．**実機では未確認です**（`client/examples/bladerf_bench/README.md`の手順）．設定・時刻の意味・FPGAの与え方・制限は`docs/v3/bladerf.md`です．
+
+```json
+"BLADE0": {"type": "BladeRF", "serial": "f12ce1037830a1b27f3ceeba1f521413", "rate": 10e6,
+           "rx-freq": 2.45e9, "rx-gain": 30, "rx-bw": 10e6, "srvfmt": "ComplexFloat32"}
+```
+
+設定例は`config_examples/bladerf2_micro_trx.json`です．
+
+* **`"mode"`は無く**，`tx-freq`・`rx-freq`を書いたほうの向きを使えます．利得（`tx-gain`・`rx-gain`）は必須で，受信は必ず手動（AGCにしない）です．`serial`は省けますが，省いて二台以上つながっているときは断ります．サーバ側の型は`ComplexFloat32`（既定）と`ComplexInt16`（満尺32767）です．
+* **時刻の原点は，最初に届いた時刻つきの開始の命令の時点です**（起動後，または`set_time_unknown_pps_to_zero`の後）．PPS・UTC・複数の装置の間の時刻は合いません．遅れた受信の始め直し（`RX_LATE_COMMAND`）は`MultiUSRP`と同じ流れです．
+* **FPGAの画像（`hostedxA4.rbf`）はイメージに入れません．** `BLADERF_SEARCH_DIR`でマウントするか，装置のフラッシュに書いておきます．FPGAが読み込まれていなければ起動時に断ります．ファームウェアとFPGAの書き換えはサーバからは行いません．
+* **DockerのlibbladeRFを2023.02から2025.10（2.6.0）に上げた**（配布イメージと開発用の`docker/devenv_uhd4.7/Dockerfile`）．ファームウェアv2.5.0以降の装置は，2023.02では使えないためです．`bladeRF-cli`は，ビルダー段に残します（実機の確かめの最初に版とFPGAを読むのに使います）．
+* `setParam`・`getParam`は`tx-freq`，`rx-freq`，`tx-gain`，`rx-gain`．利得は整数だけで，範囲は装置に聞きます．
+* 同じ`BladeRF`のストリーマー（`<名前>:RX:0`）を二つ以上のコントローラが参照する設定，`serial`の前方一致が二台以上に当たる設定は，起動時に断ります．
+* 型の名前の誤りの文面の`Available:`に`'BladeRF'`が加わりました．
 
 ## ブランチ`work/err-uhd`（未取り込み．実機で未確認）
 
