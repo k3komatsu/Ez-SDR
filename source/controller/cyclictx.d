@@ -17,6 +17,7 @@ import std.experimental.allocator.mallocator;
 
 import controller;
 import device;
+import device.addinfo : enforceValidOptArgs;
 import msgqueue;
 import utils;
 import multithread;
@@ -159,6 +160,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
         auto reader = BinaryReader(msgbin);
         const(ubyte)[] subargs = reader.tryDeserializeArray!ubyte.enforceIsNotNull("Cannot read subargs").get;
         dbg.writefln("subargs = %s", subargs);
+        enforceValidOptArgs(subargs);
 
         UniqueArray!ubyte query = makeUniqueArray!ubyte(subargs.length);
         query.array[] = subargs[];
@@ -592,6 +594,45 @@ unittest
         assert(respbuf[i] == 0);
 
     assert(cast(char[])respbuf[8 .. $] == "ComplexFloat32");
+
+    // 命令のオプションの形の検査（#28）．形の壊れた開始は，どのデバイスにも届かない
+    {
+        import std.exception : assertThrown;
+        import device.addinfo : putOptArg, CommandTimeInfo;
+        import dispatcher : MessageDispatcher;
+
+        ubyte[] opt;
+        auto app = appender(&opt);
+        app.putOptArg(CommandTimeInfo(123));
+        ubyte[] bad = opt[0 .. 16].dup;     // 時刻のタグで値が 4 バイト
+        bad[0] = 4;
+        ubyte[] msgWith(ubyte[] o, ubyte type) { ubyte[8] l = 0; l[0] = cast(ubyte) o.length; return l[] ~ o ~ [type]; }
+
+        // 2 つ目のコントローラ．@allctrls で，最初の 1 つが断れば，どれも動かない
+        auto ctrl2 = new CyclicTXController!C();
+        TestTransmitter[] devs2 = [new TestTransmitter(1)];
+        ctrl2.setup("TestTXController2", devs2.map!(a => cast(IStreamer) a).array(), null);
+        ctrl2.spawnDeviceThreads();
+        scope(exit) ctrl2.killDeviceThreads();
+        Thread.sleep(10.msecs);
+        auto disp = new MessageDispatcher(null, ["TestTXController": cast(IController) ctrl, "TestTXController2": cast(IController) ctrl2]);
+
+        assertThrown!Exception(ctrl.processMessage(msgWith(bad, 0b00010001), (scope const(ubyte)[] buf){}));
+        assertThrown!Exception(disp.dispatch("@allctrls", msgWith(bad, 0b00010001), (scope const(ubyte)[] buf){}));
+        Thread.sleep(10.msecs);
+        foreach(d; devs) assert(d.state == "stop");
+        foreach(d; devs2) assert(d.state == "init");
+
+        // 停止に付けた正しい形の時刻は，今までどおり無視される
+        ctrl.processMessage(msgWith(opt, 0b0010010), (scope const(ubyte)[] buf){});
+        // 正しい形の時刻つきの開始は通る
+        ctrl.processMessage(msgWith(opt, 0b00010001), (scope const(ubyte)[] buf){});
+        Thread.sleep(10.msecs);
+        foreach(d; devs) assert(d.state == "start");
+        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b0010010], (scope const(ubyte)[] buf){});
+        Thread.sleep(10.msecs);
+        foreach(d; devs) assert(d.state == "stop");
+    }
 
     // 知らないコマンド
     {

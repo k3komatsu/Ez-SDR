@@ -120,8 +120,29 @@ void forEachOptArg(scope const(ubyte)[] binOptArgs, scope void delegate(uint, sc
     while(binOptArgs.length >= (8 + 4)) {
         immutable ulong size = (cast(const(ulong)[])binOptArgs[0 .. 8])[0];
         immutable uint tag = (cast(const(uint)[])binOptArgs[8 .. 12])[0];
+        // `12 + size` は桁あふれするので，残りの長さから引いて比べる
+        if(size > binOptArgs.length - 12) return;
         fn(tag, binOptArgs[12 .. 12 + size]);
-        binOptArgs = binOptArgs[12 + size  .. $];
+        binOptArgs = binOptArgs[12 + size .. $];
+    }
+}
+
+
+/// 命令のオプションの形を検査する．正しくなければ Exception を投げる（#28）．
+/// 空は通す．知っているタグは CommandTimeInfo だけである．
+void enforceValidOptArgs(scope const(ubyte)[] bin)
+{
+    import std.exception : enforce;
+    import std.format : format;
+
+    while(bin.length > 0) {
+        enforce(bin.length >= 12, format("Malformed command options: %s trailing bytes are too short for an option header (12 bytes)", bin.length));
+        immutable ulong size = (cast(const(ulong)[])bin[0 .. 8])[0];
+        immutable uint tag = (cast(const(uint)[])bin[8 .. 12])[0];
+        enforce(size <= bin.length - 12, format("Malformed command options: option with tag 0x%08X declares %s bytes, but only %s remain", tag, size, bin.length - 12));
+        enforce(tag == CommandTimeInfo.tag, format("Malformed command options: unknown option tag 0x%08X", tag));
+        enforce(size == CommandTimeInfo.sizeof, format("Malformed command options: time option (tag 0x%08X) must be %s bytes, got %s", tag, CommandTimeInfo.sizeof, size));
+        bin = bin[12 + size .. $];
     }
 }
 
@@ -191,3 +212,48 @@ unittest
 // {
 //     static assert(ChanndelIndexInfo.tag == 0x78640439);
 // }
+
+
+unittest
+{
+    import std.exception : assertThrown, collectExceptionMsg;
+    import std.algorithm : canFind;
+    import std.array : appender;
+
+    static ubyte[] item(ulong size, uint tag, ubyte[] val = [])
+    {
+        ulong[1] sz = [size];
+        uint[1] tg = [tag];
+        return (cast(ubyte[]) sz[]).dup ~ (cast(ubyte[]) tg[]).dup ~ val;
+    }
+    ubyte[] time20;
+    auto app = appender(&time20);
+    app.putOptArg(CommandTimeInfo(123));
+    assert(time20.length == 20);
+
+    enforceValidOptArgs([]);
+    enforceValidOptArgs(time20);
+    enforceValidOptArgs(time20 ~ time20);
+
+    // 時刻のタグで長さ 4
+    {
+        auto m = collectExceptionMsg(enforceValidOptArgs(item(4, CommandTimeInfo.tag, [0, 0, 0, 0])));
+        assert(m.canFind("must be 8 bytes, got 4"), m);
+    }
+    // 長さが残りを超える
+    assertThrown(enforceValidOptArgs(item(ulong.max, CommandTimeInfo.tag)));
+    assertThrown(enforceValidOptArgs(item(ulong.max - 11, 1234)));   // 12 + size が 0 になる
+    // 端数
+    assertThrown(enforceValidOptArgs(new ubyte[11]));
+    assert(collectExceptionMsg(enforceValidOptArgs(time20 ~ new ubyte[5])).canFind("trailing bytes"));
+    // 知らないタグ
+    assert(collectExceptionMsg(enforceValidOptArgs(item(0, 0xDEADBEEF))).canFind("unknown option tag 0xDEADBEEF"));
+
+    // forEachOptArg は範囲外を読まずに終わる
+    size_t n;
+    item(ulong.max - 11, 1234).forEachOptArg((t, b){ ++n; });
+    time20[0 .. 12].forEachOptArg((t, b){ ++n; });
+    assert(n == 0);
+    (time20 ~ time20).forEachOptArg((t, b){ ++n; });
+    assert(n == 2);
+}

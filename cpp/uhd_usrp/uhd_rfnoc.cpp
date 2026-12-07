@@ -364,8 +364,7 @@ struct TxReplayStreamer : Streamer
 
         forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
             std::cout << "tagid = " << tag << std::endl;
-            if(tag == CommandTimeInfo::tag) {
-                assert(plen == 8 && sizeof(CommandTimeInfo) == 8);
+            if(tag == CommandTimeInfo::tag && plen == sizeof(CommandTimeInfo)) {
                 CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
                 this->time_spec = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
                 std::cout << "[uhd_rfnoc.cpp] Transmit streaming will be start at " << info.nsecs << "[nsecs]." << std::endl;
@@ -474,8 +473,7 @@ struct TxDefaultStreamer : Streamer
 
         forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
             std::cout << "tagid = " << tag << std::endl;
-            if(tag == CommandTimeInfo::tag) {
-                assert(plen == 8 && sizeof(CommandTimeInfo) == 8);
+            if(tag == CommandTimeInfo::tag && plen == sizeof(CommandTimeInfo)) {
                 CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
                 this->md.has_time_spec = true;
                 this->md.time_spec = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
@@ -582,8 +580,7 @@ struct RxDefaultStreamer : Streamer
         uhd::time_spec_t t0(0.0);
 
         forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
-            if(tag == CommandTimeInfo::tag) {
-                assert(plen == 8 && sizeof(CommandTimeInfo) == 8);
+            if(tag == CommandTimeInfo::tag && plen == sizeof(CommandTimeInfo)) {
                 CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
                 stream_cmd.stream_now = false;
                 stream_cmd.time_spec = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
@@ -715,8 +712,7 @@ struct RxReplayStreamer : Streamer
     {
         this->origin = uhd::time_spec_t(0.0);
         forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
-            if(tag == CommandTimeInfo::tag) {
-                assert(plen == 8 && sizeof(CommandTimeInfo) == 8);
+            if(tag == CommandTimeInfo::tag && plen == sizeof(CommandTimeInfo)) {
                 CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
                 this->origin = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
             }

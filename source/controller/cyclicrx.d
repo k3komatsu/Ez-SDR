@@ -13,6 +13,7 @@ import std.json;
 
 import controller;
 import device;
+import device.addinfo : enforceValidOptArgs;
 import multithread;
 import utils;
 import types;
@@ -696,6 +697,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         auto reader = BinaryReader(msgbin);
         const(ubyte)[] subargs = reader.tryDeserializeArray!ubyte.enforceIsNotNull("Cannot read subargs").get;
         dbg.writefln("subargs = %s", subargs);
+        enforceValidOptArgs(subargs);
         UniqueArray!ubyte query = makeUniqueArray!ubyte(subargs.length);
         query.array[] = subargs[];
 
@@ -1203,6 +1205,28 @@ unittest
     foreach(d; devs) assert(d.state == "start");
 
     ubyte[8] subargsLengthBinary = [0, 0, 0, 0, 0, 0, 0, 0];
+
+    // 命令のオプションの形の検査（#28）．形の壊れた開始は，どのデバイスにも届かない
+    {
+        import std.exception : assertThrown;
+        import device.addinfo : putOptArg, CommandTimeInfo;
+        ubyte[] opt;
+        auto app = appender(&opt);
+        app.putOptArg(CommandTimeInfo(123));
+        ubyte[] bad = opt[0 .. 16].dup;     // 時刻のタグで値が 4 バイト
+        bad[0] = 4;
+        ubyte[] msgWith(ubyte[] o, ubyte type) { ubyte[8] l = 0; l[0] = cast(ubyte) o.length; return l[] ~ o ~ [type]; }
+
+        ctrl.processMessage(msgWith([], 0b00010010), (const(ubyte)[] buf){});
+        Thread.sleep(10.msecs);
+        foreach(d; devs) assert(d.state == "stop");
+        assertThrown!Exception(ctrl.processMessage(msgWith(bad, 0b00010001), (const(ubyte)[] buf){}));
+        Thread.sleep(10.msecs);
+        foreach(d; devs) assert(d.state == "stop");
+        ctrl.processMessage(msgWith(opt, 0b00010001), (const(ubyte)[] buf){});
+        Thread.sleep(10.msecs);
+        foreach(d; devs) assert(d.state == "start");
+    }
     foreach(_; 0 .. 10) {
         // ループ受信の開始
         immutable(ubyte)[] responseBinary;

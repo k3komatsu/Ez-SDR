@@ -9,7 +9,9 @@ void forEachOptArg(uint8_t const* bin, uint64_t len, const Fn& fn)
     while(len >= (8 + 4)) {
         uint64_t size = *reinterpret_cast<uint64_t const*>(bin);
         uint32_t tag = *reinterpret_cast<uint32_t const*>(bin + 8);
-        if(len >= 12 + size) {
+        // 12 + size は桁あふれするので，残りの長さから引いて比べる（#28）．
+        // 時刻の項目の長さは D の enforceValidOptArgs が先に検査するので，TCP からはここに壊れた入力は来ない．
+        if(size <= len - 12) {
             fn(tag, bin + 12, size);
             bin = bin + 12 + size;
             len -= 12 + size;
@@ -27,6 +29,7 @@ struct  CommandTimeInfo
     uint64_t nsecs;
 };
 #pragma pack(pop)
+static_assert(sizeof(CommandTimeInfo) == 8);
 
 
 #pragma pack(push,1)

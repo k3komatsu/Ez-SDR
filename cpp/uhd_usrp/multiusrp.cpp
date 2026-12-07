@@ -643,8 +643,7 @@ void beginBurstTransmitImplUnsafe(TxStreamerHandler handler, uint8_t const* optA
 
     forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
         std::cout << "tagid = " << tag << std::endl;
-        if(tag == CommandTimeInfo::tag) {
-            assert(plen == 8 && sizeof(CommandTimeInfo) == 8);
+        if(tag == CommandTimeInfo::tag && plen == sizeof(CommandTimeInfo)) {
             CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
             streamer->md.has_time_spec = true;
             streamer->md.time_spec = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
@@ -705,8 +704,7 @@ void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* 
     // std::cout << "optArgsLength = " << optArgsLength << std::endl;
 
     forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
-        if(tag == CommandTimeInfo::tag) {
-            assert(plen == 8 && sizeof(CommandTimeInfo) == 8);
+        if(tag == CommandTimeInfo::tag && plen == sizeof(CommandTimeInfo)) {
             CommandTimeInfo info = *reinterpret_cast<CommandTimeInfo const*>(p);
             stream_cmd.stream_now = false;
             stream_cmd.time_spec = uhd::time_spec_t(info.nsecs / 1000000000LL, (info.nsecs % 1000000000LL)/1e9);
