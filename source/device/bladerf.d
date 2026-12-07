@@ -1,7 +1,7 @@
 module device.bladerf;
 
 // bladeRF 2.0 micro（cpp/bladerf/bladerf.cpp）．uhd_usrp.d と同じ薄いラッパー．
-// 段階 B1：受信と setParam・getParam．送信（<名前>:TX:0）はまだ実装していない．
+// 受信（<名前>:RX:0），送信（<名前>:TX:0．ループ送信）と setParam・getParam．
 
 import std.complex;
 import std.exception;
@@ -28,11 +28,21 @@ extern(C++, "bladerf_dev") nothrow @nogc
     }
 
 
+    struct TxStreamerHandler
+    {
+        void* _payload;
+    }
+
+
     DeviceHandler setupDevice(const(char)* name, const(char)* configJSON);
     void destroyDevice(ref DeviceHandler handler);
     void setParam(DeviceHandler handler, const(char)* key_, ulong keylen, const(char)* jsonvalue_, ulong jsonvaluelen, const(ubyte)* info, ulong infolen);
     String getParam(DeviceHandler handler, const(char)* key_, ulong keylen, const(ubyte)* info, ulong infolen);
     RxStreamerHandler getRxStreamer(const(char)*, DeviceHandler, uint index);
+    TxStreamerHandler getTxStreamer(const(char)*, DeviceHandler, uint index);
+    void beginBurstTransmitImpl(TxStreamerHandler, scope const(ubyte)* optArgs, ulong optArgsLength);
+    void endBurstTransmitImpl(TxStreamerHandler);
+    ulong burstTransmitImpl(TxStreamerHandler, const(void**) signals, ulong sample_size, ulong num_samples);
     void startContinuousReceiveImpl(RxStreamerHandler, scope const(ubyte)* optArgs, ulong optArgsLength);
     bool stopContinuousReceiveImpl(RxStreamerHandler, bool bounded);
     bool gridPeriodImpl(RxStreamerHandler, ulong alignSize, double* tickRate, long* stepTicks);
@@ -107,8 +117,13 @@ class BladeRF : IDevice
 
         immutable string streamerName = format!"%s:%s:%s"(this._name, args[0], args[1]);
 
-        if(args[0] == "TX")     // B2 で送信ストリーマーを足す．settingfile.d の事前検査もこの参照を断っている
-            throw setupFailure("devices." ~ this._name, streamerName ~ ": transmit is not implemented yet for the BladeRF type.");
+        if(args[0] == "TX") {
+            auto thndlr = getTxStreamer(streamerName.toStringz(), cast() handler, index);
+            if(thndlr._payload is null) throw setupError(this._name);
+            if(this._f32)
+                return new TxStreamerImpl!(Complex!float)(streamerName, cast(shared) this, thndlr);
+            return new TxStreamerImpl!(ComplexInt!short)(streamerName, cast(shared) this, thndlr);
+        }
 
         auto shndlr = getRxStreamer(streamerName.toStringz(), cast() handler, index);
         if(shndlr._payload is null) throw setupError(this._name);
@@ -133,6 +148,66 @@ class BladeRF : IDevice
             if(i > 0) return setupFailure("devices." ~ name ~ reason[0 .. i], reason[i + 2 .. $]);
         }
         return setupFailure("devices." ~ name, reason);
+    }
+
+
+    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C
+    {
+        this(string name, shared(BladeRF) dev, TxStreamerHandler handler)
+        {
+            _name = name;
+            _dev = dev;
+            _handler = handler;
+        }
+
+        string nameImpl() shared @nogc const { return _name; }
+        shared(IDevice) device() shared @nogc { return _dev; }
+        size_t numChannelImpl() shared @nogc const { return 1; }
+
+
+        StreamerElementType elementTypeImpl() shared @nogc const
+        {
+            static if(is(typeof(C.init.re) == float))
+                return StreamerElementType.ComplexFloat32;
+            else static if(is(typeof(C.init.re) == short))
+                return StreamerElementType.ComplexInt16;
+            else
+                static assert(0, "Unsupported type");
+        }
+
+
+        void beginBurstTransmit(scope const(ubyte)[] q) @nogc
+        {
+            .beginBurstTransmitImpl(_handler, q.ptr, q.length);
+        }
+
+        void endBurstTransmit(scope const(ubyte)[] q) @nogc
+        {
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注．HackRF と同じ）
+            .endBurstTransmitImpl(_handler);
+        }
+
+        void burstTransmit(scope const C[][] signals, scope const(ubyte)[] q, scope size_t[] txsamples) @nogc
+        in(signals.length == 1 && signals[0].length > 0)
+        in(signals.length == txsamples.length)
+        do {
+            assert(q.length == 0, "additional arguments is not supported");
+            const(C)* p = signals[0].ptr;
+            txsamples[0] = .burstTransmitImpl(_handler, cast(const(void**))&p, C.sizeof, signals[0].length);
+        }
+
+        mixin LoopByBurst!C _lbb;
+
+        // 信号の設定に付いた時刻のオプション（singleThread のコントローラは命令のオプションをそのまま渡す）は無視する．LoopByBurst は assert で断る
+        void setLoopTransmitSignal(scope const C[][] signals, scope const(ubyte)[] optArgs) @nogc
+        {
+            _lbb.setLoopTransmitSignal(signals, null);
+        }
+
+      private:
+        string _name;
+        shared(BladeRF) _dev;
+        TxStreamerHandler _handler;
     }
 
 
@@ -245,11 +320,17 @@ extern(C) nothrow @nogc
     ulong ezsdrBladeNextGridIndex(long now, long t0, ulong align_, long margin);
     int ezsdrBladeCheckGain(double v, long rmin, long rmax, double scale, int* lo, int* hi);
     bool ezsdrBladeTimedStartIsPast(ulong target, ulong now);
+    ulong ezsdrBladeTxStartTick(bool timed, ulong requested, ulong now, ulong libTick, ulong margin, ulong ahead, bool* late);
+    ulong ezsdrBladeLibTickAfterFailure(ulong libTick, ulong swTick, ulong n);
+    ulong ezsdrBladeDrainTarget(ulong sw, ulong skew, ulong hwNow, ulong bufTotal, ulong fifo);
+    bool ezsdrBladeUnderrunCheck(BladeUnderrun* u, ulong hw, ulong sw);
+    void ezsdrBladeUnderrunReset(BladeUnderrun* u);
     ulong ezsdrBladeOriginDecide(BladeOrigin* o, ulong nowTick);
     void ezsdrBladeOriginReset(BladeOrigin* o);
 }
 
 private struct BladeOrigin { bool decided; ulong tick; }    // C++ の TimeOrigin と同じ配置
+private struct BladeUnderrun { ulong skew; }                // C++ の UnderrunDetector と同じ配置
 
 
 unittest    // newDevice("BladeRF") は例外なく作れる（construct と setup は呼ばない）
@@ -363,4 +444,85 @@ unittest    // 時刻つきの開始が過去か：等しいときは過去と�
     assert(!ezsdrBladeTimedStartIsPast(1000, 1000));
     assert(!ezsdrBladeTimedStartIsPast(1001, 1000));
     assert(!ezsdrBladeTimedStartIsPast(0, 0));      // 最初の命令の onTime(0)
+}
+
+
+unittest    // 送信の開始の刻み：時刻つきは原点 + 頼まれた刻み．過ぎていたら今から（遅れ）．時刻なしは今 + 50 ms
+{
+    enum margin = 50_000, ahead = 500_000;      // 10 MSPS の 5 ms，50 ms
+    bool late;
+    // 時刻つき：十分先ならそのまま
+    assert(ezsdrBladeTxStartTick(true, 2_000_000, 1_000_000, 0, margin, ahead, &late) == 2_000_000 && !late);
+    // 境界：今 + margin ちょうどは遅れではない．1 刻み手前は遅れで，今 + ahead から
+    assert(ezsdrBladeTxStartTick(true, 1_050_000, 1_000_000, 0, margin, ahead, &late) == 1_050_000 && !late);
+    assert(ezsdrBladeTxStartTick(true, 1_049_999, 1_000_000, 0, margin, ahead, &late) == 1_500_000 && late);
+    // 過去（onTime(0) の原点より後）
+    assert(ezsdrBladeTxStartTick(true, 0, 1_000_000, 0, margin, ahead, &late) == 1_500_000 && late);
+    // 上流の内部の時刻より前は，上流が TIME_PAST で断るので遅れとして扱う（今 + ahead より後なら libTick から）
+    assert(ezsdrBladeTxStartTick(true, 3_000_000, 1_000_000, 3_000_001, margin, ahead, &late) == 3_000_001 && late);
+    assert(ezsdrBladeTxStartTick(true, 3_000_000, 1_000_000, 3_000_000, margin, ahead, &late) == 3_000_000 && !late);
+    // 時刻なし：今 + ahead（requested は読まれない）．遅れではない
+    assert(ezsdrBladeTxStartTick(false, 0, 1_000_000, 0, margin, ahead, &late) == 1_500_000 && !late);
+    assert(ezsdrBladeTxStartTick(false, 0, 1_000_000, 9_000_000, margin, ahead, &late) == 9_000_000 && !late);
+}
+
+
+unittest    // underrun の判定：装置の刻みが書いた位置に達したら 1 回だけ真
+{
+    BladeUnderrun u;
+    assert(!ezsdrBladeUnderrunCheck(&u, 999, 1000));            // hw < sw：偽
+    assert(ezsdrBladeUnderrunCheck(&u, 1000, 1000));            // hw >= sw：真
+    assert(!ezsdrBladeUnderrunCheck(&u, 1000, 1000));           // 同じ値では二度目は偽（基準がずれた）
+    assert(!ezsdrBladeUnderrunCheck(&u, 1000, 1000 + 50));      // ずれた後に追いついて書いた分では偽
+    assert(!ezsdrBladeUnderrunCheck(&u, 1049, 1000 + 50));      // hw が書いた位置（ずれ込み）に届くまでは偽
+    assert(ezsdrBladeUnderrunCheck(&u, 1051, 1000 + 50));       // さらに遅れたら真
+    ezsdrBladeUnderrunReset(&u);                                // 次のバースト
+    assert(!ezsdrBladeUnderrunCheck(&u, 5, 6) && ezsdrBladeUnderrunCheck(&u, 6, 6));
+    // hw が sw を大きく追い越していても真（docker pause の後）
+    BladeUnderrun v;
+    assert(ezsdrBladeUnderrunCheck(&v, 10_000_000, 1000));
+    assert(!ezsdrBladeUnderrunCheck(&v, 10_000_000, 1000));
+}
+
+
+unittest    // 送信の原点：準備に時間がかかっても，原点は命令を処理し始めた時点．準備の後に開始時刻が近すぎれば遅れ
+{
+    enum margin = 50_000, ahead = 500_000;      // 10 MSPS の 5 ms，50 ms
+    bool late;
+    BladeOrigin o;
+    immutable origin = ezsdrBladeOriginDecide(&o, 1_000_000);       // 命令を処理し始めた時点
+    immutable requested = origin + 500_000;                         // onTime(0.05)
+    // 準備に 50 ms（500_000 刻み）かかった：今は origin + 500_000．頼まれた時刻に達しているので遅れ（原点を準備の後にしていた旧実装は，ここで 0.05 秒先に取っていた）
+    assert(ezsdrBladeTxStartTick(true, requested, origin + 500_000, 0, margin, ahead, &late) == origin + 1_000_000 && late);
+    // 準備が 10 ms で済めば，そのまま
+    assert(ezsdrBladeTxStartTick(true, requested, origin + 100_000, 0, margin, ahead, &late) == requested && !late);
+    assert(ezsdrBladeOriginDecide(&o, 9_999_999) == origin);        // RX と共有する原点は二度目の命令で動かない
+}
+
+
+unittest    // sync_tx の失敗：次の開始の下限は，失敗した呼び出しが進めえた最大の位置
+{
+    assert(ezsdrBladeLibTickAfterFailure(100, 1000, 65536) == 66536);
+    assert(ezsdrBladeLibTickAfterFailure(900_000, 1000, 65536) == 900_000);     // 下限は戻らない
+}
+
+
+unittest    // underrun のあとの停止：装置の刻みが，最後の位置 + バッファー + FIFO を過ぎるまで待つ
+{
+    enum buf = 32 * 65536, fifo = 8192 + 22528;     // FIFO + FX3 の DMA バッファー
+    // underrun 後（hw が sw を追い越した）：今から buf + fifo
+    assert(ezsdrBladeDrainTarget(1000, 51, 5000, buf, fifo) == 5000 + buf + fifo);
+    // ずれ込み後の位置が hw より先なら，そこから
+    assert(ezsdrBladeDrainTarget(10_000, 500, 5000, buf, fifo) == 10_500 + buf + fifo);
+}
+
+
+unittest    // BladeRF の送信ストリーマー：検査を通った時刻のオプションが付いた信号の設定で，assert が発火しない（singleThread 経路）
+{
+    auto tx = new BladeRF.TxStreamerImpl!(Complex!float)("B:TX:0", null, TxStreamerHandler(null));
+    immutable(Complex!float)[] sig = [Complex!float(1, 0)];
+    ubyte[20] onTimeArgs;       // 中身は読まれない
+    tx.setLoopTransmitSignal([sig], onTimeArgs[]);
+    // コントローラは interface 越しに呼ぶ
+    (cast(ILoopTransmitter!(Complex!float)) tx).setLoopTransmitSignal([sig], onTimeArgs[]);
 }

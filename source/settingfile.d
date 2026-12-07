@@ -1217,7 +1217,6 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
                 return;
             }
             bladeUsedBy[used] = sloc;
-            if(rest[0] == "TX") err(sloc, format("'%s': transmit is not implemented yet for the BladeRF type.", str));    // B2 で消す
             return;
         default:
             // HackRF：名前のあとは読まれない．向きは mode が決める
@@ -2290,10 +2289,14 @@ unittest
     enum txOnly = `"type": "BladeRF", "rate": 10e6, "tx-freq": 2.45e9, "tx-gain": 30`;
     assert(hasErr(errorsOf3(cfg3(one(txOnly), ctrl("CyclicRX", "B:RX:0"))), `'B:RX:0' is an RX streamer, but devices.B has no "rx-freq".`));
 
-    // B1：送信ストリーマーの参照は起動時に断る（B2 で消す）．設定そのもの（tx-freq）は受け付ける
+    // 送信（B2）：tx-freq を書いた設定と，その <名前>:TX:0 を参照するコントローラは通る（型は srvfmt に合わせる）
     assert(errorsOf3(cfg3(one(txOnly), `{}`)).length == 0);
-    assert(hasErr(errorsOf3(cfg3(one(trx), ctrl("CyclicTX", "B:TX:0"))), `controllers.C.streamers[0]: 'B:TX:0': transmit is not implemented yet for the BladeRF type.`));
+    assert(errorsOf3(cfg3(one(txOnly), ctrl("CyclicTX", "B:TX:0"))).length == 0);
+    assert(errorsOf3(cfg3(one(trx), ctrl("CyclicTX", "B:TX:0"))).length == 0);
+    assert(errorsOf3(cfg3(one(trx ~ `, "srvfmt": "ComplexInt16"`), ctrl("CyclicTX:ComplexInt16", "B:TX:0"))).length == 0);
     assert(errorsOf3(cfg3(one(trx), ctrl("CyclicRX", "B:RX:0"))).length == 0);      // 同じ装置の受信は通る
+    // 同じ装置の送信と受信を別のコントローラが使うのは通る（向きごとに別のストリーマー）
+    assert(errorsOf3(cfg3(one(trx), `{ "T": { "type": "CyclicTX", "streamers": ["B:TX:0"] }, "R": { "type": "CyclicRX", "streamers": ["B:RX:0"] } }`)).length == 0);
 
     // 同じ BladeRF の RX を二つのコントローラ，または同じコントローラの二か所が参照する設定は断る
     string two(string st2) {
@@ -2303,6 +2306,16 @@ unittest
     assert(e2.length == 1 && hasErr(e2, `controllers.C.streamers[0]: 'B:RX:0' is already used by controllers.A.streamers[0]; a BladeRF streamer can be used by only one controller.`), e2.to!string);
     e2 = errorsOf3(cfg3(one(rxOnly), `{ "A": { "type": "CyclicRX", "streamers": ["B:RX:0", "B:RX:0"] } }`));
     assert(e2.length == 1 && hasErr(e2, `controllers.A.streamers[1]: 'B:RX:0' is already used by controllers.A.streamers[0]`), e2.to!string);
+    // 同じ BladeRF の TX を二つのコントローラ，または同じコントローラの二か所が参照する設定も断る
+    string twoTx(string st2) {
+        return `{ "A": { "type": "CyclicTX", "streamers": ["B:TX:0"] }, "C": { "type": "CyclicTX", "streamers": [` ~ st2 ~ `] } }`;
+    }
+    e2 = errorsOf3(cfg3(one(trx), twoTx(`"B:TX:0"`)));
+    assert(e2.length == 1 && hasErr(e2, `controllers.C.streamers[0]: 'B:TX:0' is already used by controllers.A.streamers[0]; a BladeRF streamer can be used by only one controller.`), e2.to!string);
+    e2 = errorsOf3(cfg3(one(trx), `{ "A": { "type": "CyclicTX", "streamers": ["B:TX:0", "B:TX:0"] } }`));
+    assert(e2.length == 1 && hasErr(e2, `controllers.A.streamers[1]: 'B:TX:0' is already used by controllers.A.streamers[0]`), e2.to!string);
+    // 別の装置の TX は通る
+    assert(errorsOf3(cfg3(`{ "B": { ` ~ trx ~ ` }, "D": { ` ~ trx ~ ` } }`, twoTx(`"D:TX:0"`))).length == 0);
     // 別の装置の RX は通る（A は B，C は D）
     assert(errorsOf3(cfg3(`{ "B": { ` ~ rxOnly ~ ` }, "D": { ` ~ rxOnly ~ ` } }`, two(`"D:RX:0"`))).length == 0);
 }

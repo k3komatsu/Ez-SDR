@@ -5,7 +5,7 @@ setParam・getParam で周波数と利得を変える機能（#40）の実機試
 
   get KEY                       getParam を読んで表示する
   set KEY VALUE                 setParam を送り，前後の getParam と，増えた記録を表示する（tx-* は毎回確認を求める）
-  tx start|stop [--ctrl TX0] [--len N]
+  tx start|stop [--ctrl TX0] [--len N] [--amp A]
                                 コントローラに周期 N（既定 4096．HackRF の 256 の倍数でない長さの試験は 1337 など）の正弦波を設定して開始する，
                                 止める（開始は確認を求める）．stop は新しい接続で送る．止まったかは，受け手の rx で確かめる
   rx [--ctrl RX0] [--n N] [--save FILE] [--hold S]
@@ -93,7 +93,7 @@ def cmd_tx(a, c):
     tx = ezsdr.CyclicTransmitter(c, a.ctrl, dtype_wire=None)   # サーバの型に合わせる（HackRF は ComplexInt8）
     if a.sub == "start":
         confirm(a, f"{a.ctrl} の送信を開始します")
-        sig, f = tone(a.tone, a.len, a.rate)
+        sig, f = tone(a.tone, a.len, a.rate, a.amp)
         tx.stopTransmitLoop()
         tx.setTransmitSignal([sig])
         tx.startTransmitLoop()
@@ -237,7 +237,7 @@ def main():
     q = sp.add_parser("get"); q.add_argument("key")
     q = sp.add_parser("set"); q.add_argument("key"); q.add_argument("value")
     q = sp.add_parser("tx"); q.add_argument("sub", choices=["start", "stop"]); q.add_argument("--tone", type=float, default=1e6)
-    q.add_argument("--ctrl", default="TX0"); q.add_argument("--len", type=int, default=4096, help="信号の長さ（サンプル）")
+    q.add_argument("--ctrl", default="TX0"); q.add_argument("--len", type=int, default=4096, help="信号の長さ（サンプル）"); q.add_argument("--amp", type=float, default=0.3, help="振幅（既定0.3）")
     q = sp.add_parser("rx"); q.add_argument("--n", type=int, default=1 << 16); q.add_argument("--ctrl", default="RX0")
     q.add_argument("--save", default=None, help="受信した IQ の保存先（.npy）"); q.add_argument("--hold", type=float, default=0.0, help="秒．受信を続けて記録簿の増分を見る")
     q = sp.add_parser("p6"); q.add_argument("--a", required=True); q.add_argument("--b", required=True)

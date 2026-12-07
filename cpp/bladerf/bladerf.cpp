@@ -1,5 +1,5 @@
 // bladeRF 2.0 micro（libbladeRF 2.6.0）のブリッジ．D（source/device/bladerf.d）から呼ばれる．multiusrp.cpp と同じく，D へ例外を出さない
-// 段階 B1：起動・setParam・getParam・受信．送信は未実装（設定の "tx-freq" は受け付け，装置には設定するが，送信側は有効にしない）
+// 起動・setParam・getParam・受信（段階 B1）と送信（段階 B2）．受信側は開いている間ずっと有効，送信側は開始から停止までだけ有効にする
 #include <libbladeRF.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -39,6 +39,11 @@ constexpr unsigned NUM_TRANSFERS = 16;
 constexpr unsigned STREAM_TIMEOUT_MS = 1000;
 constexpr double RATE_MIN = 520834, RATE_MAX = 61440000;    // 通常の動作で通るレート（bladerf_get_sample_rate_range は oversample まで返すので使わない）
 constexpr double BW_MIN = 200000, BW_MAX = 56000000;
+// FPGA の TX サンプル FIFO の深さ（サンプル）．hdl/fpga/platforms/bladerf-micro/vhdl/bladerf_p.vhd:171（TX_FIFO_LENGTH．v0.16.0 のソース）．
+// underrun のあとの停止は，古い波形がここに残りうるので，この分も再生し終わるまで待つ
+constexpr uint64_t TX_FIFO_SAMPLES = 8192;
+// FX3 の DMA バッファー（8 KiB × 11 個 = 90112 バイト = 22528 サンプル．fx3_firmware/src/rf.c:262,293-294）．ホストから来たデータはここも通る（推測を含む保守的な値）
+constexpr uint64_t FX3_DMA_SAMPLES = 22528;
 constexpr double RATE_WARN = 40e6;                          // 受信を常時有効にするので，これを超えるレートは保証しない
 
 // libbladeRF の呼び出しの失敗．setup では起動の失敗，実行時には DEVICE_ERROR になる
@@ -57,6 +62,27 @@ static void check(int rc, char const* fn)
 enum class Phase { idle, first, running };
 
 struct Device;
+
+// 送信．sync_tx は向きごとの同期のロック（上流の sync.c の s->lock）だけを取り，装置のロック（dev->lock）も ioMtx も取らない．
+// 開始・停止・時刻の取得（制御系）は ioMtx の下．送信のスレッドは一つ（ストリーマーごとに一つのコントローラ）
+struct TxStreamer
+{
+    std::string name;
+    Device* dev = nullptr;
+    std::vector<int16_t> work;      // 装置の形（I，Q の int16）の 1 バッファー分
+
+    bool active = false;            // 開始（sync_config と enable_module と開始の刻みの決定）が成功している
+    bool timed = false;             // 今の開始が時刻つき
+    bool broken = false;            // sync_tx が失敗した．上流の部分成功と in_burst の状態が分からないので，停止して開始し直すまで送らない
+    bool startPending = false;      // 次の sync_tx に BURST_START と開始の刻みを付ける
+    bool inBurst = false;
+    bool underran = false;          // この送信の間に underrun を検出した（停止で古い波形を排出する）
+    uint64_t startTick = 0;
+    uint64_t swTick = 0;            // 次に書くサンプルの刻み（上流の curr_timestamp と同じ）
+    uint64_t libTick = 0;           // 上流の curr_timestamp の上限．上流は sync_config をやり直しても戻さず，これより小さい時刻の BURST_START を TIME_PAST で断る
+    calc::UnderrunDetector underrun;
+    std::chrono::steady_clock::time_point lastCheck;
+};
 
 struct RxStreamer
 {
@@ -89,16 +115,19 @@ struct Device
     bool f32 = true;                    // srvfmt が ComplexFloat32（偽なら ComplexInt16）
     unsigned bufSamples = 0;
     bool rxEnabled = false;
-    std::mutex ioMtx;                   // 装置への制御の呼び出し（時刻・周波数・利得・範囲の照会と設定）を直列化する．FPGA 調停では同じ USB の要求と応答を共有するため．sync_rx は取らない
+    std::mutex ioMtx;                   // 装置への制御の呼び出し（時刻・周波数・利得・範囲の照会と設定）を直列化する．FPGA 調停では同じ USB の要求と応答を共有するため．送信の開始・停止（sync_config，enable_module）もここ．sync_rx・sync_tx は取らない（上流が向きごとの同期のロックで排他する）
     std::mutex mtx;                     // 時刻の原点を守る（setParam は TCP のスレッド，開始と受信はコントローラのスレッド）
     calc::TimeOrigin origin;
+    bool txEnabled = false;
     std::unique_ptr<RxStreamer> rx;
+    std::unique_ptr<TxStreamer> tx;
 
     Device() = default;
     Device(Device const&) = delete;
     ~Device()
     {
         if(!dev) return;
+        if(txEnabled) bladerf_enable_module(dev, TX0, false);
         if(rxEnabled) bladerf_enable_module(dev, RX0, false);
         bladerf_close(dev);
     }
@@ -106,14 +135,26 @@ struct Device
 
 struct DeviceHandler { Device* dev; };
 struct RxStreamerHandler { RxStreamer* streamer; };
+struct TxStreamerHandler { TxStreamer* streamer; };
 
 
-static uint64_t deviceTick(Device& d)
+// 装置の刻み．RX と TX は別のカウンタ（同じクロックで動くので一致するはず．設計 §3.2）．時刻の原点は RX のカウンタで決める
+static uint64_t deviceTick(Device& d, bladerf_direction dir = BLADERF_RX)
 {
     std::lock_guard<std::mutex> io(d.ioMtx);
     bladerf_timestamp t = 0;
-    check(bladerf_get_timestamp(d.dev, BLADERF_RX, &t), "bladerf_get_timestamp(RX)");
+    check(bladerf_get_timestamp(d.dev, dir, &t), dir == BLADERF_RX ? "bladerf_get_timestamp(RX)" : "bladerf_get_timestamp(TX)");
     return t;
+}
+
+// 刻みを読む（失敗しても投げない．underrun の検査と停止の待ちに使う）
+static bool tryTick(Device& d, bladerf_direction dir, uint64_t& t)
+{
+    std::lock_guard<std::mutex> io(d.ioMtx);
+    bladerf_timestamp v = 0;
+    if(bladerf_get_timestamp(d.dev, dir, &v) != 0) return false;
+    t = v;
+    return true;
 }
 
 static int64_t msTicks(Device const& d, uint64_t ms) { return static_cast<int64_t>(calc::nsToTicks(ms * 1000000ull, d.rate)); }
@@ -334,6 +375,28 @@ RxStreamerHandler getRxStreamer(char const* name, DeviceHandler handler, unsigne
     try { return getRxStreamerImpl(name, handler, index); }
     catch(...) { ezsdr::setSetupErrorFromCurrent(); }
     return RxStreamerHandler{nullptr};
+}
+
+
+static TxStreamerHandler getTxStreamerImpl(char const* name, DeviceHandler handler, unsigned index)
+{
+    Device& d = *handler.dev;
+    if(index != 0) throw std::runtime_error(std::format("'{}': a BladeRF device has only the streamer index 0.", name));
+    if(!d.hasTx) throw std::runtime_error(std::format("'{}': this device has no \"tx-freq\", so it has no TX streamer.", name));
+    if(!d.tx) {
+        d.tx = std::make_unique<TxStreamer>();
+        d.tx->name = name;
+        d.tx->dev = &d;
+        d.tx->work.resize(2 * static_cast<size_t>(d.bufSamples));
+    }
+    return TxStreamerHandler{d.tx.get()};
+}
+
+TxStreamerHandler getTxStreamer(char const* name, DeviceHandler handler, unsigned index)
+{
+    try { return getTxStreamerImpl(name, handler, index); }
+    catch(...) { ezsdr::setSetupErrorFromCurrent(); }
+    return TxStreamerHandler{nullptr};
 }
 
 
@@ -614,6 +677,165 @@ bool takeFirstSampleImpl(RxStreamerHandler handler, GridStart* info)
 }
 
 
+// ---- 送信 ----
+
+// 送信側を止める．書いたサンプルが装置で再生されるまで待ってから無効にする（受信側は有効のまま）．
+// underrun を検出した，または送信が失敗した（排出を確かめられない）送信では，FPGA の FIFO に古い波形が残りうる（過去の時刻のメッセージは，
+// 次の開始の予約より先に出る）ので，TX を有効にしたまま，ホストのバッファーと FIFO の深さの分まで待つ
+static void endTxStream(TxStreamer& s)
+{
+    Device& d = *s.dev;
+    auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    bool unverified = s.underran || s.broken;
+    if(s.active && !s.broken && s.inBurst) {
+        // ゼロ 4 サンプルと BURST_END（上流は残りのメッセージをゼロで埋める）．次の開始は，上流の内部の時刻（最大でメッセージ 1 つ分進む）より後にする
+        std::fill_n(s.work.begin(), 8, int16_t{0});
+        bladerf_metadata meta{};
+        meta.flags = BLADERF_META_FLAG_TX_BURST_END;
+        int rc = bladerf_sync_tx(d.dev, s.work.data(), 4, &meta, STREAM_TIMEOUT_MS);
+        s.swTick += 4;
+        s.libTick = s.swTick + d.bufSamples;
+        if(rc != 0) {
+            unverified = true;
+            try { ezsdrReportError(ezsdr::TX_SEND_FAILED, s.name.c_str(), callError("bladerf_sync_tx", rc).c_str()); } catch(...) {}
+        } else {
+            // 装置の刻みが書いた位置を過ぎるまで（溜まりの時間 + 0.2 秒を上限に）待つ
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(200 + 1000ull * NUM_BUFFERS * d.bufSamples / d.rate);
+            uint64_t hw = 0;
+            while(tryTick(d, BLADERF_TX, hw) && hw < s.swTick && std::chrono::steady_clock::now() < limit) sleepMs(5);
+        }
+    }
+    if(s.active && unverified && d.txEnabled) {
+        uint64_t hw = 0;
+        if(tryTick(d, BLADERF_TX, hw)) {
+            const uint64_t bufTotal = static_cast<uint64_t>(NUM_BUFFERS) * d.bufSamples;
+            const uint64_t target = calc::drainTarget(s.swTick, s.underrun.skew, hw, bufTotal, TX_FIFO_SAMPLES + FX3_DMA_SAMPLES);
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(200 + 1000ull * (target - hw) / d.rate);
+            while(hw < target && std::chrono::steady_clock::now() < limit && tryTick(d, BLADERF_TX, hw)) sleepMs(5);
+            if(hw < target) {
+                try { ezsdrReportError(ezsdr::DEVICE_ERROR, s.name.c_str(), "transmit stop: could not confirm that the device's transmit queue was drained; a stale waveform may play at the next start"); } catch(...) {}
+            }
+        } else {
+            try { ezsdrReportError(ezsdr::DEVICE_ERROR, s.name.c_str(), "transmit stop: could not confirm that the device's transmit queue was drained; a stale waveform may play at the next start"); } catch(...) {}
+        }
+    }
+    s.inBurst = false;
+    s.startPending = false;
+    s.active = false;
+    if(d.txEnabled) {
+        std::lock_guard<std::mutex> io(d.ioMtx);
+        int rc = bladerf_enable_module(d.dev, TX0, false);
+        if(rc == 0) d.txEnabled = false;
+        check(rc, "bladerf_enable_module(TX)");
+    }
+}
+
+static void beginBurstTransmitImplUnsafe(TxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
+{
+    TxStreamer& s = *handler.streamer;
+    Device& d = *s.dev;
+    bool timed = false;
+    uint64_t ns = 0;
+    forEachOptArg(optArgs, optArgsLength, [&](uint32_t tag, uint8_t const* p, uint64_t plen){
+        if(tag == CommandTimeInfo::tag && plen == sizeof(CommandTimeInfo)) {
+            ns = reinterpret_cast<CommandTimeInfo const*>(p)->nsecs;
+            timed = true;
+            std::cout << "[bladerf.cpp] Transmit streaming will be start at " << ns << "[nsecs]." << std::endl;
+        }
+    });
+
+    // 原点は，開始の命令を処理し始めた時点の刻みで決める（準備に時間がかかっても，頼まれた時刻が遅れない．文書と Q4 のとおり．RX と同じ原点を共有する）
+    uint64_t requested = 0;
+    if(timed) {
+        const uint64_t nowRx = deviceTick(d);
+        std::lock_guard<std::mutex> lock(d.mtx);
+        requested = d.origin.decide(nowRx) + calc::nsToTicks(ns, d.rate);
+    }
+
+    if(s.active || d.txEnabled) endTxStream(s);     // 停止なしの二重の開始
+    s.broken = false;
+    s.underran = false;
+    s.timed = timed;
+    {
+        std::lock_guard<std::mutex> io(d.ioMtx);
+        // 上流は，送信側を無効にすると同期の仕組みを壊すので，開始のたびに sync_config からやり直す．受信側は有効のまま（両方向が無効になる瞬間を作らない）
+        check(bladerf_sync_config(d.dev, BLADERF_TX_X1, BLADERF_FORMAT_SC16_Q11_META, NUM_BUFFERS, d.bufSamples, NUM_TRANSFERS, STREAM_TIMEOUT_MS), "bladerf_sync_config(TX)");
+        d.txEnabled = true;     // 失敗しても，停止で無効にし直す
+        check(bladerf_enable_module(d.dev, TX0, true), "bladerf_enable_module(TX)");
+    }
+
+    // 準備（周波数の校正を含む）のあとの刻みで，遅れを判定する（過ぎていたら TX_TIME_ERROR で取り直す）
+    const uint64_t now = deviceTick(d, BLADERF_TX);
+    auto r = calc::txStartTick(timed, requested, now, s.libTick, msTicks(d, 5), msTicks(d, 50));
+    if(r.late) {
+        std::cout << "[bladerf.cpp] Transmit error: the timed start is in the past; started immediately" << std::endl;
+        try { ezsdrReportError(ezsdr::TX_TIME_ERROR, s.name.c_str(), "timed start is in the past; started immediately"); } catch(...) {}
+    }
+    s.startTick = s.swTick = r.tick;
+    s.startPending = true;
+    s.inBurst = false;
+    s.underrun.reset();
+    s.lastCheck = std::chrono::steady_clock::now();
+    s.active = true;
+}
+
+static uint64_t burstTransmitImplUnsafe(TxStreamerHandler handler, void const* const* signals, uint64_t sizeofElement, uint64_t numSamples)
+{
+    TxStreamer& s = *handler.streamer;
+    Device& d = *s.dev;
+    auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    if(sizeofElement != (d.f32 ? 8u : 4u)) throw std::runtime_error("unexpected sample size");
+    if(!s.active || s.broken) { sleepMs(100); return 0; }      // 開始に失敗した，または送信に失敗した（停止して開始し直す）
+    const unsigned n = static_cast<unsigned>(std::min<uint64_t>(numSamples, d.bufSamples));
+    if(n == 0) return 0;
+
+    bladerf_metadata meta{};
+    if(s.startPending) {
+        const uint64_t hw = deviceTick(d, BLADERF_TX);
+        // 開始の刻みが 0.1 秒より先なら，眠って 0 を返す（溜まりを満たして sync_tx が待たないように．停止の命令にも応えられるように）
+        if(s.startTick > hw + msTicks(d, 100)) { sleepMs(50); return 0; }
+        // 開始の刻みが過ぎかけている（開始の命令から最初の送信までに時間がかかった）なら，時刻は合わないので，今から始める
+        if(s.startTick < hw + msTicks(d, 5)) {
+            s.startTick = s.swTick = std::max(hw + msTicks(d, 50), s.libTick);
+            if(s.timed) try { ezsdrReportError(ezsdr::TX_TIME_ERROR, s.name.c_str(), "timed start is in the past; started immediately"); } catch(...) {}
+        }
+        meta.flags = BLADERF_META_FLAG_TX_BURST_START;
+        meta.timestamp = s.startTick;
+    }
+
+    const size_t m = 2 * static_cast<size_t>(n);
+    if(d.f32) { auto* in = static_cast<float const*>(signals[0]);   for(size_t i = 0; i < m; ++i) s.work[i] = calc::f32ToQ11(in[i]); }
+    else      { auto* in = static_cast<int16_t const*>(signals[0]); for(size_t i = 0; i < m; ++i) s.work[i] = calc::i16ToQ11(in[i]); }
+
+    int rc = bladerf_sync_tx(d.dev, s.work.data(), n, &meta, STREAM_TIMEOUT_MS);
+    if(rc != 0) {
+        // 上流は部分成功（コピー済みのサンプルと内部の時刻の前進）を知らせないので，このバーストの再送をやめ（停止して開始し直すまで 0 を返す），
+        // 次の開始の下限には，この呼び出しが進めえた最大の位置を足す
+        s.broken = true;
+        s.libTick = calc::libTickAfterFailure(s.libTick, s.swTick, n);
+        try { ezsdrReportError(ezsdr::TX_SEND_FAILED, s.name.c_str(), callError("bladerf_sync_tx", rc).c_str()); } catch(...) {}
+        sleepMs(100);
+        return 0;
+    }
+    s.startPending = false;
+    s.inBurst = true;
+    s.swTick += n;
+
+    // underrun の検査（設計 §2.9）：0.1 秒に一度，装置の刻みが書いた位置に達していないかを見る
+    const auto t = std::chrono::steady_clock::now();
+    if(t - s.lastCheck >= std::chrono::milliseconds(100)) {
+        s.lastCheck = t;
+        uint64_t hw = 0;
+        if(tryTick(d, BLADERF_TX, hw) && s.underrun.check(hw, s.swTick))
+        {
+            s.underran = true;
+            ezsdrReportError(ezsdr::TX_UNDERFLOW, s.name.c_str(), "host fell behind the device; the signal slipped in time");
+        }
+    }
+    return n;
+}
+
+
 // ここから下が，D側から呼ばれる実行時の入口．D側はnothrowなので，例外は必ずここで止める
 
 #define BLADERF_GUARD(NAME, SRC, CALL) \
@@ -657,6 +879,23 @@ bool restartOnGridImpl(RxStreamerHandler handler, uint64_t alignSize, uint64_t k
 {
     BLADERF_GUARD("restartOnGrid", handler.streamer->name, return restartOnGridImplUnsafe(handler, alignSize, k));
     return false;
+}
+
+void beginBurstTransmitImpl(TxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
+{
+    BLADERF_GUARD("beginBurstTransmit", handler.streamer->name, beginBurstTransmitImplUnsafe(handler, optArgs, optArgsLength));
+}
+
+void endBurstTransmitImpl(TxStreamerHandler handler)
+{
+    BLADERF_GUARD("endBurstTransmit", handler.streamer->name, endTxStream(*handler.streamer));
+}
+
+uint64_t burstTransmitImpl(TxStreamerHandler handler, void const* const* signals, uint64_t sizeofElement, uint64_t numSamples)
+{
+    BLADERF_GUARD("burstTransmit", handler.streamer->name, return burstTransmitImplUnsafe(handler, signals, sizeofElement, numSamples));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));    // D側のループは即座に再試行するので，例外が続いても待つ
+    return 0;
 }
 
 #undef BLADERF_GUARD

@@ -1,13 +1,18 @@
 """
-bladeRF 2.0 micro の受信の実機試験の台本（手順と合否の基準は README.md．T2，T3）．T4 は ../setparam_bench/setparam_bench.py を使う．
+bladeRF 2.0 micro の実機試験の台本（手順と合否の基準は README.md）．T4，T5，T7 の送信・受信は ../setparam_bench/setparam_bench.py を使う．
 
   python3 bladerf_bench.py [--host H] [--port P] t2 [--n 1000000] [--times 10]
   python3 bladerf_bench.py [--host H] [--port P] [--dev BLADE0] t3 [--n 4096] [--align 4096]
+  python3 bladerf_bench.py [--host H] [--port P] [--dev BLADE0] [--yes] t6 [--times 20] [--amp 0.5]
+  python3 bladerf_bench.py [--host H] [--port P] [--yes] t7 --container <サーバのコンテナ名> [--rate 10e6]
+  python3 bladerf_bench.py [--host H] [--port P] [--yes] t8 --seconds 600 [--n 1000000]
 
-どちらも送信しない（bladeRF の受信だけ）．
+t2，t3 は送信しない（bladeRF の受信だけ）．**t6，t7，t8 は bladeRF が送信する（TX1 → アッテネータ → RX1）．実行の前に，配線と 30 dB 以上のアッテネータをオーナーに確認する**
+（スクリプトも送信の前に確認を求める．`--yes` で省けるが，オーナーに確認したあとだけ使う）．
 """
 import argparse
 import os
+import subprocess
 import sys
 import time
 
@@ -28,6 +33,13 @@ def records(c):
         return c.fetchErrors()
     finally:
         c.errors = "ignore"
+
+
+def confirm(a, what):
+    if a.yes:
+        return
+    if input(f"{what}．配線（TX1 → アッテネータ → RX1）と 30 dB 以上のアッテネータをオーナーに確認しましたか？ [y/N] ").strip().lower() != "y":
+        sys.exit("中止しました")
 
 
 def open_client(a):
@@ -115,18 +127,202 @@ def cmd_t3(a, c):
     past("past onTime(0.6) after 0.2 s wait", 0.2, 0.6)
 
 
+def zadoff_chu(n, root=25):
+    k = np.arange(n)
+    return np.exp(-1j * np.pi * root * k * (k + 1) / n).astype(np.complex64)
+
+
+def settle(c, ctrl):
+    """そのコントローラのスレッドが，これまでの命令を処理し終えるまで待ち（最大 10 秒），その間の記録を返す（読むと消える）"""
+    c.errors = "warn"
+    try:
+        return c._fetch(None, 10000, ctrl)
+    finally:
+        c.errors = "ignore"
+
+
+def stop_tx(a, c):
+    """後片付け：元の接続を閉じてから，新しい接続で送信を止める（途中で壊れた接続や，読みかけの応答を引きずらない．setparam_bench.py の先例）．
+    例外や Ctrl+C のあとでも試みる．失敗しても本体の例外を隠さない"""
+    try:
+        c.__exit__(None, None, None)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        c2 = ezsdr.EzSDRClient(a.host, a.port)
+        c2.__enter__()
+        try:
+            ezsdr.CyclicTransmitter(c2, a.txctrl).stopTransmitLoop()
+        finally:
+            c2.__exit__(None, None, None)
+    except Exception as e:  # noqa: BLE001
+        print(f"WARNING: stopTransmitLoop failed: {e}（サーバのコンテナ名で止めて，送信が止まったことを確かめる）")
+
+
+def show(recs, tag=""):
+    for r in recs:
+        print(f"  {tag}ledger {r.type} count={r.count} source={r.source!r} message={r.message!r}")
+
+
+def cmd_t6(a, c):
+    """sync() を a.times 回繰り返し，毎回 receive(4096) して，送った系列との相互相関の頂点の位置と強さを記録する．送信の準備の時間も測る"""
+    confirm(a, f"{a.dev} の TX1 から利得（設定の値）で送信します．この手順の中の再開（sync の繰り返しを含む）はすべてこの確認の範囲です")
+    n = 4096
+    sig = (a.amp * zadoff_chu(n)).astype(np.complex64)
+    tx = ezsdr.CyclicTransmitter(c, a.txctrl)
+    rx = ezsdr.CyclicReceiver(c, a.ctrl)
+    rx.changeAlignSize(n)
+    ref = np.fft.fft(sig)
+    peaks, ratios, bad, errs = [], [], 0, 0
+    try:
+        tx.stopTransmitLoop()
+        tx.setTransmitSignal([sig])
+        # 送信の準備の時間（sync_config + enable_module）：時刻なしの開始の命令を送り，コントローラが処理し終えるまでを測る
+        settle(c, a.txctrl)
+        t = time.perf_counter()
+        tx.startTransmitLoop()
+        recs = settle(c, a.txctrl)
+        begin = time.perf_counter() - t
+        tx.stopTransmitLoop()
+        recs += settle(c, a.txctrl)
+        print(f"startTransmitLoop (untimed) was processed in {begin * 1000:.0f} ms")
+        show(recs)
+        errs += len(recs)
+        for i in range(a.times):
+            ezsdr.syncUSRPLoopTXRX(c, [a.dev], [tx], [rx])
+            x = np.asarray(rx.receive(n)[0])
+            recs = settle(c, a.txctrl) + records(c)
+            show(recs, f"[{i}] ")
+            errs += len(recs)
+            bad += any(r.type in ("TX_TIME_ERROR", "RX_LATE_COMMAND") for r in recs)
+            cc = np.abs(np.fft.ifft(np.fft.fft(x) * np.conj(ref)))      # 周期 n の信号の円相関．頂点の位置は，受信の先頭と送信の周期の位相差
+            peaks.append(int(np.argmax(cc)))
+            ratios.append(float(cc.max() / (np.median(cc) + 1e-30)))
+    finally:
+        try:
+            rx.stopReceiveLoop()
+        except Exception:  # noqa: BLE001
+            pass
+        stop_tx(a, c)
+    print("peak positions:", peaks)
+    print("peak / median:", [f"{r:.0f}" for r in ratios])
+    spread = max(peaks) - min(peaks) if peaks else -1
+    # 周期の頂点が 0 と n-1 にまたがるときは，円周上の幅で見る
+    circ = min(max((p - peaks[0]) % n for p in peaks), max((peaks[0] - p) % n for p in peaks)) if peaks else -1
+    verdict(errs == 0, f"the ledger is empty over the whole procedure ({errs} records; DEVICE_ERROR, TX_TIME_ERROR, RX_LATE_COMMAND and the others all count)")
+    verdict(bool(ratios) and min(ratios) >= a.min_ratio, f"correlation peak / median >= {a.min_ratio:g} in every sync (provisional threshold; min {min(ratios) if ratios else 0:.0f})")
+    verdict(circ <= 1, f"peak position spread {circ} samples (pass if <= 1; 1 may be the half-sample offset of the two counters, write it in the results; linear spread {spread})")
+    verdict(begin < 0.15, f"the start of transmit took {begin * 1000:.0f} ms (pass if < 150 ms)")
+
+
+def cmd_t7(a, c):
+    """underrun を起こして検出を確かめ，すぐ止めて別の波形で開始し，古い波形が先に出ないことを自分の RX で確かめる（TX1 → アッテネータ → RX1）"""
+    confirm(a, f"{a.dev} の TX1 から利得（設定の値）で送信します．この手順の中の再開はすべてこの確認の範囲です")
+    n = 1 << 16
+    def tone(f, amp=0.5):
+        k = round(f * n / a.rate)
+        return (amp * np.exp(2j * np.pi * k * np.arange(n) / n)).astype(np.complex64), k * a.rate / n
+    A, fa = tone(100e3)
+    B, fb = tone(300e3)
+    tx = ezsdr.CyclicTransmitter(c, a.txctrl)
+    rx = ezsdr.CyclicReceiver(c, a.ctrl)
+    recs = []
+    try:
+        tx.stopTransmitLoop()
+        tx.setTransmitSignal([A])
+        settle(c, a.txctrl)
+        records(c)      # 試験の前のカーソル．ここから先の記録を全部数える
+        tx.startTransmitLoop()
+        recs += settle(c, a.txctrl)
+        time.sleep(1.0)
+        # underrun：サーバのコンテナを 0.5 秒止める（コンテナ名で）．解除の直後に止めて，別の波形で開始する
+        subprocess.run(["docker", "pause", a.container], check=True)
+        time.sleep(0.5)     # libbladeRF の空きバッファー待ちの上限（1000 ms）より短く
+        subprocess.run(["docker", "unpause", a.container], check=True)
+        tx.stopTransmitLoop()
+        recs += settle(c, a.txctrl)     # 停止（古い波形の排出の待ちを含む）が終わってから，受信と B の開始に進む
+        tx.setTransmitSignal([B])
+        rx.startReceiveLoop()
+        tx.startTransmitLoop()
+        x = np.asarray(rx.receive(a.nsamples)[0])
+        recs += settle(c, a.txctrl) + records(c)
+    finally:
+        try:
+            rx.stopReceiveLoop()
+        except Exception:  # noqa: BLE001
+            pass
+        stop_tx(a, c)
+    recs += settle(c, a.txctrl) + records(c)
+    show(recs)
+    uf = [r for r in recs if r.type == "TX_UNDERFLOW"]
+    verdict(len(uf) >= 1, f"{len(uf)} TX_UNDERFLOW records after pausing the server for 0.5 s (also check the TX LED by eye)")
+    # 受信の先頭から，信号が立ち上がった所の直後の周波数を見る．古い波形 A（+100 kHz）が先に出ていれば A
+    pw = np.convolve(np.abs(x) ** 2, np.ones(256) / 256, mode="valid")
+    on = np.flatnonzero(pw > 0.25 * np.percentile(pw, 99))
+    if len(on) == 0:
+        verdict(False, "no signal was received")
+    else:
+        seg = x[on[0] + 256: on[0] + 256 + 8192]
+        sp = np.abs(np.fft.fft(seg * np.hanning(len(seg))))
+        f = np.fft.fftfreq(len(seg), 1 / a.rate)[int(np.argmax(sp))]
+        verdict(abs(f - fb) < abs(f - fa), f"the first signal after the restart is at {f / 1e3:+.0f} kHz (new waveform {fb / 1e3:+.0f} kHz, old waveform {fa / 1e3:+.0f} kHz)")
+
+
+def cmd_t8(a, c):
+    """送信ループを続けながら receive を繰り返す（a.seconds 秒）．開始から停止の完了までの記録簿の件数を数える"""
+    confirm(a, f"{a.txctrl} の送信を {a.seconds} 秒続けます．この手順の中の再開はすべてこの確認の範囲です")
+    sig = (0.5 * zadoff_chu(4096)).astype(np.complex64)
+    tx = ezsdr.CyclicTransmitter(c, a.txctrl)
+    rx = ezsdr.CyclicReceiver(c, a.ctrl)
+    counts, nrx, t0 = {}, 0, time.perf_counter()
+    def add(recs):
+        for r in recs:
+            counts[r.type] = counts.get(r.type, 0) + r.count
+        show(recs)
+    try:
+        tx.stopTransmitLoop()
+        tx.setTransmitSignal([sig])
+        settle(c, a.txctrl)
+        records(c)      # 試験の前のカーソル．開始のエラーも数えるため，これ以降は捨てない
+        tx.startTransmitLoop()
+        rx.startReceiveLoop()
+        add(settle(c, a.txctrl))
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < a.seconds:
+            rx.receive(a.n)
+            nrx += 1
+            add(records(c))
+    finally:
+        try:
+            rx.stopReceiveLoop()
+        except Exception:  # noqa: BLE001
+            pass
+        stop_tx(a, c)
+        add(settle(c, a.txctrl))        # 停止の完了まで
+        add(records(c))
+    print(f"{nrx} receives of {a.n} samples in {time.perf_counter() - t0:.0f} s; ledger counts: {counts}")
+    verdict(not counts, "no records (10 and 30.72 MSPS: pass if empty; 40 and 61.44 MSPS: no verdict, write the counts in the results)")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8888)
     p.add_argument("--ctrl", default="RX0")
-    p.add_argument("--dev", default="BLADE0", help="t3：装置名")
+    p.add_argument("--dev", default="BLADE0", help="t3，t6：装置名")
+    p.add_argument("--txctrl", default="TX0", help="t6，t8：送信のコントローラ名")
+    p.add_argument("--yes", action="store_true", help="送信の前の確認を省く（オーナーに配線とアッテネータを確認したあとだけ）")
     sp = p.add_subparsers(dest="cmd", required=True)
     q = sp.add_parser("t2"); q.add_argument("--n", type=int, default=1000000); q.add_argument("--times", type=int, default=10)
     q = sp.add_parser("t3"); q.add_argument("--n", type=int, default=4096); q.add_argument("--align", type=int, default=4096)
+    q = sp.add_parser("t6"); q.add_argument("--times", type=int, default=20); q.add_argument("--amp", type=float, default=0.5)
+    q.add_argument("--min-ratio", type=float, default=20.0, help="相関の頂点／中央値のしきい値（仮の値）")
+    q = sp.add_parser("t7"); q.add_argument("--container", required=True, help="サーバのコンテナ名（docker pause・unpause に使う）")
+    q.add_argument("--rate", type=float, default=10e6); q.add_argument("--nsamples", type=int, default=1 << 21)
+    q = sp.add_parser("t8"); q.add_argument("--seconds", type=float, default=600); q.add_argument("--n", type=int, default=1000000)
     a = p.parse_args()
     c = open_client(a)
     try:
-        {"t2": cmd_t2, "t3": cmd_t3}[a.cmd](a, c)
+        {"t2": cmd_t2, "t3": cmd_t3, "t6": cmd_t6, "t7": cmd_t7, "t8": cmd_t8}[a.cmd](a, c)
     finally:
         c.__exit__(None, None, None)

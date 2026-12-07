@@ -81,4 +81,42 @@ inline GainCheck checkGain(double v, int64_t rmin, int64_t rmax, double scale, i
 // 過去なら，未読のバッファーにその刻みが残っていても読まず，late command として扱う
 inline bool timedStartIsPast(uint64_t target, uint64_t now) { return target < now; }
 
+// 送信の開始の刻み（装置の刻み）．timed なら requested（原点 + 頼まれた時刻），時刻なしなら今 + ahead．
+// 頼まれた刻みが「今 + margin」より前，または libbladeRF の内部の時刻（libTick．これより小さい時刻は上流が TIME_PAST で断る）より前なら遅れとして，今 + ahead（かつ libTick 以上）にする
+struct TxStart { uint64_t tick; bool late; };
+inline TxStart txStartTick(bool timed, uint64_t requested, uint64_t now, uint64_t libTick, uint64_t margin, uint64_t ahead)
+{
+    const uint64_t fallback = std::max(now + ahead, libTick);
+    if(!timed) return {fallback, false};
+    if(requested < std::max(now + margin, libTick)) return {fallback, true};
+    return {requested, false};
+}
+
+// sync_tx が失敗したとき，その呼び出しで上流がコピー済みかもしれない最大の位置（渡した n サンプルの全部）まで，上流の内部の時刻が進んだとみなして，
+// 次の開始の下限（libTick）にする．上流の sync_tx は部分成功を知らせないので，成功した分は分からない
+inline uint64_t libTickAfterFailure(uint64_t libTick, uint64_t swTick, uint64_t n) { return std::max(libTick, swTick + n); }
+
+// underrun のあとの停止で，TX を有効にしたまま待つ装置の刻み．ずれ込んだ後の最後のサンプルの位置（sw + skew．装置の今の刻みより前なら今）に，
+// ホストの同期バッファー全体（bufTotal）と FPGA の TX FIFO の深さ（fifo）を足す．これだけ待てば，古い波形はすべて再生し終わる
+inline uint64_t drainTarget(uint64_t sw, uint64_t skew, uint64_t hwNow, uint64_t bufTotal, uint64_t fifo)
+{
+    return std::max(sw + skew, hwNow) + bufTotal + fifo;
+}
+
+// TX の underrun の検出（設計 §2.9）．hw：装置の刻み，sw：次に書くサンプルの刻み．hw が sw に達したら，ホストが遅れて
+// 以降の信号が時刻ごと後ろへずれたとみなす．記録したら基準を hw の 1 つ先へずらし，同じずれを繰り返し記録しない（skew を足した位置を sw とみなす）．
+// 小さな遅れ（溜まりの中に収まるもの）は検出できない
+struct UnderrunDetector
+{
+    uint64_t skew = 0;
+
+    bool check(uint64_t hw, uint64_t sw)
+    {
+        if(hw < sw + skew) return false;
+        skew = hw + 1 - sw;
+        return true;
+    }
+    void reset() { skew = 0; }      // バーストの開始（時刻が合っている）から
+};
+
 }

@@ -11,6 +11,7 @@
         }
     },
     "controllers": {
+        "TX0": { "type": "CyclicTX", "streamers": ["BLADE0:TX:0"] },
         "RX0": { "type": "CyclicRX", "streamers": ["BLADE0:RX:0"], "alignSize": 4096 }
     },
     "port": 8888

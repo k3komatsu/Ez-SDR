@@ -48,3 +48,13 @@ extern "C" int ezsdrBladeCheckGain(double v, int64_t rmin, int64_t rmax, double 
 extern "C" uint64_t ezsdrBladeOriginDecide(ezsdr::bladerf::TimeOrigin* o, uint64_t nowTick) noexcept { return o->decide(nowTick); }
 extern "C" void ezsdrBladeOriginReset(ezsdr::bladerf::TimeOrigin* o) noexcept { o->reset(); }
 extern "C" bool ezsdrBladeTimedStartIsPast(uint64_t target, uint64_t now) noexcept { return ezsdr::bladerf::timedStartIsPast(target, now); }
+extern "C" uint64_t ezsdrBladeTxStartTick(bool timed, uint64_t requested, uint64_t now, uint64_t libTick, uint64_t margin, uint64_t ahead, bool* late) noexcept
+{
+    auto r = ezsdr::bladerf::txStartTick(timed, requested, now, libTick, margin, ahead);
+    *late = r.late;
+    return r.tick;
+}
+extern "C" uint64_t ezsdrBladeLibTickAfterFailure(uint64_t libTick, uint64_t swTick, uint64_t n) noexcept { return ezsdr::bladerf::libTickAfterFailure(libTick, swTick, n); }
+extern "C" uint64_t ezsdrBladeDrainTarget(uint64_t sw, uint64_t skew, uint64_t hwNow, uint64_t bufTotal, uint64_t fifo) noexcept { return ezsdr::bladerf::drainTarget(sw, skew, hwNow, bufTotal, fifo); }
+extern "C" bool ezsdrBladeUnderrunCheck(ezsdr::bladerf::UnderrunDetector* u, uint64_t hw, uint64_t sw) noexcept { return u->check(hw, sw); }
+extern "C" void ezsdrBladeUnderrunReset(ezsdr::bladerf::UnderrunDetector* u) noexcept { u->reset(); }
