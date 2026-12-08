@@ -13,6 +13,7 @@ import core.atomic : atomicLoad, atomicStore, atomicOp;
 import core.stdc.stdio : snprintf;
 import core.stdc.math : floor;
 import errlog : report, reportf, ErrType;
+import core.time : MonoTime, msecs;
 
 
 shared bool HACKRF_IS_INITIALIZED = false;
@@ -58,6 +59,13 @@ void reportHackRFCallFailure(const(char)[] source, const(char)* func, int ret) @
     // hackrf_error_name(LIBUSB)はプロセスで共有するlast_libusb_errorを読むので、別の装置の原因が混ざる。固定の名前にする
     const(char)* name = ret == hackrf_error.HACKRF_ERROR_LIBUSB ? "HACKRF_ERROR_LIBUSB" : hackrf_error_name(cast(hackrf_error) ret);
     reportf(ErrType.DEVICE_ERROR, source, "%s failed: %s (%d)", func, name, ret);
+}
+
+// hackrf_is_streamingがHACKRF_TRUE以外を返した（libhackrfは転送が1回失敗すると、コールバックを止めてstreamingを偽にする）
+void reportHackRFStreamStopped(const(char)[] source, int ret) @nogc nothrow
+{
+    reportf(ErrType.DEVICE_ERROR, source, "hackrf_is_streaming: the transfer stopped (USB error); stop and start the transmit again (%s)",
+            ret == hackrf_error.HACKRF_ERROR_LIBUSB ? "HACKRF_ERROR_LIBUSB" : hackrf_error_name(cast(hackrf_error) ret));
 }
 
 void reportHackRFRxOverflow(const(char)[] source) @nogc nothrow
@@ -175,6 +183,8 @@ class HackRF : IDevice
 
         if(auto p = "useANTPwr" in configJSON) {
             check(hackrf_set_antenna_enable(_device, p.get!bool), "hackrf_set_antenna_enable", "useANTPwr");
+            _antPwrSet = true;
+            _antPwr = p.get!bool;
             writefln("\tantenna power set: %s", p.get!bool);
         }
 
@@ -334,8 +344,18 @@ class HackRF : IDevice
     }
 
 
+    // ファームウェアはOFF（停止）でアンテナ給電を切るので、"useANTPwr"がある設定では開始の直前に毎回設定し直す。
+    // 設定に無ければ何もしない。呼ぶ側がsynchronized(_dev)の中で呼ぶ
+    private int restoreAntennaPower() @nogc
+    {
+        return _antPwrSet ? hackrf_set_antenna_enable(_device, _antPwr) : cast(int) hackrf_error.HACKRF_SUCCESS;
+    }
+
+
   private:
     hackrf_device* _device;
+    bool _antPwrSet;            // "useANTPwr"が設定にあるか（setupで決まり、あとは読むだけ）
+    bool _antPwr;
     ubyte _boardId;             // hackrf_board_id_readの値。0（未読）は、Oneの範囲で扱う
     string _name;
     HackRFMode _mode;
@@ -457,6 +477,8 @@ class HackRF : IDevice
             _firstTransmit = true;
             atomicStore(_started, false);
             atomicStore(_prefill, 0);
+            _streamStopReported = false;
+            _nextStreamCheck = MonoTime.init;
 
             // キューに溜まっているすべてのデータを消す
             // まだ送信していない状態なので，cast()で型を変換してunsharedな関数を呼び出しても良い
@@ -492,6 +514,7 @@ class HackRF : IDevice
             if(txsamples[0] == 0) {
                 import core.thread;
                 Thread.yield();
+                checkStreaming();
             }
 
             // {
@@ -510,12 +533,18 @@ class HackRF : IDevice
                     // libhackrf v2022.09.1以降のhackrf_start_txは、転送を投入する前に、呼び出したスレッドでコールバックをTRANSFER_COUNT(4)回呼ぶ。
                     // その4回を数えて先行充填と見分ける（_startedは戻った後に立つので、投入後の最初の完了コールバックと区別できない）
                     atomicStore(_prefill, 4);
-                    auto ret = hackrf_start_tx((cast() _dev)._handler(), &HackRFTxStreamerImpl.burstTransmitCallback, cast(void*) this);
-                    printf("HackRF-TX: Start burst transmit...\n");
+                    // アンテナ給電は停止で切れるので、開始のたびに設定し直す（失敗したら開始しない）
+                    auto ret = (cast() _dev).restoreAntennaPower();
+                    const(char)* call = "hackrf_set_antenna_enable";
+                    if(ret == hackrf_error.HACKRF_SUCCESS) {
+                        call = "hackrf_start_tx";
+                        ret = hackrf_start_tx((cast() _dev)._handler(), &HackRFTxStreamerImpl.burstTransmitCallback, cast(void*) this);
+                        printf("HackRF-TX: Start burst transmit...\n");
+                    }
                     // enforceHackRFError(ret, "hackrf_start_tx failed.");
                     if(ret != hackrf_error.HACKRF_SUCCESS) {
-                        printf("hackrf_start_tx failed\n");
-                        reportHackRFCallFailure(_name, "hackrf_start_tx", ret);
+                        printf("%s failed\n", call);
+                        reportHackRFCallFailure(_name, call, ret);
                         // 自動ではやり直さない（LoopByBurstの位置が進んでおり、信号の途中から送ってしまう）。停止→開始で初期化される。
                         // 既知の制限：libhackrfは投入の途中で失敗するとtransfers_setupが偽のまま残り、hackrf_stop_txでも投入済みの転送を取り消せない
                         atomicStore(_prefill, 0);
@@ -537,11 +566,29 @@ class HackRF : IDevice
 
 
       private:
+        // 待ち行列が満杯のとき、間隔を空けて転送が生きているかを見る。止まっていたら、開始ごとに一度だけ記録する
+        void checkStreaming() @nogc
+        {
+            if(!atomicLoad(_started) || _streamStopReported) return;
+            const now = MonoTime.currTime;
+            if(now < _nextStreamCheck) return;
+            _nextStreamCheck = now + 100.msecs;
+            int ret;
+            // ロックは取らない：状態を読むだけで、開始・停止はこのスレッドの上で直列に走る。setParamが制御転送の間ずっと持つロックで、送信が待たされるのを避ける
+            ret = hackrf_is_streaming((cast() _dev)._handler());
+            if(ret != hackrf_error.HACKRF_TRUE) {
+                _streamStopReported = true;
+                reportHackRFStreamStopped(_name, ret);
+            }
+        }
+
         string _name;
         shared(HackRF) _dev;
         shared(LockFreeSPSCQueue!C) _queue;
         bool _isRunning = false;
         bool _firstTransmit = false;
+        bool _streamStopReported = false;   // 転送の停止を記録済みか（開始で戻す）
+        MonoTime _nextStreamCheck;          // 次にhackrf_is_streamingを呼んでよい時刻
         shared bool _started = false;   // hackrf_start_txが成功して戻った後（停止でhackrf_stop_txを呼ぶ判断にだけ使う）
         shared size_t _initChunk;       // 先行充填のコールバックが取る量の上限（サンプル数）
         shared size_t _prefill;         // 先行充填の残り回数（開始の直前に4。1以上なら先行充填で、underflowを記録しない）
@@ -627,12 +674,21 @@ class HackRF : IDevice
             printf("HackRF-RX: Start continuous receive...\n");
 
             // 受信開始
+            atomicStore(_started, false);
             synchronized(_dev) {
-                auto ret = hackrf_start_rx((cast() _dev)._handler(), &HackRFRxStreamerImpl.continuousReceiveCallback, cast(void*) this);
+                // アンテナ給電は停止で切れるので、開始のたびに設定し直す（失敗したら開始しない）
+                auto ret = (cast() _dev).restoreAntennaPower();
+                const(char)* call = "hackrf_set_antenna_enable";
+                if(ret == hackrf_error.HACKRF_SUCCESS) {
+                    call = "hackrf_start_rx";
+                    ret = hackrf_start_rx((cast() _dev)._handler(), &HackRFRxStreamerImpl.continuousReceiveCallback, cast(void*) this);
+                }
                 // enforceHackRFError(ret, "hackrf_start_rx failed.");
                 if(ret != hackrf_error.HACKRF_SUCCESS) {
-                    printf("hackrf_start_rx failed\n");
-                    reportHackRFCallFailure(_name, "hackrf_start_rx", ret);
+                    printf("%s failed\n", call);
+                    reportHackRFCallFailure(_name, call, ret);
+                } else {
+                    atomicStore(_started, true);
                 }
             }
         }
@@ -640,20 +696,24 @@ class HackRF : IDevice
 
         void stopContinuousReceive(scope const(ubyte)[] optArgs) @nogc
         {
-            synchronized(_dev) {
-                auto ret = hackrf_stop_rx((cast() _dev)._handler());
-                // enforceHackRFError(ret, "hackrf_stop_rx failed.");
-                if(ret != hackrf_error.HACKRF_SUCCESS) {
-                    printf("hackrf_stop_rx failed\n");
-                    reportHackRFCallFailure(_name, "hackrf_stop_rx", ret);
+            // 開始が失敗したあと（転送が組まれていない）のhackrf_stop_rxは呼ばない
+            if(atomicLoad(_started)) {
+                synchronized(_dev) {
+                    auto ret = hackrf_stop_rx((cast() _dev)._handler());
+                    // enforceHackRFError(ret, "hackrf_stop_rx failed.");
+                    if(ret != hackrf_error.HACKRF_SUCCESS) {
+                        printf("hackrf_stop_rx failed\n");
+                        reportHackRFCallFailure(_name, "hackrf_stop_rx", ret);
+                    }
                 }
             }
+            atomicStore(_started, false);
         }
 
 
         void singleReceive(scope C[][] buffers, scope const(ubyte)[] optArgs, scope size_t[] rxsamples) @nogc
         in(buffers.length == 1, "buffers must be a single channel buffer")
-        in(buffers.length == 1, "rxsamples must be a single element array")
+        in(rxsamples.length == 1, "rxsamples must be a single element array")
         {
             rxsamples[] = _queue.pop(buffers[0]);
         }
@@ -663,6 +723,7 @@ class HackRF : IDevice
         string _name;
         shared(HackRF) _dev;
         shared(LockFreeSPSCQueue!C) _queue;
+        shared bool _started = false;   // hackrf_start_rxが成功して戻った後（停止でhackrf_stop_rxを呼ぶ判断にだけ使う）
 
         extern(C) static int continuousReceiveCallback(hackrf_transfer* transfer)
         {
@@ -1050,4 +1111,32 @@ unittest
         auto r = HackRF.compatWarnings(BOARD_ID_PRALINE, "H", false, cfg(`{"gain": ` ~ t[0].to!string ~ `}`));
         assert(r.length == 1 && r[0].startsWith(w ~ "gain: " ~ t[0].to!string ~ " has the same effect as " ~ t[1].to!string ~ " on HackRF Pro"), r.to!string);
     }
+}
+
+unittest // 記録の文面：転送の停止（USBのエラー）
+{
+    import errlog : resetForTest, testCount;
+    import std.string : fromStringz;
+
+    resetForTest();
+    reportHackRFStreamStopped("hrf", hackrf_error.HACKRF_ERROR_STREAMING_STOPPED);
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf", "hackrf_is_streaming: the transfer stopped (USB error); stop and start the transmit again (" ~ hackrf_error_name(hackrf_error.HACKRF_ERROR_STREAMING_STOPPED).fromStringz ~ ")") == 1);
+}
+
+unittest // RX: 開始していなければ（開始が失敗したあとも）、停止はlibhackrfを呼ばない（_devがnullで、進めば落ちる）
+{
+    import errlog : resetForTest, testCount;
+    alias Rx = HackRF.HackRFRxStreamerImpl!(ComplexInt!byte);
+
+    resetForTest();
+    auto rx = new Rx("hrf", null, 4);
+    rx.stopContinuousReceive(null);
+    assert(!atomicLoad(rx._started));
+    assert(testCount(ErrType.DEVICE_ERROR, "hrf") == 0);
+}
+
+unittest // "useANTPwr"が設定に無ければ、開始前の設定し直しは何もしない（_deviceがnullで、呼べば落ちる）
+{
+    auto h = new HackRF;
+    assert(h.restoreAntennaPower() == hackrf_error.HACKRF_SUCCESS);
 }

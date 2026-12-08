@@ -8,14 +8,32 @@
 * `UHD_RFNoC`の`set_time_unknown_pps_to_zero`を，UHDの`set_time_unknown_pps`と同じ手順（PPSの縁を待つ→全mboardの全timekeeperに書く→1秒待つ→mboard間を比べる）にして，時刻合わせが成功すれば，`wait_set_time_unknown_pps`が戻った時点で装置の時刻が0の少し先になるようにした．`wait_set_time_unknown_pps`は，`MultiUSRP`も含め，タスクの終わりを待つようにした（#42，#30）
 * `syncUSRPLoopTXRX()`が，`devs`の先頭だけでなく全デバイスの時刻合わせを待ってから開始を送るようにした（#42）
 * 停止・送信信号の設定・送信の停止に付けた正しい形の時刻のオプションで，`MultiUSRP`・`UHD_RFNoC`・`BladeRF`・`HackRF`がデバッグビルドの`assert`に当たっていたのを，文書どおり無視するようにした（#41）
+* `HackRF`と`BladeRF`のストリーマーと，コントローラの要素型の食い違い，同じ`HackRF`の二重の参照，`HackRF`の範囲外の値を，装置を開く前に場所つきのエラーで断るようにした
+* `HackRF`の`"useANTPwr"`を，開始の直前に毎回設定し直すようにした（停止のあとの給電の戻りはファームウェアの版による）
+* `HackRF`の送信が，USBのエラーで止まったとき，`DEVICE_ERROR`を記録するようにした．開始に失敗した受信の停止で，`hackrf_stop_rx`を呼ばないようにした
+* `BladeRF`の送信で，開始時刻が過ぎていたときの`TX_TIME_ERROR`が，1回の開始で2件記録されることがあったのを，1件にした
 
 ## 以前と動きが変わる点
 
 * **`HackRF`を開けない（または設定の値を装置が断る）とき，終了コード1で終わる（#44）．** 以前は D の例外とスタックトレースで終わり，`hackrf_open_by_serial failed.`などの文面でした．今は標準エラーに`[EzSDR] Invalid config: devices.<名前>: <呼び出し> failed: <libhackrfのエラー名>`の1行を出して終了コード1で終わります．失敗した呼び出しが設定のキーに対応するとき（`"rate"`，`"bw"`，`"HW_sync"`，`"freq"`，`"useRFAmp"`，`"useANTPwr"`，`"gain"`，`"clkout"`）は`devices.<名前>.<キー>`です．開いたあとに失敗したときは，装置を閉じてから終わります．起動中の`setParam`などは変わりません．
 * **`UHD_RFNoC`の時刻合わせが，PPSの縁を待つようになる（#42）．** `SimpleClient.sync()`は，平均0.5秒（最大1秒）長くかかります．時刻合わせの間（最大約2秒），同じデバイスの周波数・利得の`setParam`・`getParam`は待ちます（送受信は待ちません）．PPSが来ないとき（`"timeref"`が`"external"`でPPSが無い，など）は，約1.1秒後に`DEVICE_EXCEPTION`（`set_time_unknown_pps_to_zero failed: no PPS edge on mboard 0 within 1.1 s ...`）を記録し，装置の時刻は変えません．mboard間の時刻の差が負か10 msを超えたときは，`DEVICE_ERROR`を記録します（時刻は直しません）．
 * **`wait_set_time_unknown_pps`は，登録済みの時刻合わせがすべて終わるまで戻る（#30）．** 戻ったことは，タスクが終わった（失敗を含む）ことを示すだけで，成功は保証しません．`set`を送っていなければすぐ戻ります．PPSが来なかったときは古い時刻のまま戻り，`DEVICE_EXCEPTION`が入ります．以前はロックを取ってすぐ放すだけで，`set`の直後に送ると，合わせる前に戻ることがありました．`setParam`と`getParam`の両方で，`MultiUSRP`と`UHD_RFNoC`が同じです．`syncUSRPLoopTXRX()`も，`devs`の全デバイスの時刻合わせを待つようにしました（以前は先頭のデバイスだけを待ったので，先頭がHackRFなどすぐ戻る装置で後に`UHD_RFNoC`があると，`onTime(0.2)`の開始が遅刻することがありました）．装置を破棄するときも，実行中の時刻合わせの終わりを待ちます．
+* **次の設定は，装置を開く前に断る．** `HackRF`のストリーマーを指すコントローラの要素型が`ComplexInt8`でない（`"type": "CyclicRX"`など．以前は，装置を開いたあとにスタックトレースで落ちました），`BladeRF`のストリーマーを指すコントローラの要素型が`"srvfmt"`（省略は`ComplexFloat32`）と違う，同じ`HackRF`を二か所以上のストリーマーで指す，`HackRF`の`"bufferSize": 0`・`"rate"`が1 Hz未満か2^27以上・`"bw"`が1 Hz未満か2^32以上・`"gain"`が2^32以上・`"serial": ""`．
+* **`HackRF`の`"useANTPwr"`を，開始の直前に毎回設定し直す．** ファームウェアはOFF（停止）で給電を切りうるので，以前は，起動時に一度設定するだけでした．今は，設定に`"useANTPwr"`があるときだけ，開始の直前に毎回設定し直します（失敗したら`hackrf_set_antenna_enable failed`を`DEVICE_ERROR`に記録し，開始しません）．ファームウェアの版で挙動が違いうる．v2026.01.xは，OFFで切っても設定を覚え，次のRX・TXで戻す（`firmware/common/radio.c`）．v2024.02.1は，OFFの応答が停止処理の完了を待たないので，停止の直後に開始すると，設定し直したあとに前の停止処理が給電を切る順序が，ソース上は残る（`firmware/hackrf_usb/usb_api_transceiver.c`）．実機では確かめていません．
+* **`HackRF`の送信が，USBのエラーで止まったとき，`DEVICE_ERROR`を記録する．** libhackrfは転送が1回失敗するとコールバックを止めるので，以前は送信が黙って止まりました．今は，待ち行列が満杯のとき0.1秒に一度`hackrf_is_streaming`で確かめ，止まっていれば開始ごとに1件記録します（`hackrf_is_streaming: the transfer stopped (USB error); ...`）．止まった送信は自動では戻らないので，停止してから開始し直します．
+* **`BladeRF`の`TX_TIME_ERROR`が，1回の開始で2件出ることがなくなる．** 開始時刻が過去と分かって記録したあと，最初の送信でもう一度記録していました．
 
 ## 変更の説明
+
+`HackRF`と`BladeRF`の事前検査（`validateSettingsV3`）に，型の照合，二重の参照，値の範囲を足しました．次の設定は通らなくなります．
+
+```json
+{ "devices": { "H": { "type": "HackRF", "mode": "RX", "serial": "...", "rate": 10e6, "freq": 2.45e9 } },
+  "controllers": { "RX0": { "type": "CyclicRX", "streamers": ["H"] } } }
+```
+
+`"type": "CyclicRX:ComplexInt8"`に直します．エラーには直し方が入ります（`'H' handles ComplexInt8, but this controller handles ComplexFloat32. Write "type": "CyclicRX:ComplexInt8" on the controller.`）．
+
 
 `HackRF`の`setup`の中のlibhackrfの失敗（`hackrf_init`，`hackrf_open_by_serial`，`hackrf_board_id_read`，設定値の書き込み）を，`MultiUSRP`・`UHD_RFNoC`（#31 段階3）と同じ形のエラーにしました．`hackrf_init`は`construct`から`setup`へ移しました（名前の場所を付けるため）．
 

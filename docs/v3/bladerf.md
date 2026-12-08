@@ -33,7 +33,7 @@ libbladeRFは2.6.0（タグ2025.10）を使います．
 
 * **FPGAの画像（`hostedxA4.rbf`）はイメージに入っていません．** 次のどちらかで与えます．FPGAが読み込まれていなければ，起動時に`devices.<名前>: the FPGA is not loaded. ...`で断ります．
   1. ホストに置いた画像をマウントします：`docker run -v /path/to/fpga:/fpga:ro -e BLADERF_SEARCH_DIR=/fpga ...`．`HOME`が空でユーザーが`/etc/passwd`に無いと，ライブラリが画像や設定ファイル（`bladeRF.conf`）を探す途中で落ちる（上流が`getpwuid`のNULLを参照する）ので，`BLADERF_SEARCH_DIR`を使う形だけを案内します．**コンテナを`--user`で動かすときは，空でない`HOME`も与えてください**（例：`-e HOME=/tmp`）．
-  2. 装置のフラッシュに書いておきます（ホストで一度`bladeRF-cli -L hostedxA4.rbf`）．コンテナには何も要りません．
+  2. 装置のフラッシュに書いておきます（ホストで一度`bladeRF-cli -L hostedxA4.rbf`）．画像はコンテナに要りませんが，`bladeRF.conf`の探索は開くたびに走るので，`HOME`が空でユーザーが`/etc/passwd`に無いと，こちらでも落ちることがあります（1と同じ理由）．`--user`で動かすときは，空でない`HOME`を与えてください（例：`-e HOME=/tmp`）．
 * 画像は，装置のファームウェアの版と組になります．ファームウェアv2.5.0以降はFPGA v0.16.0，v2.4.0以前はFPGA v0.15.xです．合わない組は，libbladeRFが開くときに断ります（`devices.<名前>: cannot open bladeRF: ...`）．ファームウェアとFPGAの書き換えはサーバからは行いません（ホストで`bladeRF-cli`を使います）．
 * コンテナにUSBを渡します：`--device /dev/bus/usb`（だめなら`-v /dev/bus/usb:/dev/bus/usb --privileged`）．udevの規則はホスト側の設定です．USB 3.0（SuperSpeed）でつなぎます．USB 2.0では警告を出します．
 * 起動すると，標準出力に素性を1行出します：`[bladerf] BLADE0: serial ..., board bladerf2, FPGA xA4 v0.16.0 (loaded from host), firmware v2.6.0, libbladeRF 2.6.0, USB 3`．

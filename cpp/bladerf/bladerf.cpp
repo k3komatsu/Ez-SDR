@@ -770,6 +770,7 @@ static void beginBurstTransmitImplUnsafe(TxStreamerHandler handler, uint8_t cons
     if(r.late) {
         std::cout << "[bladerf.cpp] Transmit error: the timed start is in the past; started immediately" << std::endl;
         try { ezsdrReportError(ezsdr::TX_TIME_ERROR, s.name.c_str(), "timed start is in the past; started immediately"); } catch(...) {}
+        s.timed = false;        // 最初の送信で同じ記録を重ねない
     }
     s.startTick = s.swTick = r.tick;
     s.startPending = true;

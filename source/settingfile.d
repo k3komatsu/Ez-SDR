@@ -1122,6 +1122,25 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
                 err(d.loc ~ ".srvfmt", format("BladeRF supports 'ComplexFloat32' and 'ComplexInt16', got '%s'.", sf.str));
         }
 
+        // HackRF：libhackrf へ渡すと未定義動作になる値、0 や空で意味を成さない値を起動前に断る（型が違うものは checkObj が出している）
+        if(t == "HackRF") {
+            import std.math : isFinite;
+            if(auto p = "bufferSize" in d.obj)
+                if(isNonNegInt(*p) && numOf(*p) == 0) err(d.loc ~ ".bufferSize", "must be 1 or more, got 0.");
+            if(auto p = "rate" in d.obj)
+                if(isNumber(*p) && !(numOf(*p) >= 1 && isFinite(numOf(*p)) && numOf(*p) < 134217728.0))     // hackrf_set_sample_rate の double→uint32 の変換が未定義になる範囲（1 Hz 未満は 1 << (e + 4) の指数が負になる）
+                    err(d.loc ~ ".rate", format("must be at least 1 and less than 134217728 (2^27) Hz, got %s.", jsonGot(*p)));
+            if(auto p = "bw" in d.obj)
+                if(isNumber(*p) && !(numOf(*p) >= 1 && isFinite(numOf(*p)) && numOf(*p) < 4294967296.0))     // uint に切り捨てて libhackrf へ渡すので、1 以上
+                    err(d.loc ~ ".bw", format("must be at least 1 and less than 4294967296 Hz, got %s.", jsonGot(*p)));
+            if(auto p = "gain" in d.obj)
+                if(isNonNegInt(*p) && numOf(*p) > 4294967295.0)
+                    err(d.loc ~ ".gain", format("must be at most 4294967295, got %s.", jsonGot(*p)));
+            if(auto p = "serial" in d.obj)
+                if(p.type == JSONType.string && p.str.length == 0)
+                    err(d.loc ~ ".serial", "must not be empty. Write the serial number of the HackRF.");
+        }
+
         // USRP_TX_LoopDRAM は書き下す前の形の決まり：全要素を読み，配列の長さが揃わなければ断る（lowerLoopDRAMToRFNoC が書き下す）
         if(t == "USRP_TX_LoopDRAM") {
             auto a = "tx-streamers" in d.obj;
@@ -1153,11 +1172,18 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
             err(loc, format("has %s entries, but a streamer can have at most %s channels (%s).", n, maxStreamerChannels, what));
     }
     bool[string] refChecked;
+    string[string] hackrfUsedBy;    // HackRF を最初に参照した場所（HackRF のストリーマーは装置ごとに一つ）
     string[string] bladeUsedBy;     // BladeRF の <名前>:TX|RX を最初に参照した場所（同じストリーマーは 1 つのコントローラだけが使える）
 
     // 参照先の検査．strはストリーマーの指定の全体
-    // cdir はコントローラが扱う向き（"TX"，"RX"，型が不明なら ""）
-    void checkStreamer(string sloc, string str, string cdir) {
+    // cdir はコントローラが扱う向き（"TX"，"RX"，型が不明なら ""）．celem はコントローラの要素型（"type" の ":" のあと．省くと ComplexFloat32．不明なら ""）
+    void checkStreamer(string sloc, string str, string cdir, string celem) {
+        // 装置の型とコントローラの要素型の照合（装置を開いたあとの enforce で，スタックトレースで落ちる前に断る）
+        void checkElem(string dev, string devfmt, string hint) {
+            if(celem.length && celem != devfmt)
+                err(sloc, format(`'%s' handles %s, but this controller handles %s. Write "type": "%s:%s" on the controller%s.`,
+                    str, devfmt, celem, cdir == "TX" ? "CyclicTX" : "CyclicRX", devfmt, hint));
+        }
         auto parts = str.split(":");
         const dev = parts.length ? parts[0] : "";
         if(dev.length == 0) {
@@ -1210,6 +1236,13 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
                 err(sloc, format(`'%s' is %s streamer, but %s has no "%s-freq".`, str, aN(rest[0]), devByName[dev].loc, rest[0].toLower));
                 return;
             }
+            {
+                // 装置の型は "srvfmt"（省くと ComplexFloat32．不正な値と型の違いは，装置の側で出している）
+                auto sf = "srvfmt" in devByName[dev].obj;
+                const devfmt = sf is null ? "ComplexFloat32" : (sf.type == JSONType.string ? sf.str : "");
+                if(devfmt == "ComplexFloat32" || devfmt == "ComplexInt16")
+                    checkElem(dev, devfmt, format(` (or change "srvfmt" of %s)`, devByName[dev].loc));
+            }
             // 同じ向きのストリーマーを二つ以上が参照すると，一方の停止が他方の受信状態を止め，作業バッファーも競合する
             const used = dev ~ ":" ~ rest[0];
             if(auto prev = used in bladeUsedBy) {
@@ -1223,6 +1256,13 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
             auto hm = "mode" in devByName[dev].obj;
             if(cdir.length && hm !is null && hm.type == JSONType.string && (hm.str == "TX" || hm.str == "RX") && hm.str != cdir)
                 err(sloc, format(`'%s' is %s streamer (%s.mode is "%s"), but this controller is %s and needs %s streamer.`, str, aN(hm.str), devByName[dev].loc, hm.str, cdir == "TX" ? "CyclicTX" : "CyclicRX", aN(cdir)));
+            // HackRF のサンプルは常に ComplexInt8
+            checkElem(dev, "ComplexInt8", "");
+            // 一つの装置は一つのストリーマー．二つ以上が参照すると，一方の停止が他方の転送を止める
+            if(auto prev = dev in hackrfUsedBy)
+                err(sloc, format("'%s' is already used by %s; a HackRF has one streamer and can be used by only one controller.", str, *prev));
+            else
+                hackrfUsedBy[dev] = sloc;
             return;
         }
 
@@ -1275,11 +1315,12 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
     bool ctrlsUnreadable;
     foreach(c; list("controllers", `Add "controllers": { "<name>": { "type": "CyclicTX", "streamers": ["<device>:TX:0"] } }.`, brokenCtrls, ctrlsUnreadable)) {
         string t;
-        string cdir;
+        string cdir, celem;
         if(typeOk(c, "controller", controllerTypes, quoted(controllerTypes) ~ ", each optionally followed by ':ComplexFloat32', ':ComplexFloat64', ':ComplexInt16' or ':ComplexInt8'", t)) {
             auto tp = t.findSplit(":");
             if(controllerTypes.canFind(tp[0])) {
                 cdir = tp[0] == "CyclicTX" ? "TX" : "RX";
+                celem = tp[1].length ? (controllerElemTypes.canFind(tp[2]) ? tp[2] : "") : "ComplexFloat32";
                 auto o = c.obj.dup;
                 // CyclicTX は alignSize を読まない（Q5：黙って無視せず断る）
                 if(cdir == "TX" && "alignSize" in o) {
@@ -1306,7 +1347,7 @@ string[] validateSettingsV3(JSONValue[string] settings, out string[] warnings)
             foreach(i, e; s.array) {
                 const sloc = format("%s.streamers[%s]", c.loc, i);
                 if(e.type != JSONType.string) err(sloc, "must be a string, got " ~ jsonGot(e) ~ ".");
-                else checkStreamer(sloc, e.str, cdir);
+                else checkStreamer(sloc, e.str, cdir, celem);
             }
         }
     }
@@ -1722,7 +1763,7 @@ unittest
     assert(hasErr(errorsOf3(cfg3(loop, lc("D:2"))), "'D:2' refers to tx-streamers[2], but devices.D.tx-streamers has 2 entries (valid index: 0 to 1)."));
 
     // HackRF は名前のあとを読まない
-    assert(errorsOf3(cfg3(`{ "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ ` } }`, lc("H:whatever"))).length == 0);
+    assert(errorsOf3(cfg3(`{ "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ ` } }`, lc("H:whatever").replace("CyclicTX", "CyclicTX:ComplexInt8"))).length == 0);
 
     // 配列の形の場所
     assert(hasErr(errorsOf3(cfg3(`[{ "name": "D", "type": "USRP_TX_LoopDRAM", "tx-streamers": [] }]`, `[{ "name": "C", "type": "CyclicTX", "streamers": ["D:0"] }]`)),
@@ -1733,7 +1774,7 @@ unittest
 {
     // 不備はすべて集める．型の誤りのデバイスを指す参照では，行を増やさない
     auto e = errorsOf3(cfg3(`{ "A": { "type": "Nope" }, "B": { "type": "HackRF", ` ~ hackrf ~ ` } }`,
-        `{ "C": { "type": "CyclicRX", "streamers": ["A:TX:0", "B", "Z"] } }`, `"port": "x"`));
+        `{ "C": { "type": "CyclicRX:ComplexInt8", "streamers": ["A:TX:0", "B", "Z"] } }`, `"port": "x"`));
     assert(e.length == 3, e.to!string);
     assert(hasErr(e, "port: "));
     assert(hasErr(e, "devices.A.type: unknown device type 'Nope'."));
@@ -1863,8 +1904,8 @@ version(unittest)
             TblCase("LoopDRAM.streamer", `{ "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [ELEM] } }`, noCtrl, `{ "tx_args": [""] }`, "devices.D.tx-streamers[0]"),
             TblCase("HackRF", `{ "H": ELEM }`, noCtrl, `{ "type": "HackRF", "mode": "RX", ` ~ hackrfBase ~ ` }`, "devices.H"),
             TblCase("BladeRF", `{ "B": ELEM }`, noCtrl, `{ "type": "BladeRF", "rate": 10e6, "rx-freq": 2.45e9, "rx-gain": 30 }`, "devices.B"),
-            TblCase("CyclicTX", hackrfTX, `{ "C": ELEM }`, `{ "type": "CyclicTX", "streamers": ["H"] }`, "controllers.C"),
-            TblCase("CyclicRX", hackrfRX, `{ "C": ELEM }`, `{ "type": "CyclicRX", "streamers": ["H"] }`, "controllers.C"),
+            TblCase("CyclicTX", hackrfTX, `{ "C": ELEM }`, `{ "type": "CyclicTX:ComplexInt8", "streamers": ["H"] }`, "controllers.C"),
+            TblCase("CyclicRX", hackrfRX, `{ "C": ELEM }`, `{ "type": "CyclicRX:ComplexInt8", "streamers": ["H"] }`, "controllers.C"),
         ];
     }
 
@@ -1953,7 +1994,7 @@ unittest
     e = errorsOf3(cfg3(`{ "R": { "type": "UHD_RFNoC", "tx-streamers": [{ "type": "Replay" }, { "type": "replay" }, {}] } }`, `{}`));
     assert(e.length == 1 && hasErr(e, `devices.R.tx-streamers[0].type: unknown streamer type 'Replay'. Did you mean 'replay'? Use one of 'default', 'replay'.`), e.to!string);
     // alignSize は非負の整数．0 は今までどおり許す（4096 になる）
-    string rx(string extra) { return cfg3(hackrfRX, `{ "C": { "type": "CyclicRX", "streamers": ["H"], ` ~ extra ~ ` } }`); }
+    string rx(string extra) { return cfg3(hackrfRX, `{ "C": { "type": "CyclicRX:ComplexInt8", "streamers": ["H"], ` ~ extra ~ ` } }`); }
     assert(errorsOf3(rx(`"alignSize": 0`)).length == 0 && errorsOf3(rx(`"alignSize": 8192`)).length == 0);
     assert(hasErr(errorsOf3(rx(`"alignSize": -1`)), `controllers.C.alignSize: must be a non-negative integer, got integer -1.`));
     assert(hasErr(errorsOf3(rx(`"alignSize": 4096.0`)), `controllers.C.alignSize: must be a non-negative integer, got number 4096`));
@@ -1977,9 +2018,9 @@ unittest
     foreach(m; ["TX", "RX", "TRX"])
         assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "` ~ m ~ `", "tx-channels": [], "rx-channels": [] } }`, `{}`)).length == 0);
 
-    auto e = errorsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX", "streamers": ["H"], "alignSize": 4096 } }`));
+    auto e = errorsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX:ComplexInt8", "streamers": ["H"], "alignSize": 4096 } }`));
     assert(e.length == 1 && hasErr(e, "controllers.C.alignSize: is only used by CyclicRX"), e.to!string);
-    assert(warningsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX", "streamers": ["H"], "alignSize": 4096 } }`)).length == 0);
+    assert(warningsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX:ComplexInt8", "streamers": ["H"], "alignSize": 4096 } }`)).length == 0);
 
     e = errorsOf3(cfg3(hackrfTX, `{ "C": { "type": "CyclicTX", "streamers": [] } }`));
     assert(e.length == 1 && hasErr(e, `controllers.C.streamers: must not be empty.`), e.to!string);
@@ -2004,11 +2045,11 @@ unittest
     assert(warningsOf3(s).length == 0, warningsOf3(s).to!string);
 
     // syncmode は特別扱いしない
-    auto w = warningsOf3(cfg3(hackrfTX, `{ "TX0": { "type": "CyclicTX", "streamers": ["H"], "syncmode": "x" } }`));
+    auto w = warningsOf3(cfg3(hackrfTX, `{ "TX0": { "type": "CyclicTX:ComplexInt8", "streamers": ["H"], "syncmode": "x" } }`));
     assert(w.length == 1 && w[0].startsWith("[EzSDR] WARNING: controllers.TX0: unknown key 'syncmode' is ignored. Known keys: "), w.to!string);
 
     // 近いキーがあれば Did you mean
-    w = warningsOf3(cfg3(hackrfRX, `{ "RX0": { "type": "CyclicRX", "streamers": ["H"], "alignsize": 4096 } }`));
+    w = warningsOf3(cfg3(hackrfRX, `{ "RX0": { "type": "CyclicRX:ComplexInt8", "streamers": ["H"], "alignsize": 4096 } }`));
     assert(w == ["[EzSDR] WARNING: controllers.RX0: unknown key 'alignsize' is ignored. Did you mean 'alignSize'?"], w.to!string);
     w = warningsOf3(cfg3(`{ "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ `, "foo": 1 } }`, `{}`));
     assert(w.length == 1 && w[0].startsWith("[EzSDR] WARNING: devices.H: unknown key 'foo' is ignored. Known keys: 'type', 'name', 'mode', 'serial'"), w.to!string);
@@ -2028,7 +2069,7 @@ unittest
     // コントローラの型と，ストリーマーの向き
     auto e = errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicRX", "streamers": ["U:TX:0"] } }`));
     assert(e.length == 1 && hasErr(e, `controllers.C.streamers[0]: 'U:TX:0' is a TX streamer, but this controller is CyclicRX and needs an RX streamer.`), e.to!string);
-    e = errorsOf3(cfg3(hackrfRX, `{ "C": { "type": "CyclicTX", "streamers": ["H"] } }`));
+    e = errorsOf3(cfg3(hackrfRX, `{ "C": { "type": "CyclicTX:ComplexInt8", "streamers": ["H"] } }`));
     assert(e.length == 1 && hasErr(e, `'H' is an RX streamer (devices.H.mode is "RX"), but this controller is CyclicTX`), e.to!string);
     // 装置の mode と，ストリーマーの向き
     // 装置の mode と逆向きのストリーマーは断る（Q5 の 5 件目）．TRX はどちらも受ける
@@ -2129,7 +2170,7 @@ unittest
     assert(errorsOf3(cfg3(`{ "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [], "tx-subdev": 5 } }`, `{}`)).length == 1);
 
     // "__" のキーは，連想配列の形の devices・controllers の直下でも読み飛ばす
-    auto c = cfg3(`{ "__comment": "x", "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ ` } }`, `{ "__c": 1, "C": { "type": "CyclicTX", "streamers": ["H"] } }`);
+    auto c = cfg3(`{ "__comment": "x", "H": { "type": "HackRF", "mode": "TX", ` ~ hackrfBase ~ ` } }`, `{ "__c": 1, "C": { "type": "CyclicTX:ComplexInt8", "streamers": ["H"] } }`);
     assert(errorsOf3(c).length == 0 && warningsOf3(c).length == 0);
     auto devs = getListOrAAFromJSON(J(c)["devices"]);
     assert(devs.length == 1 && devs[0]["name"].str == "H");
@@ -2208,7 +2249,7 @@ unittest
     r = lower(`{ "version": 3, "devices": { "D": { "type": "USRP_TX_LoopDRAM", "tx-streamers": [{ "tx_args": [""] }, { "tx_args": [""] }] },
         "U": { "type": "MultiUSRP", "mode": "TX", "tx-channels": [{ "for-channels": [0], "rate": 1e6, "freq": 1e9 }], "tx-streamers": [{ "channels": [0] }] },
         "H": { "type": "HackRF", "mode": "TX", "serial": "x", "rate": 1e6, "freq": 1e9 } },
-        "controllers": { "A": { "type": "CyclicTX", "streamers": ["D:0", "D:1", "D:0:x", "D:01", "U:TX:0", "H"] } } }`, names, warn);
+        "controllers": { "A": { "type": "CyclicTX:ComplexInt8", "streamers": ["D:0", "D:1", "D:0:x", "D:01", "U:TX:0", "H"] } } }`, names, warn);
     assert(r["controllers"]["A"]["streamers"].array.map!(x => x.str).array == ["D:TX:0", "D:TX:1", "D:TX:0", "D:TX:1", "U:TX:0", "H"]);
     assert(r["devices"]["U"]["type"].str == "MultiUSRP" && r["devices"]["H"]["type"].str == "HackRF");
 
@@ -2220,7 +2261,7 @@ unittest
 
     // 7. LoopDRAM が無い設定は変えない
     const plain = `{ "version": 3, "devices": { "H": { "type": "HackRF", "mode": "TX", "serial": "x", "rate": 1e6, "freq": 1e9 } },
-        "controllers": { "C": { "type": "CyclicTX", "streamers": ["H"] } } }`;
+        "controllers": { "C": { "type": "CyclicTX:ComplexInt8", "streamers": ["H"] } } }`;
     auto p = J(plain);
     assert(lowerLoopDRAMToRFNoC(p, warn).length == 0 && warn.length == 0 && same(p, plain));
 
@@ -2318,4 +2359,58 @@ unittest
     assert(errorsOf3(cfg3(`{ "B": { ` ~ trx ~ ` }, "D": { ` ~ trx ~ ` } }`, twoTx(`"D:TX:0"`))).length == 0);
     // 別の装置の RX は通る（A は B，C は D）
     assert(errorsOf3(cfg3(`{ "B": { ` ~ rxOnly ~ ` }, "D": { ` ~ rxOnly ~ ` } }`, two(`"D:RX:0"`))).length == 0);
+}
+
+// 装置の型とコントローラの要素型の照合（HackRF は ComplexInt8，BladeRF は srvfmt）、HackRF の二重参照、HackRF の値の検査
+unittest
+{
+    enum hrx = `"type": "HackRF", "mode": "RX", "serial": "x", "rate": 10e6, "freq": 2.45e9`;
+    string one(string body_) { return `{ "H": { ` ~ body_ ~ ` } }`; }
+    string ctrl(string ty, string st) { return `{ "C": { "type": "` ~ ty ~ `", "streamers": ["` ~ st ~ `"] } }`; }
+
+    // HackRF：ComplexInt8 のコントローラだけ通る。直し方を添えて断る
+    assert(errorsOf3(cfg3(one(hrx), ctrl("CyclicRX:ComplexInt8", "H:RX:0"))).length == 0);
+    auto e = errorsOf3(cfg3(one(hrx), ctrl("CyclicRX", "H")));
+    assert(e.length == 1 && hasErr(e, `controllers.C.streamers[0]: 'H' handles ComplexInt8, but this controller handles ComplexFloat32. Write "type": "CyclicRX:ComplexInt8" on the controller.`), e.to!string);
+    assert(hasErr(errorsOf3(cfg3(one(hrx), ctrl("CyclicRX:ComplexInt16", "H"))), `handles ComplexInt8, but this controller handles ComplexInt16.`));
+    assert(hasErr(errorsOf3(cfg3(one(hrx.replace(`"RX"`, `"TX"`)), ctrl("CyclicTX", "H"))), `Write "type": "CyclicTX:ComplexInt8"`));
+    assert(errorsOf3(cfg3(one(hrx.replace(`"RX"`, `"TX"`)), ctrl("CyclicTX:ComplexInt8", "H"))).length == 0);
+
+    // BladeRF：srvfmt（省くと ComplexFloat32）に合わせる
+    enum brx = `"type": "BladeRF", "rate": 10e6, "rx-freq": 2.45e9, "rx-gain": 30`;
+    assert(errorsOf3(cfg3(one(brx), ctrl("CyclicRX:ComplexFloat32", "H:RX:0"))).length == 0);
+    assert(errorsOf3(cfg3(one(brx ~ `, "srvfmt": "ComplexInt16"`), ctrl("CyclicRX:ComplexInt16", "H:RX:0"))).length == 0);
+    e = errorsOf3(cfg3(one(brx), ctrl("CyclicRX:ComplexInt16", "H:RX:0")));
+    assert(e.length == 1 && hasErr(e, `'H:RX:0' handles ComplexFloat32, but this controller handles ComplexInt16. Write "type": "CyclicRX:ComplexFloat32" on the controller (or change "srvfmt" of devices.H).`), e.to!string);
+    assert(hasErr(errorsOf3(cfg3(one(brx ~ `, "srvfmt": "ComplexInt16"`), ctrl("CyclicRX", "H:RX:0"))), `handles ComplexInt16, but this controller handles ComplexFloat32.`));
+    // MultiUSRP は照合しない
+    assert(errorsOf3(cfg3(okDev, `{ "C": { "type": "CyclicTX:ComplexInt16", "streamers": ["U:TX:0"] } }`)).length == 0);
+
+    // HackRF を二つのコントローラ、または同じコントローラの二か所が参照する設定は断る
+    string two(string st2) {
+        return `{ "A": { "type": "CyclicRX:ComplexInt8", "streamers": ["H"] }, "C": { "type": "CyclicRX:ComplexInt8", "streamers": [` ~ st2 ~ `] } }`;
+    }
+    e = errorsOf3(cfg3(one(hrx), two(`"H"`)));
+    assert(e.length == 1 && hasErr(e, `controllers.C.streamers[0]: 'H' is already used by controllers.A.streamers[0]; a HackRF has one streamer and can be used by only one controller.`), e.to!string);
+    e = errorsOf3(cfg3(one(hrx), `{ "A": { "type": "CyclicRX:ComplexInt8", "streamers": ["H", "H"] } }`));
+    assert(e.length == 1 && hasErr(e, `controllers.A.streamers[1]: 'H' is already used by controllers.A.streamers[0]`), e.to!string);
+    // 別の HackRF は通る
+    assert(errorsOf3(cfg3(`{ "H": { ` ~ hrx ~ ` }, "G": { ` ~ hrx ~ ` } }`, two(`"G"`))).length == 0);
+
+    // 値の検査
+    string dev(string extra) { return `{ "H": { ` ~ hrx ~ `, ` ~ extra ~ ` } }`; }
+    string devRate(string rate) { return `{ "H": { "type": "HackRF", "mode": "RX", "serial": "x", "rate": ` ~ rate ~ `, "freq": 2.45e9 } }`; }
+    assert(errorsOf3(cfg3(dev(`"bufferSize": 1, "bw": 1.75e6, "gain": 16`), `{}`)).length == 0);
+    assert(errorsOf3(cfg3(devRate("134217727"), `{}`)).length == 0);
+    assert(errorsOf3(cfg3(dev(`"gain": 4294967295`), `{}`)).length == 0);
+    assert(hasErr(errorsOf3(cfg3(dev(`"bufferSize": 0`), `{}`)), `devices.H.bufferSize: must be 1 or more, got 0.`));
+    foreach(bad; ["0", "0.5", "-1", "134217728", "1e30"])
+        assert(hasErr(errorsOf3(cfg3(devRate(bad), `{}`)), `devices.H.rate: must be at least 1 and less than 134217728 (2^27) Hz`), bad);
+    foreach(bad; ["0", "0.5", "-1e6", "4294967296", "1e30"])
+        assert(hasErr(errorsOf3(cfg3(dev(`"bw": ` ~ bad), `{}`)), `devices.H.bw: must be at least 1 and less than 4294967296 Hz`), bad);
+    assert(hasErr(errorsOf3(cfg3(dev(`"gain": 4294967296`), `{}`)), `devices.H.gain: must be at most 4294967295`));
+    assert(hasErr(errorsOf3(cfg3(`{ "H": { "type": "HackRF", "mode": "RX", "serial": "", "rate": 10e6, "freq": 2.45e9 } }`, `{}`)), `devices.H.serial: must not be empty.`));
+    // 型の誤りは、値の検査を足さない（表の検査の 1 件だけ）
+    e = errorsOf3(cfg3(dev(`"bufferSize": "1"`), `{}`));
+    assert(e.length == 1 && hasErr(e, `devices.H.bufferSize: must be a non-negative integer`), e.to!string);
 }
