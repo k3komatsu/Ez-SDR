@@ -80,13 +80,15 @@ class HackRF : IDevice
     this(){}
 
 
-    void construct()
+    // hackrf_initはsetupで呼ぶ（失敗に装置の名前の場所を付けるため）
+    void construct(){}
+
+
+    // appの終了の後片付けで呼ばれる（ストリーマーのスレッドが止まったあと。keepDevicesの装置は呼ばれない）。後の装置のsetupが失敗したときも呼ばれる
+    void destruct()
     {
-        initHackRF();
+        if(_device !is null) { hackrf_close(_device); _device = null; }
     }
-
-
-    void destruct(){}
 
 
     string nameImpl() shared @nogc const { return _name; }
@@ -99,14 +101,28 @@ class HackRF : IDevice
 
         writefln("HackRF device setup: %s", _name);
 
+        // setupの中のlibhackrfの失敗は、場所つきのConfigErrorにする（#44。keyが空なら devices.<名前>）
+        const loc = "devices." ~ name;
+        void check(int ret, string call, string key = "")
+        {
+            if(ret == hackrf_error.HACKRF_SUCCESS) return;
+            throw setupFailure(key.length ? loc ~ "." ~ key : loc,
+                format("%s failed: %s", call, hackrf_error_name(cast(hackrf_error) ret).fromStringz()));
+        }
+        // 失敗したHackRFはappの後片付けの対象にならない（devsに入る前）ので、ここで閉じる
+        void closeOnFailure() { destruct(); }
+        try initHackRF();
+        catch(Exception e) throw setupFailure(loc, "hackrf_init failed: " ~ e.msg.splitLines()[$ - 1].strip().chompPrefix("HackRF error name: "));
+
         // デバイスのオープン
         writefln("Try to open HackRF device by serial: %s ...", configJSON["serial"].get!string);
-        hackrf_open_by_serial(configJSON["serial"].get!string.toStringz(), &_device)
-            .enforceHackRFError("hackrf_open_by_serial failed.");
+        check(hackrf_open_by_serial(configJSON["serial"].get!string.toStringz(), &_device),
+              format("hackrf_open_by_serial (serial %s)", configJSON["serial"].get!string));
+        scope(failure) closeOnFailure();
         writefln("HackRF device %s is opened as %s mode...", configJSON["serial"].get!string, _mode == HackRFMode.TX ? "TX" : "RX");
 
         // 装置の種類（HackRF One・Proは同じVID/PIDなので、開いたあとにboard idで見分ける）
-        hackrf_board_id_read(_device, &_boardId).enforceHackRFError("hackrf_board_id_read failed.");
+        check(hackrf_board_id_read(_device, &_boardId), "hackrf_board_id_read");
         const boardName = hackrf_board_id_name(cast(hackrf_board_id) _boardId).fromStringz().idup;
         char[256] ver = 0;
         const verRet = hackrf_version_string_read(_device, ver.ptr, 255);
@@ -128,14 +144,12 @@ class HackRF : IDevice
             writeln(w);
 
         // デバイスのサンプリングレートの設定
-        hackrf_set_sample_rate(_device, configJSON["rate"].get!double)
-            .enforceHackRFError("hackrf_set_sample_rate failed.");
+        check(hackrf_set_sample_rate(_device, configJSON["rate"].get!double), "hackrf_set_sample_rate", "rate");
         writefln("\tsample rate set: %s", configJSON["rate"].get!double);
 
         // baseband_filter_bandwidthの設定
         if(auto p = "bw" in configJSON) {
-            hackrf_set_baseband_filter_bandwidth(_device, cast(uint) p.get!double)
-                .enforceHackRFError("hackrf_set_baseband_filter_bandwidth failed.");
+            check(hackrf_set_baseband_filter_bandwidth(_device, cast(uint) p.get!double), "hackrf_set_baseband_filter_bandwidth", "bw");
             if(_boardId == BOARD_ID_PRALINE)
                 writefln("\tbaseband filter bandwidth requested: %s (ignored on HackRF Pro)", p.get!double);
             else
@@ -144,39 +158,33 @@ class HackRF : IDevice
 
         // ハードウェア同期モードの設定
         if(auto p = "HW_sync" in configJSON) {
-            hackrf_set_hw_sync_mode(_device, p.get!bool ? 1 : 0)
-                .enforceHackRFError("hackrf_set_hw_sync_mode failed.");
+            check(hackrf_set_hw_sync_mode(_device, p.get!bool ? 1 : 0), "hackrf_set_hw_sync_mode", "HW_sync");
             writefln("\thardware sync mode set: %s", p.get!bool);
         }
 
         // 周波数の設定
-        hackrf_set_freq(_device, cast(ulong) configJSON["freq"].get!double)
-            .enforceHackRFError("hackrf_set_freq failed.");
+        check(hackrf_set_freq(_device, cast(ulong) configJSON["freq"].get!double), "hackrf_set_freq", "freq");
         writefln("\tfrequency set: %s", cast(ulong) configJSON["freq"].get!double);
         atomicStore(_freq, cast(ulong) configJSON["freq"].get!double);
 
         // RF段のアンプを使うかどうかの設定(bool)
         if(auto p = "useRFAmp" in configJSON) {
-            hackrf_set_amp_enable(_device, p.get!bool)
-                .enforceHackRFError("hackrf_set_amp_enable failed.");
+            check(hackrf_set_amp_enable(_device, p.get!bool), "hackrf_set_amp_enable", "useRFAmp");
             writefln("\tRF amplifier set: %s", p.get!bool);
         }
 
         if(auto p = "useANTPwr" in configJSON) {
-            hackrf_set_antenna_enable(_device, p.get!bool)
-                .enforceHackRFError("hackrf_set_antenna_enable failed.");
+            check(hackrf_set_antenna_enable(_device, p.get!bool), "hackrf_set_antenna_enable", "useANTPwr");
             writefln("\tantenna power set: %s", p.get!bool);
         }
 
         if(auto p = "gain" in configJSON) {
             if(_mode == HackRFMode.TX) {
-                hackrf_set_txvga_gain(_device, p.get!uint)
-                    .enforceHackRFError("hackrf_set_txvga_gain failed.");
+                check(hackrf_set_txvga_gain(_device, p.get!uint), "hackrf_set_txvga_gain", "gain");
                 writefln("\tTX VGA gain set: %s", p.get!uint);
                 atomicStore(_gain, cast(long) p.get!uint);
             } else {
-                hackrf_set_lna_gain(_device, p.get!uint)
-                    .enforceHackRFError("hackrf_set_lna_gain failed.");
+                check(hackrf_set_lna_gain(_device, p.get!uint), "hackrf_set_lna_gain", "gain");
                 writefln("\tRX LNA gain set: %s", p.get!uint);
                 atomicStore(_gain, cast(long) (p.get!uint & ~7u));   // libhackrfと同じく8の倍数に切り下げる
             }
@@ -184,8 +192,7 @@ class HackRF : IDevice
 
         // clkoutの設定
         if(auto p = "clkout" in configJSON) {
-            hackrf_set_clkout_enable(_device, p.get!bool ? 1 : 0)
-                .enforceHackRFError("hackrf_set_clkout_enable failed.");
+            check(hackrf_set_clkout_enable(_device, p.get!bool ? 1 : 0), "hackrf_set_clkout_enable", "clkout");
             writefln("\tclkout set: %s", p.get!bool);
         }
 
@@ -867,6 +874,22 @@ unittest // TX: onTime相当の引数でも開始しない（待ち行列が満�
     size_t[1] n;
     tx.burstTransmit(chs[], null, n[]);   // 1000 < 1024: hackrf_start_txへ進めば_devがnullで落ちる
     assert(n[0] == 1000);
+}
+
+unittest // 装置を開けないとき、setupは場所つきのConfigErrorを投げる（#44）。hackrf_initとhackrf_open_by_serialのどちらで失敗しても通る
+{
+    import settingfile : ConfigError;
+    auto dev = new HackRF;
+    JSONValue[string] cfg = ["mode": JSONValue("RX"), "serial": JSONValue("ffffffffffffffffffffffffffffffff"),
+                             "rate": JSONValue(10e6), "freq": JSONValue(2.4e9)];
+    bool thrown;
+    try dev.setup("H", cfg);
+    catch(ConfigError e) {
+        thrown = true;
+        assert(e.msg.startsWith("devices.H: hackrf_"), e.msg);
+    }
+    assert(thrown);
+    assert(dev._device is null);
 }
 
 unittest // "mode"は"TX"か"RX"だけ
