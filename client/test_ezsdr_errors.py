@@ -445,6 +445,25 @@ def test_syncUSRPLoopTXRX_checks_after_all_starts():
         srv.close()
 
 
+def test_syncUSRPLoopTXRX_waits_every_device():
+    # 時刻合わせの終わりはデバイスごとに違う（#42）ので，先頭だけでなく全部を待ってから開始する
+    srv = FakeServer(new=True, raw_reply=lambda tag, body: struct.pack("<Q", 0) if tag in ("USRP0", "HACKRF0") and body[0] == 1 else None)   # 両デバイスの getParam に応答
+    try:
+        c = client(srv)
+        tx = ezsdr.CyclicTransmitter(c, "TX0")
+        with c:
+            m = len(srv.log)
+            ezsdr.syncUSRPLoopTXRX(c, ["HACKRF0", "USRP0"], [tx], [], sleepTime=0.05)
+            srv.wait_for(lambda: ("c", 0x11) in _labels(srv.log[m:]))
+            ev = _labels(srv.log[m:])
+            i1 = ev.index(("get", "HACKRF0", "wait_set_time_unknown_pps"))
+            i2 = ev.index(("get", "USRP0", "wait_set_time_unknown_pps"))
+            i3 = ev.index(("c", 0x11))
+            assert i1 < i3 and i2 < i3, ev
+    finally:
+        srv.close()
+
+
 def test_syncUSRPLoopTXRX_other_client_does_not_hang():
     # 同じサーバを指す別のクライアントの送信機を渡しても，接続が重ならず最後まで進む
     srv = FakeServer(new=True, raw_reply=_sync_reply)
@@ -542,7 +561,7 @@ def _labels(log):
             key = body[9:9 + kl].decode()
             vl = struct.unpack_from("<Q", body, 9 + kl)[0]
             out.append(("set", key, body[17 + kl:17 + kl + vl].decode()))
-        elif tag == "USRP0" and body[0] == 1:          # getParam
+        elif tag in ("USRP0", "HACKRF0") and body[0] == 1:   # getParam
             out.append(("get", tag, body[9:].decode()))
         else:
             try:

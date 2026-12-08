@@ -523,7 +523,8 @@ def syncUSRPLoopTXRX(client, devs, txlist, rxlist, loopStartTime=0.2, sleepTime=
             client.setParamToDevice(e, "set_time_unknown_pps_to_zero", "[]")
 
         time.sleep(sleepTime)
-        client.getParamFromDevice(devs[0], "wait_set_time_unknown_pps")
+        for e in devs:      # 時刻合わせはデバイスごとに終わりが違う（UHD_RFNoC は最大約 2 秒）ので，全部を待つ
+            client.getParamFromDevice(e, "wait_set_time_unknown_pps")
 
         for e in txlist:
             e.startTransmitLoop(onTime(loopStartTime))
