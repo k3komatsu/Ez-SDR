@@ -1,5 +1,9 @@
 #include <cstdio>
+#include <atomic>
+#include <thread>
+#include <chrono>
 #include "errlog.hpp"
+#include "asynctaskpool.hpp"
 #include "uhd_usrp/param_value.hpp"
 #include "uhd_usrp/multiusrp.cpp"
 #include "uhd_usrp/uhd_rfnoc.cpp"
@@ -9,6 +13,20 @@
 extern "C" char const* ezsdrLastSetupError() noexcept
 {
     return ezsdr::setupErrorStorage().c_str();
+}
+
+// D の unittest が AsyncTaskPool::waitAll（asynctaskpool.hpp）を確かめるための入口．UHD には触れない．
+// 50 ms 寝てから旗を立てるタスクを登録し，waitAll の直後に旗が立っていて，監視リストが空なら 1
+extern "C" int ezsdrTestAsyncTaskPoolWaitAll() noexcept
+{
+    try {
+        AsyncTaskPool pool;
+        std::atomic<bool> flag{false};
+        pool.enqueue([&flag](){ std::this_thread::sleep_for(std::chrono::milliseconds(50)); flag = true; });
+        pool.waitAll();
+        return (flag && pool.size() == 0) ? 1 : 0;
+    }
+    catch(...) { return 0; }
 }
 
 // D の unittest が setParam の値の読み取り（param_value.hpp）を確かめるための入口．UHD には触れない．

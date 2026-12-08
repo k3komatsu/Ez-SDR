@@ -524,6 +524,8 @@ RxStreamerHandler getRxStreamer(char const* name, DeviceHandler handler, uint in
 void destroyDevice(DeviceHandler& handler)
 {
     Device* dev = handler.dev;
+    // 時刻合わせのタスクがロックを持ったまま dev を壊さないように待つ
+    dev->asyncTaskPool.waitAll();
     delete dev;
     handler.dev = nullptr;
 }
@@ -614,8 +616,8 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
     else if(key == "wait_set_time_unknown_pps") {
         ezsdr::requireJson(key, jsonstr);
         std::cout << "[multiusrp.cpp] wait_set_time_unknown_pps" << std::endl;
-        std::shared_lock<std::shared_mutex> lock(dev->timemtx);
-        dev->asyncTaskPool.removeDone();
+        // タスクは timemtx を排他で取るので，ロックを持たずに待つ
+        dev->asyncTaskPool.waitAll();
         std::cout << "[multiusrp.cpp] end wait_set_time_unknown_pps" << std::endl;
     }
     else {
@@ -663,8 +665,8 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
 
         if(key == "wait_set_time_unknown_pps") {
             std::cout << "[multiusrp.cpp] wait_set_time_unknown_pps" << std::endl;
-            std::shared_lock<std::shared_mutex> lock(dev->timemtx);
-            dev->asyncTaskPool.removeDone();
+            // タスクは timemtx を排他で取るので，ロックを持たずに待つ
+            dev->asyncTaskPool.waitAll();
             std::cout << "[multiusrp.cpp] end wait_set_time_unknown_pps" << std::endl;
         }
         else if(key != "set_time_unknown_pps_to_zero") {

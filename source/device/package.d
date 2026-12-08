@@ -19,6 +19,10 @@ extern(C) int ezsdrParseParamValue(const(char)* key, const(char)* json, ulong js
                                    double* value, ulong* ntargets, char* err, ulong errCap) nothrow @nogc;
 
 
+/// AsyncTaskPool::waitAll（cpp/asynctaskpool.hpp）の自己試験．D の unittest が呼ぶ．UHD には触れない．成功なら 1
+extern(C) int ezsdrTestAsyncTaskPoolWaitAll() nothrow @nogc;
+
+
 /// 場所と理由から，設定の不備のエラーを作る（"[EzSDR] Invalid config: " は app.d の main が付ける）
 auto setupFailure(const(char)[] loc, const(char)[] reason)
 {
@@ -445,4 +449,11 @@ unittest
     assert(parse("tx-freq", `{"value": 1, "for-channels": ["0"]}`, "for-channels", v, n) == p ~ ch);
     assert(parse("tx-freq", `{"value": 1, "for": "0/Radio#0:0"}`, "for", v, n) == p ~ "'for' must be a non-empty array of strings");
     assert(parse("tx-freq", `{"value": 1, "for": [0]}`, "for", v, n) == p ~ "'for' must be a non-empty array of strings");
+}
+
+
+// 時刻合わせのタスクの待ち（C++）。UHD は使わない
+unittest
+{
+    assert(ezsdrTestAsyncTaskPoolWaitAll() == 1);
 }

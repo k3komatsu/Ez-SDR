@@ -1515,6 +1515,9 @@ void destroyDevice(DeviceHandler& handler)
 {
     Device* dev = handler.dev;
 
+    // 時刻合わせのタスクがロックを持ったまま dev を壊さないように待つ
+    dev->asyncTaskPool.waitAll();
+
     for(auto& streamer: dev->tx_streamer_objects) {
         // TxReplayStreamerだったらstopTransmitを呼ぶ
         auto tx_replay_streamer = dynamic_cast<TxReplayStreamer*>(streamer);
@@ -1588,12 +1591,42 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
                 try {
                     std::cout << "[uhd_rfnoc.cpp] start set_time_unknown_pps_to_zero" << std::endl;
                     std::lock_guard<std::shared_mutex> lock(dev->timemtx);
-                    // setTimeNextPPS(handler, 0, 0.0);
+                    // UHD の multi_usrp::set_time_unknown_pps（multi_usrp_rfnoc.cpp）と同じ手順．ただし最後に比べるのは Radio ではなく timekeeper の時刻
+                    auto& graph = *dev->graph;
+                    size_t const nmb = graph.get_num_mboards();
+                    auto tk0 = graph.get_mb_controller(0)->get_timekeeper(0);
 
-                    for (size_t i = 0; i < dev->graph->get_num_mboards(); ++i) {
-                        dev->graph->get_mb_controller(i)->get_timekeeper(0)->set_time_next_pps(uhd::time_spec_t(0, 0.0));
+                    // 1. PPS の縁（mboard 0 の timekeeper 0 の last_pps が変わる）を最大 1.1 秒待つ
+                    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1100);
+                    auto const last_pps = tk0->get_time_last_pps();
+                    while(tk0->get_time_last_pps() == last_pps) {
+                        if(std::chrono::steady_clock::now() > deadline)
+                            throw std::runtime_error("no PPS edge on mboard 0 within 1.1 s (check \"timeref\" and the PPS input); the device time was not changed");
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
 
+                    // 2. 全 mboard の全 timekeeper に，次の縁で 0 になるよう書く
+                    for(size_t m = 0; m < nmb; ++m) {
+                        auto mbc = graph.get_mb_controller(m);
+                        for(size_t k = 0; k < mbc->get_num_timekeepers(); ++k)
+                            mbc->get_timekeeper(k)->set_time_next_pps(uhd::time_spec_t(0, 0.0));
+                    }
+
+                    // 3. 次の縁を越えるまで待つ
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+
+                    // 4. mboard 間の時刻を比べる．直さず記録だけ
+                    for(size_t m = 0; m < nmb; ++m) {
+                        auto mbc = graph.get_mb_controller(m);
+                        for(size_t k = 0; k < mbc->get_num_timekeepers(); ++k) {
+                            // UHD と同じく，比べるたびに基準を読み直す（読み出しの時間を差に入れない）
+                            uhd::time_spec_t const t0 = tk0->get_time_now();
+                            uhd::time_spec_t const t = mbc->get_timekeeper(k)->get_time_now();
+                            if(t < t0 || (t - t0) > uhd::time_spec_t(0.01))
+                                reportFailure(ezsdr::DEVICE_ERROR, dev->name, "[uhd_rfnoc.cpp] ",
+                                    std::format("set_time_unknown_pps_to_zero: time of mboard {} timekeeper {} is {} s, mboard 0 is {} s", m, k, t.get_real_secs(), t0.get_real_secs()));
+                        }
+                    }
                     std::cout << "[uhd_rfnoc.cpp] end set_time_unknown_pps_to_zero" << std::endl;
                 }
                 catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero failed: " << e.what() << std::endl; reportException(dev->name, "set_time_unknown_pps_to_zero", e.what()); }
@@ -1603,8 +1636,8 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
         else if(key == "wait_set_time_unknown_pps") {
             ezsdr::requireJson(key, jsonstr);
             std::cout << "[uhd_rfnoc.cpp] wait_set_time_unknown_pps" << std::endl;
-            std::shared_lock<std::shared_mutex> lock(dev->timemtx);
-            dev->asyncTaskPool.removeDone();
+            // タスクは timemtx を排他で取るので，ロックを持たずに待つ
+            dev->asyncTaskPool.waitAll();
             std::cout << "[uhd_rfnoc.cpp] end wait_set_time_unknown_pps" << std::endl;
         }
         else {
@@ -1650,8 +1683,8 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
 
         if(key == "wait_set_time_unknown_pps") {
             std::cout << "[uhd_rfnoc.cpp] wait_set_time_unknown_pps" << std::endl;
-            std::shared_lock<std::shared_mutex> lock(dev->timemtx);
-            dev->asyncTaskPool.removeDone();
+            // タスクは timemtx を排他で取るので，ロックを持たずに待つ
+            dev->asyncTaskPool.waitAll();
             std::cout << "[uhd_rfnoc.cpp] end wait_set_time_unknown_pps" << std::endl;
         }
         else if(key != "set_time_unknown_pps_to_zero") {

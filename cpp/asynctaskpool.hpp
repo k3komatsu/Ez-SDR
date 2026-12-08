@@ -29,6 +29,13 @@ class AsyncTaskPool {
         );
     }
 
+    // 登録済みのタスクがすべて終わるまで待ち，監視リストを空にする（タスクの例外は読まずに捨てる）
+    void waitAll() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for(auto& fut: tasks_) fut.wait();
+        tasks_.clear();
+    }
+
     // 現在監視中のタスク数
     size_t size() const {
         std::lock_guard<std::mutex> lock(mutex_);

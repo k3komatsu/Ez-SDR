@@ -157,6 +157,10 @@ Replayが再生している間（開始してから止めるまで．開始が�
 実行中に周波数と利得を変えるとき（`setParam`の`tx-freq`，`rx-gain`など．`docs/v3.md`の「実行中に周波数と利得を変える」），対象は`"for"`に，`"radios"`の`"for"`と同じ書き方でRadioのポートを書きます（`{"value": 2.45e9, "for": ["0/Radio#0:0"]}`）．数値だけなら，その向きに設定した全ポートに効きます．
 変えられるのは，`"radios"`のうち，その向きの`"tx-freq"`（`"rx-freq"`）を書いた項目の`"for"`に入っているポートです．周波数は，起動時と同じくRadioの周波数だけを合わせます（DDC，DUCの周波数は触りません）．`getParam`のキーは，`"for"`に書いた文字列です．`USRP_TX_LoopDRAM`は，書き下した後の`"radios"`で同じになります．
 
+## UHD_RFNoC：時刻合わせ
+
+`UHD_RFNoC`の時刻合わせ（`set_time_unknown_pps_to_zero`）は，UHDの`set_time_unknown_pps`と同じ手順です．PPSの縁を待ち（最大1.1秒），全mboardの全timekeeperに次の縁で0になるよう書き，1秒待ってmboard間の時刻を比べます（比べるのはmboardのtimekeeperの時刻です．UHDはRadioブロックの時刻を読みます）．`set`はすぐ戻り，`wait_set_time_unknown_pps`が終わりまで待つので，`SimpleClient.sync()`は以前より平均0.5秒（最大1秒）長くかかります．PPSが来ないとき（`"timeref"`が`"external"`でPPSが無い，など）は，約1.1秒後に`DEVICE_EXCEPTION`を記録し，装置の時刻は変えません．mboard間の時刻のずれは`DEVICE_ERROR`に記録します．
+
 ## UHD_RFNoC：Replayブロックを使った受信
 
 `UHD_RFNoC`デバイスでは，`"rx-streamers"`の`"type"`に`"replay"`を指定すると，受信した信号をいったんUSRP内部のDRAM（Replayブロック）に録ってから，PCへ読み出します．
