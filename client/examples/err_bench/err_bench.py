@@ -254,7 +254,7 @@ def e4(client, args):
     except ezsdr.EzSDRError as e:
         print(f"EzSDRError  {e}  types={[r.type for r in e.records]}")
     print("サーバの生存確認:", client.getParamFromDevice(args.dev, "wait_set_time_unknown_pps"))
-    show(client, {"DEVICE_EXCEPTION"})
+    show(client, {"COMMAND_REJECTED", "DEVICE_EXCEPTION"})
 
 
 def e9(client, args):

@@ -16,7 +16,9 @@
             "clockref": [
                 "internal"
             ],
-            "connections": [],
+            "connections": [
+                "0/Replay#0:0 => 0/Radio#0:0"
+            ],
             "radios": [
                 {
                     "for": [
