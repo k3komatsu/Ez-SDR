@@ -1217,7 +1217,8 @@ unittest
         bad[0] = 4;
         ubyte[] msgWith(ubyte[] o, ubyte type) { ubyte[8] l = 0; l[0] = cast(ubyte) o.length; return l[] ~ o ~ [type]; }
 
-        ctrl.processMessage(msgWith([], 0b00010010), (const(ubyte)[] buf){});
+        // 停止に付けた正しい形の時刻は，そのまま装置に届くが，無視される（#41）
+        ctrl.processMessage(msgWith(opt, 0b00010010), (const(ubyte)[] buf){});
         Thread.sleep(10.msecs);
         foreach(d; devs) assert(d.state == "stop");
         assertThrown!Exception(ctrl.processMessage(msgWith(bad, 0b00010001), (const(ubyte)[] buf){}));

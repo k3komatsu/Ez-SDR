@@ -235,7 +235,7 @@ class UHDRFNoC : IDevice
 
         void setLoopTransmitSignal(scope const Complex!float[][] signals, scope const(ubyte)[] q)
         {
-            assert(q.length == 0, "additional arguments is not supported");
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注）
 
             immutable bad = firstMismatchedChannel(signals);
             if(bad != size_t.max) {
@@ -269,7 +269,7 @@ class UHDRFNoC : IDevice
 
         void stopLoopTransmit(scope const(ubyte)[] q)
         {
-            assert(q.length == 0, "additional arguments is not supported");
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注）
 
             // 停止が失敗したら，再生が残っているかもしれないので印を残す（長さの違う設定を断り続ける）
             _playLen = playLenAfterStop(_playLen, this._handler.stopTransmit());
@@ -334,7 +334,7 @@ class UHDRFNoC : IDevice
 
         void endBurstTransmit(scope const(ubyte)[] q)
         {
-            assert(q.length == 0, "additional arguments is not supported");
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注）
             .endBurstTransmit(_handler);
         }
 
@@ -407,7 +407,7 @@ class UHDRFNoC : IDevice
 
         void stopContinuousReceive(scope const(ubyte)[] optArgs) @nogc
         {
-            assert(optArgs.length == 0, "additional arguments is not supported");
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注）
             _late = false;
             .stopContinuousReceive(_handler, false);      // 利用者の STOP は，本当のタイムアウトまで読む
         }

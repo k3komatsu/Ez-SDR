@@ -198,7 +198,7 @@ class BladeRF : IDevice
 
         mixin LoopByBurst!C _lbb;
 
-        // 信号の設定に付いた時刻のオプション（singleThread のコントローラは命令のオプションをそのまま渡す）は無視する．LoopByBurst は assert で断る
+        // 信号の設定に付いた時刻のオプション（singleThread のコントローラは命令のオプションをそのまま渡す）は無視する
         void setLoopTransmitSignal(scope const C[][] signals, scope const(ubyte)[] optArgs) @nogc
         {
             _lbb.setLoopTransmitSignal(signals, null);
@@ -244,7 +244,7 @@ class BladeRF : IDevice
 
         void stopContinuousReceive(scope const(ubyte)[] optArgs) @nogc
         {
-            assert(optArgs.length == 0, "additional arguments is not supported");
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注）
             _late = false;
             .stopContinuousReceiveImpl(_handler, false);
         }

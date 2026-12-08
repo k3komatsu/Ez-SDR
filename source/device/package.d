@@ -164,7 +164,7 @@ mixin template LoopByBurst(C, size_t maxSlot = 32)
     void setLoopTransmitSignal(scope const C[][] signals, scope const(ubyte)[] optArgs) @nogc
     in {
         assert(signals.length == this.numTxStream);
-        assert(optArgs.length == 0);
+        // optArgs（検査を通った時刻のオプション）は無視する（docs/v3.md）
     }
     do {
         foreach(i; 0 .. signals.length) {
@@ -329,7 +329,13 @@ unittest
     assert(t.calls == 0);
 
     t.sendN[0] = 5;
-    t.setLoopTransmitSignal([[0, 1, 2, 3, 4, 5, 6, 7]], null);
+    {   // 正しい形の時刻のオプションは無視する（docs/v3.md．#41：以前は in 契約の assert に当たった）
+        import std.array : appender;
+        import device.addinfo : putOptArg, CommandTimeInfo;
+        auto opt = appender!(ubyte[])();
+        opt.putOptArg(CommandTimeInfo(123));
+        t.setLoopTransmitSignal([[0, 1, 2, 3, 4, 5, 6, 7]], opt.data);
+    }
     t.performLoopTransmit(null);
     assert(t.calls == 1 && t.firstLen[0] == 8);
     t.setLoopTransmitSignal([[10, 11, 12]], null);      // 位置 5 は新しい長さ 3 を超える

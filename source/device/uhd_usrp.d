@@ -203,7 +203,7 @@ class UHDMultiUSRP : IDevice
 
         void endBurstTransmit(scope const(ubyte)[] q)
         {
-            assert(q.length == 0, "additional arguments is not supported");
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注）
             .endBurstTransmitImpl(_handler);
         }
 
@@ -276,7 +276,7 @@ class UHDMultiUSRP : IDevice
 
         void stopContinuousReceive(scope const(ubyte)[] optArgs) @nogc
         {
-            assert(optArgs.length == 0, "additional arguments is not supported");
+            // 検査を通った時刻のオプションは無視する（docs/v3.md の CommandTimeInfo の注）
             _late = false;
             .stopContinuousReceiveImpl(_handler, false);      // 利用者の STOP は，本当のタイムアウトまで読む
         }
