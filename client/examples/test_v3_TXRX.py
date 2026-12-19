@@ -30,6 +30,8 @@ with ezsdr.EzSDRClient("127.0.0.1", 8888) as client:
     RX0.changeAlignSize(len(signals[0]))
     # client.stopAllController()
     client.setParamToDevice("USRP0", "set_time_unknown_pps_to_zero", "[]")
+    # 時刻合わせは非同期．終わる前の装置の時刻は古いままなので，待たないと onTime(0.1) が過去になり遅刻する
+    client.getParamFromDevice("USRP0", "wait_set_time_unknown_pps")
     # client.startAllController()
 
     TX0.startTransmitLoop(ezsdr.onTime(0.1))

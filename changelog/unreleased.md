@@ -13,6 +13,7 @@
 * `HackRF`の送信が，USBのエラーで止まったとき，`DEVICE_ERROR`を記録するようにした．開始に失敗した受信の停止で，`hackrf_stop_rx`を呼ばないようにした
 * `BladeRF`の送信で，開始時刻が過ぎていたときの`TX_TIME_ERROR`が，1回の開始で2件記録されることがあったのを，1件にした
 * Pythonクライアントに`CyclicReceiver.tryReceive()`を足した．受信結果を待たずに取得し，そろっていなければ`None`を返す．サーバとTCPの形式は変えていない
+* 使用例`client/examples/test_v3_TXRX.py`が，時刻合わせの終わりを待たずに`onTime(0.1)`で開始していたのを，`wait_set_time_unknown_pps`で待ってから開始するようにした（待たないと装置の時刻が古いままで，開始が遅刻する）
 
 ## 以前と動きが変わる点
 
