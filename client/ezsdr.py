@@ -215,6 +215,11 @@ class EzSDRClient:
         """fetchErrors して，errors の設定に従って警告か EzSDRError にする．"""
         return self._checkMany([(ctrl, waitMs)])
 
+    def batch(self):
+        """with client.batch(): の中の命令は，一つずつ確認せずに（デバイススレッドの処理を待たずに）送る．
+        抜けるときに，触ったコントローラごとに処理の終わりを待って，一度だけ確認する（syncUSRPLoopTXRX と同じ）．"""
+        return self._cmd()
+
     def _checkMany(self, targets):
         """(コントローラ名, 待つ上限) を順にすべて問い合わせてから，印を警告し，記録を警告または一度の例外にする．"""
         if self.errors == "ignore":

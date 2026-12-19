@@ -797,6 +797,54 @@ def test_try_receive_auto_check():
             srv.close()
 
 
+def test_batch_checks_once_at_exit():
+    srv = FakeServer(new=True)
+    try:
+        c = client(srv)
+        tx0 = ezsdr.CyclicTransmitter(c, "TX0")
+        tx1 = ezsdr.CyclicTransmitter(c, "TX1")
+        with c:
+            n = len(srv.queries)
+            with c.batch():
+                tx0.transmit(np.ones((1, 8)))
+                tx1.transmit(np.ones((1, 8)))
+                assert srv.queries[n:] == [], srv.queries[n:]     # 中では待たない
+            assert srv.queries[n:] == [(0, 10000, "TX0"), (0, 10000, "TX1")], srv.queries[n:]
+            n = len(srv.queries)
+            tx0.startTransmitLoop()     # 抜けたあとは，今までどおり命令ごとに確認する
+            assert srv.queries[n:] == [(0, 10000, "TX0")], srv.queries[n:]
+    finally:
+        srv.close()
+
+def test_batch_raise_once_and_skip_on_exception():
+    srv = FakeServer(new=True)
+    try:
+        c = client(srv, errors="raise")
+        tx0 = ezsdr.CyclicTransmitter(c, "TX0")
+        tx1 = ezsdr.CyclicTransmitter(c, "TX1")
+        with c:
+            n = len(srv.queries)
+            try:
+                with c.batch():
+                    tx0.startTransmitLoop()
+                    raise KeyError("user")
+            except KeyError:
+                pass
+            assert srv.queries[n:] == [], srv.queries[n:]     # 例外で抜けたら確認しない
+            srv.records.append(rec(1, typ=3, src="TX1", msg="bad"))
+            n = len(srv.queries)
+            with_err = None
+            try:
+                with c.batch():
+                    tx0.startTransmitLoop()
+                    tx1.startTransmitLoop()
+            except ezsdr.EzSDRError as ex:
+                with_err = ex
+            assert with_err is not None and len(with_err.records) == 1, with_err    # 一度だけの例外
+            assert [q[1:] for q in srv.queries[n:]] == [(10000, "TX0"), (10000, "TX1")], srv.queries[n:]
+    finally:
+        srv.close()
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
