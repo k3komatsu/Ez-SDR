@@ -215,7 +215,7 @@ PCとUSRPの間の帯域（10 GbEで約1.25 GB/s）を超えるサンプリン�
 
 ### 受信結果の取得で永久に待たない
 
-受信結果の取得は，結果がそろうまでサーバが待ちます．次の場合は待つのをやめます．
+受信結果の取得は，結果がそろうまでサーバが待ちます（最小数0の取得，Pythonの`tryReceive()`は待たずに返します．`docs/v3.md`の「TCPの接続の決まり」）．次の場合は待つのをやめます．
 
 * 最小数が，受け付けてまだ返していない受信要求の数より多いとき（例：受信要求を送らずに`rx.receiveResponseOnly()`）：待たずに結果の数0を返します．何も取り出しません．`COMMAND_REJECTED`（`Result count exceeds outstanding requests`）を記録します．Pythonクライアントは`RuntimeError`にします（以前は`AssertionError`で，`python -O`では待ち続けていました）．
 * 受信が動いていないとき（`initStreaming: false`のまま，または`stopReceiveLoop()`のあと）：すぐに，待っていた要求を各チャネル長さ0の結果で返し，その要求は捨てます．`COMMAND_REJECTED`（`Receive loop is not running`）を記録します．あとで開始しても，捨てた要求の結果は出ません（次の`receive()`は，新しい要求の結果を受け取ります）．開始の命令がまだ実行されていないときは，この場合に当たりません．

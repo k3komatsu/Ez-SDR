@@ -458,14 +458,23 @@ class CyclicReceiver:
                 raise RuntimeError(text)
 
     def receiveResponseOnly(self):
+        return self._receiveResult(1, ".receiveResponseOnly()")
+
+    def tryReceive(self):
+        """待たずに，そろっている結果を一つ返す．そろっていなければ None．サーバの諦める判定と記録は効かない（docs/v3.md）"""
+        return self._receiveResult(0, ".tryReceive()")
+
+    def _receiveResult(self, minimum, name):
         with self.client._cmd(multi=_isMulti(self.target)):
             msg = sigdatafmt.valueToBytes(0b00010101, np.uint8)
             msg += sigdatafmt.valueToBytes(1, np.uint64)  # 最大でも1つだけ結果を取得
-            msg += sigdatafmt.valueToBytes(1, np.uint64)  # 最小は1にする（必ず1つは結果を得る）
+            msg += sigdatafmt.valueToBytes(minimum, np.uint64)  # 最小は1なら必ず1つ得るまで待つ．0なら待たない
             self.sendMsgWQ(msg, b'')
             nresp = sigdatafmt.readIntFromSock(self.client.sock, np.uint64) # 結果の数を取得
+            if nresp == 0 and minimum == 0:
+                return None
             if nresp != 1:     # assert は python -O で消え，続きを読みに行って待ち続ける
-                text = f"Expected 1 response, got {nresp} at .receiveResponseOnly()."
+                text = f"Expected 1 response, got {nresp} at {name}."
                 if self.client.supportsErrors and self.client.errors != "ignore" and not self.client._unread:
                     recs = self.client.fetchErrors()
                     if recs:

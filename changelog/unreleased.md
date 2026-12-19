@@ -12,6 +12,7 @@
 * `HackRF`の`"useANTPwr"`を，開始の直前に毎回設定し直すようにした（停止のあとの給電の戻りはファームウェアの版による）
 * `HackRF`の送信が，USBのエラーで止まったとき，`DEVICE_ERROR`を記録するようにした．開始に失敗した受信の停止で，`hackrf_stop_rx`を呼ばないようにした
 * `BladeRF`の送信で，開始時刻が過ぎていたときの`TX_TIME_ERROR`が，1回の開始で2件記録されることがあったのを，1件にした
+* Pythonクライアントに`CyclicReceiver.tryReceive()`を足した．受信結果を待たずに取得し，そろっていなければ`None`を返す．サーバとTCPの形式は変えていない
 
 ## 以前と動きが変わる点
 
@@ -45,3 +46,12 @@ client.sync()   # 全デバイスの時刻合わせを待ってから，onTime(0
 ```
 
 停止の命令と送信信号の設定に付けた正しい形の時刻のオプションは，文書（`docs/v3.md`）では「無視」ですが，`MultiUSRP`・`UHD_RFNoC`・`BladeRF`の受信の停止，`MultiUSRP`・`UHD_RFNoC`の送信の停止，`singleThread`のコントローラの信号の設定（`MultiUSRP`・`UHD_RFNoC`・`HackRF`）では，デバッグビルド（`dub test`を含む）のD の`assert`に当たっていました．配布のリリースビルドでは`assert`が外れるので，動きは変わりません．`assert`を外し，文書どおり無視するようにしました．
+
+`CyclicReceiver.tryReceive()`は，結果の取得を最大数1・最小数0で送ります（サーバは以前から対応）．`receiveResponseOnly()`は最小数1で，結果がそろうまでサーバのTCPのスレッドがふさがりますが，`tryReceive()`は待たないので，その間に同じ接続で`setParamToDevice`や`checkErrors`が通ります．
+
+```python
+rx.receiveRequestOnly(n)
+sig = rx.tryReceive()      # そろっていれば配列，そろっていなければNone
+```
+
+最小数0では，サーバの諦める判定に入る前に戻るので，受信が動いていないことも，サンプルが届かないことも，受信要求を送っていないことも検出しません．期限まで`tryReceive()`を繰り返し，過ぎたら`receiveResponseOnly()`を呼んでください（`docs/v3.md`の「待たない受信結果の取得」）．

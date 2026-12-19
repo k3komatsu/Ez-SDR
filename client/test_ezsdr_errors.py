@@ -734,6 +734,69 @@ def test_receive_zero_length_result():
             srv.close()
 
 
+def test_try_receive():
+    """tryReceive：最大 1・最小 0 を送り，0 件は None（記録なしなら警告も例外もなし），1 件は receiveResponseOnly と同じ配列，2 件は RuntimeError"""
+    def reply(tag, body):
+        return reply.out
+    for n in (0, 1, 2):
+        reply.out = struct.pack("<Q", n)
+        if n == 1:      # バッファ 2 本，長さ 3 のサンプル（complex64）
+            one = np.arange(3, dtype=np.complex64)
+            reply.out += struct.pack("<Q", 2) + b"".join(struct.pack("<Q", 3) + one.tobytes() for _ in range(2))
+        srv = FakeServer(new=True, raw_reply=reply)
+        try:
+            c = client(srv)
+            rx = ezsdr.CyclicReceiver(c, "RX0")
+            with c:
+                out = []
+                w = caught(lambda: out.append(_try_or_err(rx)))
+                body = [b for t, b in srv.log if t == "RX0"][0]
+                k = 8 + struct.unpack_from("<Q", body, 0)[0]
+                assert body[k] == 0x15 and struct.unpack_from("<QQ", body, k + 1) == (1, 0), body
+                if n == 0:
+                    assert out[0] is None and not w, (out, w)
+                elif n == 1:
+                    assert out[0].shape == (2, 3) and out[0].dtype == np.complex64 and not w
+                    assert np.array_equal(out[0], np.array([one, one]))
+                    srv.raw_reply = reply
+                    assert np.array_equal(rx.receiveResponseOnly(), out[0])     # 同じ形・型
+                else:
+                    assert isinstance(out[0], RuntimeError) and "got 2" in str(out[0]) and "tryReceive" in str(out[0]), out
+        finally:
+            srv.close()
+
+
+def _try_or_err(rx):
+    try:
+        return rx.tryReceive()
+    except RuntimeError as e:
+        return e
+
+
+def test_try_receive_auto_check():
+    """記録があるとき，errors の設定が receiveResponseOnly と同じに働く"""
+    for mode in ("warn", "raise", "ignore"):
+        srv = FakeServer(new=True, raw_reply=struct.pack("<Q", 0))
+        try:
+            c = client(srv, errors=mode)
+            rx = ezsdr.CyclicReceiver(c, "RX0")
+            with c:
+                srv.records.append(rec(1))
+                if mode == "raise":
+                    try:
+                        rx.tryReceive()
+                        assert False
+                    except ezsdr.EzSDRError as e:
+                        assert "overflow" in str(e)
+                else:
+                    out = []
+                    w = caught(lambda: out.append(rx.tryReceive()))
+                    assert out[0] is None
+                    assert (len(w) == 1 and "overflow" in w[0]) == (mode == "warn"), w
+        finally:
+            srv.close()
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
