@@ -41,6 +41,12 @@ __gshared Duration rxStallLimit = 60.seconds;
 // 上の合計．TCP スレッドだけが触る
 private __gshared size_t rxPendingBytes_;
 
+// buf[0 .. len] の先頭 n 個を捨てて詰める（#43）
+private void dropFront(T)(T[] buf, size_t len, size_t n) @nogc
+{
+    foreach(j; 0 .. len - n) buf[j] = buf[j + n];
+}
+
 // 捨てた要求の手放し（dropOwed）を，型によらず呼ぶための口（#16）
 private interface IRxDropper
 {
@@ -120,6 +126,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _receiveDoneSamples[] = 0;
         _firstOk = alloc.makeArray!bool(this.streamers.length);
         _firstInfo = alloc.makeArray!GridStart(this.streamers.length);
+        _skipLeft = alloc.makeArray!size_t(this.streamers.length);
+        _skipLeft[] = 0;
     }
 
 
@@ -139,6 +147,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _receiveDoneSamples = null;
         alloc.dispose(_firstOk);
         alloc.dispose(_firstInfo);
+        alloc.dispose(_skipLeft);
+        _skipLeft = null;
         _firstOk = null;
         _firstInfo = null;
     }
@@ -175,6 +185,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _lateGaveUp = false;
         _lateRecorded = false;
         _firstOk[] = false;
+        _skipLeft[] = 0;
         if(_isStreaming) {
             foreach(StreamerType d; this.streamers) {
                 d.startContinuousReceive(query);
@@ -246,11 +257,24 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 
                 if(!full) {
                     s.singleReceive(_tmpbuffers[0 .. s.numChannel], null, dones[0 .. s.numChannel]);
-                    _receiveDoneSamples[idx .. idx + s.numChannel] += dones[0 .. s.numChannel];
+
+                    // 進捗と late の印の判定は，捨てる前の受信数で行う（読み捨てが続く間も，サンプルは来ている．#43）
+                    immutable got = dones[0];
                     foreach(d; dones[0 .. s.numChannel]) if(d != 0) { atomicOp!"+="(_progress, 1); break; }
 
+                    // 次のグリッドの点まで読み捨てている間．読んだ分の先頭から捨てて詰める（#43）
+                    if(_skipLeft[si] > 0 && dones[0] > 0) {
+                        immutable n = min(_skipLeft[si], dones[0]);
+                        foreach(i; 0 .. s.numChannel) {
+                            dropFront(_tmpbuffers[i], dones[i], n);
+                            dones[i] -= n;
+                        }
+                        _skipLeft[si] -= n;
+                    }
+                    _receiveDoneSamples[idx .. idx + s.numChannel] += dones[0 .. s.numChannel];
+
                     // サンプルが来ている間は late の印を読まない
-                    if(dones[0] == 0 && _grid[si] !is null && _grid[si].takeLate()) {
+                    if(got == 0 && _grid[si] !is null && _grid[si].takeLate()) {
                         late = true;
                         break;      // 残りのストリーマーは読まず，すぐ予約し直す
                     }
@@ -331,6 +355,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     private void _regrid() @nogc
     {
         _firstOk[] = false;
+        _skipLeft[] = 0;
         _lateRecorded = false;
 
         if(_lateRestarts >= maxLateRestarts) {
@@ -403,7 +428,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
-    // 予約し直した試行で，全ストリーマーの最初のサンプルが揃ったら，記録を1件入れる（結果を積む前に呼ぶ）
+    // 予約し直した試行で，全ストリーマーの最初のサンプルが揃ったら，記録を1件入れる（結果を積む前に呼ぶ）．
+    // 最初のサンプルが予約の刻みからずれていたら，次のグリッドの点まで読み捨てる（#43）
     private void _recordLateStart() @nogc
     {
         foreach(i, g; _grid)
@@ -419,11 +445,63 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
                 "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u)",
                 f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt);
-        } else {
+            return;
+        }
+
+        long skipTick;
+        bool skipped;
+        immutable m = this._planSkip(skipTick, skipped);
+        if(!skipped) {
             reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
                 "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u); the first sample was at tick %lld, not the reserved tick %lld",
                 f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt, _firstInfo[bad].actualTick, _firstInfo[bad].reservedTick);
+        } else {
+            reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
+                "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u); the first sample was at tick %lld, not the reserved tick %lld; moved to tick %lld (+%llu samples)",
+                f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt, _firstInfo[bad].actualTick, _firstInfo[bad].reservedTick, skipTick, cast(ulong) m);
         }
+    }
+
+
+    // 全ストリーマーの共通の新しい開始 M（alignSize の倍数，予約からのサンプル数）を求め，ストリーマーごとの捨てる数を決めて，
+    // 受信バッファーにすでにある分から捨てる．_blockPos を M 進める．捨てないときは 0 を返す（割り切れない，負のとき）
+    private size_t _planSkip(out long skipTick, out bool skipped) @nogc
+    {
+        _skipLeft[] = 0;
+        double rate;
+        long step;
+        if(!_grid[0].gridPeriod(_alignSize, rate, step) || step <= 0 || step % _alignSize != 0) return 0;
+        immutable long tps = step / cast(long) _alignSize;     // 1サンプルあたりの刻み
+
+        // _skipLeft に遅れ L_i（サンプル）を入れておく
+        size_t lmax;
+        foreach(i, ref f; _firstInfo) {
+            immutable d = f.hasActual ? f.actualTick - f.reservedTick : 0;
+            if(d < 0 || d % tps != 0) { _skipLeft[] = 0; return 0; }
+            _skipLeft[i] = cast(size_t)(d / tps);
+            lmax = max(lmax, _skipLeft[i]);
+        }
+        immutable m = (lmax + _alignSize - 1) / _alignSize * _alignSize;
+        foreach(i; 0 .. _skipLeft.length) {
+            _skipLeft[i] = m - _skipLeft[i];
+            skipped |= _skipLeft[i] > 0;    // 全員 0（遅れがちょうど枠の倍数）のときは，捨てるものが無い
+        }
+
+        size_t idx;
+        size_t si;
+        foreach(StreamerType s; this.streamers) {
+            immutable n = min(_skipLeft[si], _receiveDoneSamples[idx]);
+            foreach(i; 0 .. s.numChannel) {
+                dropFront(_receiveBuffers[idx + i], _receiveDoneSamples[idx + i], n);
+                _receiveDoneSamples[idx + i] -= n;
+            }
+            _skipLeft[si] -= n;
+            idx += s.numChannel;
+            ++si;
+        }
+        _blockPos += m;
+        skipTick = _firstInfo[0].reservedTick + cast(long)(m) * tps;
+        return m;
     }
 
 
@@ -556,6 +634,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     bool _lateRecorded;                     // 今の試行の成功を記録した
     bool[] _firstOk;                        // 今の試行で最初のサンプルが届いた（_grid と同じ並び）
     GridStart[] _firstInfo;
+    size_t[] _skipLeft;                     // ストリーマーごとに，次のグリッドの点まであと何サンプル捨てるか（#43）
     enum maxLateRestarts = 5;
     C[][] _receiveBuffers;
     size_t[] _receiveDoneSamples;
@@ -2444,6 +2523,8 @@ version(unittest)
         bool waitAfterRestart;          // 予約し直した後，late の印は出さず，サンプルも出さない
         long periodStep = 320;          // gridPeriod が答える間隔（刻み）．0 なら求められない
         long tickOffset;                // 最初のサンプルの刻みの，予約した刻みからのずれ
+        size_t startLag;                // 予約し直した後の最初のサンプルが，予約より何サンプル遅れるか（tickOffset も合わせて設定する）
+        size_t nch = 1;                 // チャネル数
         double tickRate = 200e6;        // gridPeriod が答える刻みのレート
         void delegate() @nogc hook;     // count(2) == hookAtStop 回目の stopForRegrid の中（デバイススレッド）で呼ぶ
         size_t hookAtStop;
@@ -2466,7 +2547,7 @@ version(unittest)
         string nameImpl() shared const @nogc { return "GridFake"; }
         StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
         shared(IDevice) device() shared @nogc { return null; }
-        size_t numChannelImpl() shared const @nogc { return 1; }
+        size_t numChannelImpl() shared const @nogc { return (cast(const) this).nch; }
 
         void startContinuousReceive(scope const(ubyte)[]) @nogc
         {
@@ -2495,7 +2576,7 @@ version(unittest)
             if(blocked && latePending && atomicLoad(gate)) { lateFlag = true; latePending = false; }
             if(blocked || !running || stall) n = 0;
             immutable i0 = atomicLoad(idx);
-            foreach(j; 0 .. n) bufs[0][j] = C(i0 + j, 0);
+            foreach(b; bufs) foreach(j; 0 .. n) b[j] = C(i0 + j, 0);
             atomicStore(idx, i0 + n);
             if(n > 0 && restartCount > 0) firstReady = true;
             rx[] = n;
@@ -2531,7 +2612,7 @@ version(unittest)
             running = true;
             lastK = k;
             ++restartCount;
-            atomicStore(idx, k * alignSize);
+            atomicStore(idx, k * alignSize + startLag);
             blocked = lateFlag = latePending = firstReady = false;
             if(lateRemain > 0) { --lateRemain; blocked = latePending = true; }
             else if(waitAfterRestart) blocked = true;
@@ -3069,6 +3150,105 @@ unittest
 
     gridRequest(ctrl, 20);
     assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 115, not the reserved tick 112") == 1);
+}
+
+
+// L11b: 予約し直した最初のサンプルが 1 パケット遅れたら，次のグリッドの点まで読み捨てる（#43）．2 チャネルで，捨てる数が 1 回の読みより多い場合も
+unittest
+{
+    foreach(chunk; [size_t.max, 5]) {
+        errlog.resetForTest();
+        auto dev = new GridFake;
+        dev.nch = 2;
+        dev.chunk = chunk;
+        dev.lateRemain = 1;
+        dev.startLag = 20;          // 16 サンプルの枠の 1.25 個ぶん遅れる．次の点は 32 サンプル後で，12 サンプル捨てる
+        dev.tickOffset = 20 * 20;   // 刻み／サンプル = 320 / 16 = 20
+        atomicStore(dev.gate, false);
+        auto ctrl = gridCtrl("GridCtrl11b", [cast(IStreamer) dev]);
+        ctrl.spawnDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+        assert(gridPush(ctrl, 30));
+        atomicStore(dev.gate, true);
+        auto res = gridFetch(ctrl);
+        assert(res.length == 2 && res[0].length == 30 && res[1].length == 30);
+        assert(gridIs(res[0], 7 * 16 + 32));
+        assert(gridIs(res[1], 7 * 16 + 32));
+        assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11b") == 1);
+        assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11b", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 512, not the reserved tick 112; moved to tick 752 (+32 samples)") == 1);
+    }
+}
+
+
+// L11c: singleThread で 2 本．片方だけ遅れても，両方が同じグリッドの点から始まる（#43）．遅れていない方の枠は先に埋まっている
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GridFake, b = new GridFake;
+    a.lateRemain = 1;
+    a.startLag = 20;
+    a.tickOffset = 400;
+    atomicStore(a.gate, false);
+    auto ctrl = gridCtrl("GridCtrl11c", [cast(IStreamer) b, a], true);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 30));
+    atomicStore(a.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 2 && res[0].length == 30 && res[1].length == 30);
+    assert(gridIs(res[0], 7 * 16 + 32));    // B（遅れていない）は 32 サンプル捨てる
+    assert(gridIs(res[1], 7 * 16 + 32));    // A は 12 サンプル捨てる
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11c") == 1);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11c", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 512, not the reserved tick 112; moved to tick 752 (+32 samples)") == 1);
+}
+
+
+// L11d: 遅れがちょうど 1 枠（16 サンプル）のとき，捨てるものは無く，結果は正しいグリッドの点から始まる．記録に skipped は付かない（#43）
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.startLag = 16;
+    dev.tickOffset = 16 * 20;
+    atomicStore(dev.gate, false);
+    auto ctrl = gridCtrl("GridCtrl11d", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 30));
+    atomicStore(dev.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 1 && gridIs(res[0], 7 * 16 + 16));
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11d") == 1);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11d", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 432, not the reserved tick 112") == 1);
+    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11d", "skipped") == 0);
+}
+
+
+// L11e: 読み捨てている間，読んだ分がすべて捨てられる回も，進捗が進む（TCP 側が「サンプルが来ていない」と判定しない．#43）
+unittest
+{
+    errlog.resetForTest();
+    auto dev = new GridFake;
+    dev.lateRemain = 1;
+    dev.chunk = 1;                  // 1 回に 1 サンプル．12 回の読みが丸ごと捨てられる（遅れ 20，次の点まで 32 サンプル）
+    dev.startLag = 20;
+    dev.tickOffset = 400;
+    atomicStore(dev.gate, false);
+    auto ctrl = gridCtrl("GridCtrl11e", [cast(IStreamer) dev]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 16));
+    atomicStore(dev.gate, true);
+    auto res = gridFetch(ctrl);
+    assert(res.length == 1 && gridIs(res[0], 7 * 16 + 32));
+    // 捨てる 12 回＋枠 2 つを埋める 32 回の読みがすべて進捗に数えられる．数えないと，最大でも 32 で止まる
+    foreach(size_t i, ctrl.ThreadType t; ctrl.threadList)
+        waitFor({ return atomicLoad(t._progress) >= 44; }, "the progress to count the skipped reads");
 }
 
 
