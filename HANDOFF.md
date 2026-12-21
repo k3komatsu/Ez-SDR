@@ -51,5 +51,5 @@ v3.0.29 のあと master に入れたもの（未リリース。`changelog/unrel
 ## 5. リポジトリの状態
 
 - `master` の最新のコミットは、このファイルを入れたコミットである。push の状態は `git status` で見る。作業用のブランチと worktree は無い。
-- 作業の進め方は AGENTS.md §9 による。設計は Fable、実装は Sonnet、独立したレビューは Opus か Sol（effort high、`< /dev/null`）が行う。コミットと `master` への push はメインセッションが行う。tag と Release はオーナーが頼んだときだけ。
+- 作業の進め方は AGENTS.md §9 による。設計は Fable、実装は Sonnet、独立したレビューは Opus か Astra（`gpt-6.3-astra`、effort medium、`< /dev/null`）が行う。コミットと `master` への push はメインセッションが行う。tag と Release はオーナーが頼んだときだけ。
 - サブエージェントの並列は二つまで（AGENTS.md §8）。
