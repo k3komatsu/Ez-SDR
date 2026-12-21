@@ -13,10 +13,14 @@ import core.atomic : atomicLoad, atomicStore, atomicOp;
 import core.stdc.stdio : snprintf;
 import core.stdc.math : floor;
 import errlog : report, reportf, ErrType;
-import core.time : MonoTime, msecs;
+import core.time : MonoTime, Duration, msecs, seconds;
+import core.thread : Thread;
 
 
 shared bool HACKRF_IS_INITIALIZED = false;
+
+// libhackrf-d 0.0.3の束縛に無い（hackrf.hには無いが、hackrf.cで公開されている）。値はHACKRF_TRANSCEIVER_MODE_OFF = 0
+extern(C) int hackrf_set_transceiver_mode(hackrf_device* device, int value) @nogc nothrow;
 
 
 shared static ~this()
@@ -214,6 +218,15 @@ class HackRF : IDevice
         } else {
             writefln("\tdefault buffer size: %s", _bufferSize);
         }
+
+        // Proの同調の状態の初期化（#36）。Proの設定をすべて終えたあと、最後に行う。失敗したら起動しない
+        if(needsWarmUp(_boardId)) {
+            const target = cast(ulong) configJSON["freq"].get!double;
+            bool rxStarted;
+            const err = warmUp(target, rxStarted);
+            if(err !is null) throw setupFailure(loc, err);
+            writefln("\tHackRF Pro: warmed up the tuning state (RX at %s Hz, then back to %s Hz)", detourFreq(target), target);
+        }
     }
 
 
@@ -264,8 +277,20 @@ class HackRF : IDevice
             auto h = (cast() this)._handler();
             if(freq) {
                 const ret = hackrf_set_freq(h, cast(ulong) v);
-                if(ret == hackrf_error.HACKRF_SUCCESS) atomicStore(_freq, cast(ulong) v);
-                else reportHackRFCallFailure(nameImpl, "hackrf_set_freq", ret);
+                if(ret == hackrf_error.HACKRF_SUCCESS) {
+                    atomicStore(_freq, cast(ulong) v);
+                    // 初期化のあと、最初の開始の前に、周波数を経由の周波数と同じにすると、止まっているので値を覚えるだけで、
+                    // 開始のときにapplied_freqと一致して同調が省かれる（受信の表のまま送信される）。新しい値で初期化をやり直す。
+                    // 開始（synchronized(_dev)。_devはこのHackRF）と同じ監視の中なので、開始と同時には走らない。
+                    // 一度開始したあとは、デバイスのモードが変わらないので、この問題は起きない（_warmPendingは下りている）。
+                    // 失敗はDEVICE_ERRORに記録する。やり直しの中で、デバイスの周波数をgetParamの値（v）に送り直し、
+                    // 受信を始めたあとの失敗なら経由の周波数を更新する（_warmPendingは上げたまま）。失敗が続くときは、止めて起動し直す
+                    // やり直しはこのスレッド（TCPの命令の処理）で動くので、その間、ほかの命令の処理は待たされる
+                    if(shouldRedoWarmUp(atomicLoad(_warmPending), cast(ulong) v, atomicLoad(_warmDetour))) {
+                        auto redo = assumeNoGC(&(cast() this).redoWarmUp);
+                        if(auto msg = redo(cast(ulong) v)) reportf(ErrType.DEVICE_ERROR, nameImpl, "%s", msg);
+                    }
+                } else reportHackRFCallFailure(nameImpl, "hackrf_set_freq", ret);
             } else if(tx) {
                 const ret = hackrf_set_txvga_gain(h, cast(uint) v);
                 if(ret == hackrf_error.HACKRF_SUCCESS) atomicStore(_gain, cast(long) cast(uint) v);
@@ -302,6 +327,150 @@ class HackRF : IDevice
         return text(b[0 .. n]);
     }
     void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
+
+
+    // Proの同調の状態の初期化（#36）。
+    // ファームウェアv2026.01.3のradio_set_frequency（radio.c）は、止まっている間は値を覚えるだけで、動いている間は、
+    // 前回適用した周波数（applied_freq。リセットでしか消えない）と同じなら同調し直さない。Proは受信と送信で同調表が違うので、
+    // 前のセッションが同じ周波数で受信していると、送信の同調表が適用されない（実測：2.4 GHzで10 MHz低い）。
+    // そこで、起動時に別の周波数で一度受信を始めて止め、applied_freqを目的と違う値にしておく。
+    // 止めたあとで目的の周波数を設定する（止まっているので値を覚えるだけ）ので、利用者が始めたときは、必ず今のモードの表で同調される。
+    // 送信はしない。Oneは受信と送信で同じ同調なので何もしない
+    enum warmUpTimeout = 1.seconds;
+    enum warmUpInterval = 5.msecs;
+    enum M0_MODE_IDLE = 0, M0_MODE_RX = 2;
+
+    static bool needsWarmUp(ubyte boardId) @nogc nothrow pure { return boardId == BOARD_ID_PRALINE; }
+
+    // 経由する周波数。目的 + 1 MHz。Proの上限（7250 MHz）を超えるなら - 1 MHz
+    static ulong detourFreq(ulong f) @nogc nothrow pure
+    {
+        return f + 1_000_000 <= 7_250_000_000UL ? f + 1_000_000 : f - 1_000_000;
+    }
+
+    extern(C) static int discardCallback(hackrf_transfer* transfer) @nogc nothrow { return 0; }
+
+    // M0の要求が、modeになって済む（request_flagが0）のを待つ。成功ならnull、失敗なら文面。
+    // 判定にrequested_modeを使う理由（firmware/hackrf_usb/usb_api_transceiver.c:360-368,347-352、common/m0_state.c:26-39）：
+    // 開始はradio_switch_mode（同調）のあとにm0_set_mode(RX)が要求を書き、M0が消すまで待つ。
+    // 停止はradio_switch_mode(OFF)のあとにm0_set_mode(IDLE)。つまり「requested_mode == mode && request_flag == 0」は、
+    // 同調（または停止の処理）が終わったあとのm0_set_modeが戻ったことを示す。
+    // active_modeは、M0がエラーでIDLEに落ちたときにも0になる（エラーとの区別がつかない）ので使わない
+    static string waitM0(string what, ushort mode, scope int delegate(ref hackrf_m0_state) read,
+                         scope void delegate(Duration) wait, scope MonoTime delegate() now, bool fixedName = false)
+    {
+        const deadline = now() + warmUpTimeout;
+        for(;;) {
+            hackrf_m0_state st;
+            const r = read(st);
+            if(r != hackrf_error.HACKRF_SUCCESS)
+                return format("warm-up (%s): hackrf_get_m0_state failed: %s", what,
+                              fixedName && r == hackrf_error.HACKRF_ERROR_LIBUSB ? "HACKRF_ERROR_LIBUSB" : hackrf_error_name(cast(hackrf_error) r).fromStringz().idup);
+            if(st.requested_mode == mode && st.request_flag == 0) return null;
+            if(now() >= deadline)
+                return format("warm-up (%s): timed out after %s s (requested_mode %s, request_flag %s, active_mode %s)",
+                              what, warmUpTimeout.total!"seconds", st.requested_mode, st.request_flag, st.active_mode);
+            wait(warmUpInterval);
+        }
+    }
+
+    // 成功ならnull、失敗なら起動のエラーの文面（どの段か入る）。受信を始めたあとの失敗は、止めてから返す。
+    // 最初にOFFを要求してIDLEを待つ理由：前の利用者が異常終了してRXのままだと、requested_modeが前回のRXのままで、
+    // 今回のRXの完了と取り違える。先にIDLEにしておけば、そのあとに見えるRXは今回の要求のものになる。
+    // （hackrf_stop_rxは、転送を組んでいないとOFFを送らずにHACKRF_ERROR_OTHERを返す（hackrf.c:230-265）ので、OFFを直接送る）
+    // rxStartedは、hackrf_start_rxが成功したか（これ以降は、ファームウェアのapplied_freqが経由の周波数になりうる）。
+    // fixedNameは、実行中（setParam）の経路で、LIBUSBの名前を固定にする（hackrf_error_nameは共有のlast_libusb_errorを読み、別の装置の原因が混ざる）
+    static string warmUpTuning(ulong target, scope int delegate(ulong) setFreq, scope int delegate() off, scope int delegate() startRx,
+                               scope int delegate() stopRx, scope int delegate(ref hackrf_m0_state) read,
+                               scope void delegate(Duration) wait, scope MonoTime delegate() now,
+                               out bool rxStarted, bool fixedName = false)
+    {
+        rxStarted = false;
+        string nm(int r) { return fixedName && r == hackrf_error.HACKRF_ERROR_LIBUSB ? "HACKRF_ERROR_LIBUSB" : hackrf_error_name(cast(hackrf_error) r).fromStringz().idup; }
+        string fail(string what, int r) { return format("warm-up: %s failed: %s", what, nm(r)); }
+        int r = off();
+        if(r != hackrf_error.HACKRF_SUCCESS) return fail("hackrf_set_transceiver_mode (OFF)", r);
+        if(auto e = waitM0("waiting for initial IDLE", M0_MODE_IDLE, read, wait, now, fixedName)) return e;
+        r = setFreq(detourFreq(target));
+        if(r != hackrf_error.HACKRF_SUCCESS) return fail("hackrf_set_freq (detour)", r);
+        r = startRx();
+        if(r != hackrf_error.HACKRF_SUCCESS) return fail("hackrf_start_rx", r);
+        rxStarted = true;
+        if(auto e = waitM0("waiting for RX", M0_MODE_RX, read, wait, now, fixedName)) {
+            // 開始の途中の後片付けの残りは、setupのscope(failure)のhackrf_close（OFFを送る）に任せる
+            const r2 = stopRx();
+            if(r2 != hackrf_error.HACKRF_SUCCESS) e ~= format("; hackrf_stop_rx also failed: %s", nm(r2));
+            return e;
+        }
+        r = stopRx();
+        if(r != hackrf_error.HACKRF_SUCCESS) return fail("hackrf_stop_rx", r);
+        if(auto e = waitM0("waiting for IDLE", M0_MODE_IDLE, read, wait, now, fixedName)) return e;
+        r = setFreq(target);
+        if(r != hackrf_error.HACKRF_SUCCESS) return fail("hackrf_set_freq (target)", r);
+        return null;
+    }
+
+    // 初期化の結果に応じた、経由の周波数と_warmPendingの更新。
+    // 成功：経由の周波数を覚え、開始まで待つ。失敗：受信を始めたあとなら、applied_freqが新しい経由の周波数になりうるので、
+    // 経由の周波数を新しくする（_warmPendingは変えない。やり直し中なら上がったまま）。受信を始める前なら、どちらも変えない
+    static void warmStateAfter(string err, bool rxStarted, ulong target, ref ulong detour, ref bool pending)
+    {
+        if(err is null) { detour = detourFreq(target); pending = true; }
+        else if(rxStarted) detour = detourFreq(target);
+    }
+
+    // 実際の装置でwarmUpTuningを行い、状態を更新する。呼ぶ側がsynchronized(this)の中で呼ぶ（setupは開始前の一人、setParamはsynchronized(this)の中）
+    private string warmUp(ulong target, out bool rxStarted, bool fixedName = false)
+    {
+        const err = warmUpTuning(target,
+            (ulong f) { return hackrf_set_freq(_device, f); },
+            { return hackrf_set_transceiver_mode(_device, 0 /* HACKRF_TRANSCEIVER_MODE_OFF */); },
+            { return hackrf_start_rx(_device, &discardCallback, null); },
+            { return hackrf_stop_rx(_device); },
+            (ref hackrf_m0_state st) { return hackrf_get_m0_state(_device, &st); },
+            (Duration d) { Thread.sleep(d); },
+            { return MonoTime.currTime; }, rxStarted, fixedName);
+        ulong det = atomicLoad(_warmDetour); bool pend = atomicLoad(_warmPending);
+        warmStateAfter(err, rxStarted, target, det, pend);
+        atomicStore(_warmDetour, det); atomicStore(_warmPending, pend);
+        return err;
+    }
+
+    // 初期化が失敗したあとの、ベストエフォートの後片付け（失敗は文面に足す）。
+    // 受信を始めていたらRXのまま残りうるので、OFFを送る（setupの経路ではhackrf_closeがする）。
+    // そのあと、デバイスが覚えている周波数を、getParamの値（新しい目的の値）に合わせて送り直す
+    static string redoCleanup(string err, bool rxStarted, ulong v, scope int delegate() off, scope int delegate(ulong) setFreq)
+    {
+        if(rxStarted) off();
+        const r = setFreq(v);
+        if(r != hackrf_error.HACKRF_SUCCESS)
+            err ~= format("; hackrf_set_freq (resend) also failed: %s", r == hackrf_error.HACKRF_ERROR_LIBUSB ? "HACKRF_ERROR_LIBUSB" : hackrf_error_name(cast(hackrf_error) r).fromStringz().idup);
+        return err;
+    }
+
+    static bool shouldRedoWarmUp(bool pending, ulong newFreq, ulong detour) @nogc nothrow pure { return pending && newFreq == detour; }
+
+    private static auto assumeNoGC(T)(T t) @nogc nothrow
+    {
+        import std.traits : FunctionAttribute, SetFunctionAttributes, functionAttributes, functionLinkage;
+        return cast(SetFunctionAttributes!(T, functionLinkage!T, functionAttributes!T | FunctionAttribute.nogc)) t;
+    }
+
+    // setParamから、GCを使う初期化のやり直しを呼ぶための、@nogcへの付け替え（失敗の文面はC文字列で返す）
+    private const(char)* redoWarmUp(ulong v)
+    {
+        bool rx;
+        auto err = warmUp(v, rx, true);
+        if(err is null) {
+            writefln("HackRF Pro: warmed up the tuning state again (RX at %s Hz, then back to %s Hz) because the new frequency equals the previous detour", detourFreq(v), v);
+            return null;
+        }
+        err = redoCleanup(err, rx, v, { return hackrf_set_transceiver_mode(_device, 0); }, (ulong f) { return hackrf_set_freq(_device, f); });
+        return err.toStringz();
+    }
+
+    // 利用者の開始が成功したら呼ぶ。開始のあとはモード（TXかRX）が変わらないので、同調の表も変わらず、再初期化は要らない
+    void startSucceeded() shared @nogc nothrow { atomicStore(_warmPending, false); }
 
 
     // 周波数の範囲。下限は仕様、上限はファームウェア（firmware/common/tuning.c）が受ける値。
@@ -361,6 +530,8 @@ class HackRF : IDevice
     HackRFMode _mode;
     size_t _bufferSize = 128*1024;
     shared ulong _freq;         // 最後に設定した周波数（Hz）
+    shared bool _warmPending;   // Pro：初期化のあと、利用者の開始がまだ一度も成功していない
+    shared ulong _warmDetour;   // Pro：初期化で経由した周波数（applied_freqに残っている値）
     shared long _gain = -1;     // 最後に設定した利得（"mode"の向き）。-1は未設定
 
     enum HackRFMode
@@ -552,6 +723,7 @@ class HackRF : IDevice
                     } else {
                         _firstTransmit = false;
                         atomicStore(_started, true);   // endBurstTransmitがhackrf_stop_txを呼ぶかどうかの判断にだけ使う
+                        _dev.startSucceeded();
                     }
                 }
             }
@@ -689,6 +861,7 @@ class HackRF : IDevice
                     reportHackRFCallFailure(_name, call, ret);
                 } else {
                     atomicStore(_started, true);
+                    _dev.startSucceeded();
                 }
             }
         }
@@ -1139,4 +1312,172 @@ unittest // "useANTPwr"が設定に無ければ、開始前の設定し直しは
 {
     auto h = new HackRF;
     assert(h.restoreAntennaPower() == hackrf_error.HACKRF_SUCCESS);
+}
+
+version(unittest) {
+    import std.conv : to;
+    import std.algorithm : canFind;
+
+    // warmUpTuningの試験の道具：呼び出しの順序を記録し、時刻はwaitで進める。M0の状態はscriptの順に返す
+    struct WarmFake
+    {
+        string[] log;
+        MonoTime t;
+        hackrf_m0_state[] script;   // 読むたびに先頭から。尽きたら最後を返し続ける
+        int readFailsAt = -1, reads;
+        int setFreqFail = -1, nSet, offRet, startRet, stopRet;
+        string run(ulong target)
+        {
+            t = MonoTime.zero;
+            return HackRF.warmUpTuning(target,
+                (ulong f) { log ~= "freq:" ~ f.to!string; return nSet++ == setFreqFail ? cast(int) hackrf_error.HACKRF_ERROR_LIBUSB : 0; },
+                { log ~= "off"; return offRet; },
+                { log ~= "start"; return startRet; },
+                { log ~= "stop"; return stopRet; },
+                (ref hackrf_m0_state st) { log ~= "read"; if(reads++ == readFailsAt) return cast(int) hackrf_error.HACKRF_ERROR_LIBUSB;
+                                           st = script[reads - 1 < script.length ? reads - 1 : $ - 1]; return 0; },
+                (Duration d) { t += d; },
+                { return t; }, rx, fixedName);
+        }
+        bool rx, fixedName;
+    }
+    hackrf_m0_state m0(ushort req, ushort flag, uint active) { hackrf_m0_state s; s.requested_mode = req; s.request_flag = flag; s.active_mode = active; return s; }
+}
+
+unittest // Proだけが同調の初期化をする。経由の周波数は目的と違い、Proの範囲の中で、上限の近くでは - 1 MHz
+{
+    foreach(id; [0, 1, 2, 3, 4, 6, 0xFE]) assert(!HackRF.needsWarmUp(cast(ubyte) id));
+    assert(HackRF.needsWarmUp(BOARD_ID_PRALINE));
+    assert(HackRF.detourFreq(2_400_000_000UL) == 2_401_000_000UL);
+    assert(HackRF.detourFreq(7_249_000_000UL) == 7_250_000_000UL);
+    assert(HackRF.detourFreq(7_249_000_001UL) == 7_248_000_001UL);
+    foreach(f; [100_000UL, 2_400_000_000UL, 7_250_000_000UL]) {
+        const d = HackRF.detourFreq(f);
+        assert(d != f && d >= 100_000 && d <= 7_250_000_000UL);
+    }
+}
+
+unittest // 順序：OFF→IDLEを待つ→経由の周波数→受信開始→RXを待つ→停止→IDLEを待つ→目的の周波数
+{
+    WarmFake f;
+    f.script = [m0(0, 0, 0), m0(2, 1, 0), m0(2, 0, 2), m0(0, 1, 2), m0(0, 0, 0)];
+    assert(f.run(2_400_000_000UL) is null);
+    // 最初のIDLE（1回）→RX：要求中（flag 1）の次で済む（2回）→停止→IDLE：要求中の次で済む（2回）
+    assert(f.log == ["off", "read", "freq:2401000000", "start", "read", "read", "stop", "read", "read", "freq:2400000000"], f.log.to!string);
+}
+
+unittest // 前の利用者がRXのまま：最初のOFFのあと、requested_modeが0になるまで進まない（古いRXをRXの完了と取り違えない）
+{
+    WarmFake f;
+    f.script = [m0(2, 0, 2), m0(2, 0, 2), m0(0, 0, 0), m0(2, 0, 2), m0(0, 0, 0)];
+    assert(f.run(2_400_000_000UL) is null);
+    assert(f.log == ["off", "read", "read", "read", "freq:2401000000", "start", "read", "stop", "read", "freq:2400000000"], f.log.to!string);
+    // 最初のIDLEが来ないまま：経由の周波数の設定にも進まない
+    WarmFake g; g.script = [m0(2, 0, 2)];
+    const e = g.run(2_400_000_000UL);
+    assert(e.startsWith("warm-up (waiting for initial IDLE): timed out after 1 s") && g.log[0] == "off" && g.log.length > 2 && g.log[1] == "read", e);
+    assert(!g.log.canFind("freq:2401000000"));
+}
+
+unittest // IDLEの待ち：requested_modeが0でなければ抜けない。M0がエラーでactiveだけ0になっても抜けない
+{
+    WarmFake f;
+    f.script = [m0(0, 0, 0), m0(2, 0, 2), m0(2, 0, 0)];   // 停止の要求が来ず、activeだけ0（エラー）のまま
+    const e = f.run(2_400_000_000UL);
+    assert(e.startsWith("warm-up (waiting for IDLE): timed out after 1 s (requested_mode 2, request_flag 0, active_mode 0)"), e);
+    assert(f.log[$ - 1] == "read" && f.t - MonoTime.zero >= 1.seconds);
+}
+
+unittest // RXの待ちの期限切れ：止めてから、段を入れた文面で返す。目的の周波数は設定しない
+{
+    WarmFake f;
+    f.script = [m0(0, 0, 0), m0(0, 1, 0)];
+    const e = f.run(2_400_000_000UL);
+    assert(e.startsWith("warm-up (waiting for RX): timed out after 1 s"), e);
+    assert(f.log[$ - 1] == "stop" && f.log[0] == "off");
+}
+
+unittest // RXの待ちの失敗で止めるのも失敗したら、最初のエラーの文面に足す
+{
+    WarmFake f;
+    f.script = [m0(0, 0, 0), m0(0, 1, 0)]; f.stopRet = hackrf_error.HACKRF_ERROR_LIBUSB;
+    const e = f.run(2_400_000_000UL);
+    assert(e.startsWith("warm-up (waiting for RX): timed out after 1 s") && e.endsWith("; hackrf_stop_rx also failed: " ~ hackrf_error_name(hackrf_error.HACKRF_ERROR_LIBUSB).fromStringz), e);
+}
+
+unittest // 状態の読み取りの失敗（古いファームウェアなど）：最初のIDLEの待ちなら何も始めない、RXの待ちなら止めてから、IDLEの待ちならそのまま、起動のエラー
+{
+    WarmFake e0; e0.readFailsAt = 0; e0.script = [m0(0, 0, 0)];
+    auto e = e0.run(2_400_000_000UL);
+    assert(e.startsWith("warm-up (waiting for initial IDLE): hackrf_get_m0_state failed: ") && e0.log == ["off", "read"], e);
+    WarmFake f; f.readFailsAt = 1; f.script = [m0(0, 0, 0), m0(2, 0, 2)];
+    e = f.run(2_400_000_000UL);
+    assert(e.startsWith("warm-up (waiting for RX): hackrf_get_m0_state failed: ") && f.log[$ - 1] == "stop", e);
+    WarmFake g; g.readFailsAt = 2; g.script = [m0(0, 0, 0), m0(2, 0, 2)];
+    e = g.run(2_400_000_000UL);
+    assert(e.startsWith("warm-up (waiting for IDLE): hackrf_get_m0_state failed: ") && g.log[$ - 1] == "read", e);
+}
+
+unittest // 呼び出しの失敗：どの段か文面に入る。受信が始まらなければ止めない
+{
+    WarmFake o; o.offRet = hackrf_error.HACKRF_ERROR_LIBUSB;
+    assert(o.run(2_400_000_000UL).startsWith("warm-up: hackrf_set_transceiver_mode (OFF) failed: ") && o.log == ["off"]);
+    WarmFake f; f.setFreqFail = 0; f.script = [m0(0, 0, 0)];
+    assert(f.run(2_400_000_000UL).startsWith("warm-up: hackrf_set_freq (detour) failed: ") && f.log == ["off", "read", "freq:2401000000"]);
+    WarmFake g; g.startRet = hackrf_error.HACKRF_ERROR_BUSY; g.script = [m0(0, 0, 0)];
+    assert(g.run(2_400_000_000UL).startsWith("warm-up: hackrf_start_rx failed: ") && g.log == ["off", "read", "freq:2401000000", "start"]);
+    WarmFake h; h.script = [m0(0, 0, 0), m0(2, 0, 2), m0(0, 0, 0)]; h.setFreqFail = 1;
+    assert(h.run(2_400_000_000UL).startsWith("warm-up: hackrf_set_freq (target) failed: "));
+    WarmFake k; k.script = [m0(0, 0, 0), m0(2, 0, 2)]; k.stopRet = hackrf_error.HACKRF_ERROR_LIBUSB;
+    assert(k.run(2_400_000_000UL).startsWith("warm-up: hackrf_stop_rx failed: "));
+}
+
+unittest // setParamの周波数が経由の周波数と同じになったら、開始の前に限り、新しい値で初期化をやり直す（#36）
+{
+    assert(HackRF.shouldRedoWarmUp(true, 2_401_000_000UL, 2_401_000_000UL));
+    assert(!HackRF.shouldRedoWarmUp(true, 2_402_000_000UL, 2_401_000_000UL));   // 衝突しない値ではやり直さない
+    assert(!HackRF.shouldRedoWarmUp(false, 2_401_000_000UL, 2_401_000_000UL));  // 開始のあとはやり直さない
+}
+
+unittest // 受信を始めたか：始める前の失敗はfalse、始めたあとの失敗はtrue
+{
+    WarmFake f; f.setFreqFail = 0; f.script = [m0(0, 0, 0)];
+    f.run(2_400_000_000UL); assert(!f.rx);
+    WarmFake g; g.startRet = hackrf_error.HACKRF_ERROR_BUSY; g.script = [m0(0, 0, 0)];
+    g.run(2_400_000_000UL); assert(!g.rx);
+    WarmFake h; h.script = [m0(0, 0, 0), m0(0, 1, 0)];   // RXの待ちの期限切れ
+    h.run(2_400_000_000UL); assert(h.rx);
+}
+
+unittest // 失敗後の状態：始める前なら経由の周波数もpendingも変えない。始めたあとなら経由の周波数だけ新しくし、pendingは上げたまま。成功なら両方
+{
+    ulong det = 2_401_000_000UL; bool pend = true;
+    HackRF.warmStateAfter("e", false, 2_500_000_000UL, det, pend);
+    assert(det == 2_401_000_000UL && pend);
+    HackRF.warmStateAfter("e", true, 2_401_000_000UL, det, pend);
+    assert(det == 2_402_000_000UL && pend);
+    pend = false;
+    HackRF.warmStateAfter("e", true, 2_402_000_000UL, det, pend);
+    assert(det == 2_403_000_000UL && !pend);   // やり直しは_warmPendingが立っているときだけ行うので、ここは通常起きない
+    HackRF.warmStateAfter(null, false, 2_600_000_000UL, det, pend);
+    assert(det == 2_601_000_000UL && pend);
+}
+
+unittest // やり直しの失敗の後片付け：受信を始めていればOFFを送り、新しい目的の値を送り直す。再送の失敗は文面に足す
+{
+    string[] log;
+    auto e = HackRF.redoCleanup("warm-up: x", true, 2_402_000_000UL, { log ~= "off"; return 0; }, (ulong f) { log ~= "freq:" ~ f.to!string; return 0; });
+    assert(e == "warm-up: x" && log == ["off", "freq:2402000000"], log.to!string);
+    log = [];
+    e = HackRF.redoCleanup("warm-up: x", false, 2_402_000_000UL, { log ~= "off"; return 0; },
+                           (ulong f) { log ~= "freq:" ~ f.to!string; return cast(int) hackrf_error.HACKRF_ERROR_LIBUSB; });
+    assert(log == ["freq:2402000000"] && e == "warm-up: x; hackrf_set_freq (resend) also failed: HACKRF_ERROR_LIBUSB", e);
+}
+
+unittest // 実行中の経路では、LIBUSBの名前を固定にする
+{
+    WarmFake f; f.fixedName = true; f.setFreqFail = 0; f.script = [m0(0, 0, 0)];
+    assert(f.run(2_400_000_000UL) == "warm-up: hackrf_set_freq (detour) failed: HACKRF_ERROR_LIBUSB");
+    WarmFake g; g.fixedName = true; g.readFailsAt = 0; g.script = [m0(0, 0, 0)];
+    assert(g.run(2_400_000_000UL) == "warm-up (waiting for initial IDLE): hackrf_get_m0_state failed: HACKRF_ERROR_LIBUSB");
 }
