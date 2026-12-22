@@ -17,7 +17,6 @@ import std.experimental.allocator.mallocator;
 
 import controller;
 import device;
-import device.addinfo : enforceValidOptArgs;
 import msgqueue;
 import utils;
 import multithread;
@@ -151,22 +150,11 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
 
 
     override
-    void processMessage(scope const(ubyte)[] msgbin, void delegate(scope const(ubyte)[]) writer)
+    void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) writer)
     {
-        alias alloc = Mallocator.instance;
-        dbg.writefln("msgbin.length = %s [bytes]", msgbin.length);
-        dbg.writefln("msgbin = %s", msgbin);
+        dbg.writefln("cmd = %s, payload.length = %s [bytes]", cmd, payload.length);
 
-        auto reader = BinaryReader(msgbin);
-        const(ubyte)[] subargs = reader.tryDeserializeArray!ubyte.enforceIsNotNull("Cannot read subargs").get;
-        dbg.writefln("subargs = %s", subargs);
-        enforceValidOptArgs(subargs);
-
-        UniqueArray!ubyte query = makeUniqueArray!ubyte(subargs.length);
-        query.array[] = subargs[];
-
-        ubyte msgtype = reader.tryDeserialize!ubyte.enforceIsNotNull("Cannot read msgtype").get;
-        dbg.writefln("msgtype = %s", msgtype);
+        auto reader = BinaryReader(payload);
 
         UniqueArray!T parseAndAllocArray(T)() {
             if(!reader.canRead!size_t) { dbg.writeln("Cannot read array"); return typeof(return).init; }
@@ -181,34 +169,33 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
         }
 
 
-        switch(msgtype) {
-        case 0b00001000:        // Resume device thread with optArgs
-            this.resumeDeviceThreads();
-            break;
-
-        case 0b00001001:        // Pause device threads with optArgs
-            this.pauseDeviceThreads();
-            break;
-
-        case 0b00010000:        // 送信信号の設定
+        switch(cmd) {
+        case Cmd.TX_SET_SIGNAL:        // 送信信号の設定
             size_t totStream = 0;
             foreach(e; _streamers) totStream += e.numChannel();
 
-            // 本数が足りない信号は，何も積まずに断る（#15 Q8）．メッセージは外側の枠で区切られているので，
-            // 例外を投げずに戻れば TCP の読み出しはずれない（投げると接続が切れる）
+            immutable nSignals = reader.tryDeserialize!ulong.enforceIsNotNull("Cannot read the number of signals").get;
+
+            // 本数が足りない信号は，何も積まずに断る（#15 Q8）
             {
                 auto probe = reader;
                 size_t got = 0;
                 bool hasEmpty = false;
-                while(got < totStream && probe.canRead!size_t) {
+                while(got < nSignals && probe.canRead!size_t) {
                     immutable n = probe.read!size_t;
                     if(!probe.canReadArray!C(n)) break;
                     probe.readArray!C(n);
-                    if(n == 0) hasEmpty = true;
+                    if(n == 0 && got < totStream) hasEmpty = true;
                     ++got;
                 }
                 if(got < totStream) {
                     reportf(ErrType.TX_SIGNAL_REJECTED, name, "expected %llu signals, got %llu", cast(ulong) totStream, cast(ulong) got);
+                    break;
+                }
+                // 途中で切れた本体と，余りのある本体は断る（揃っている余分な信号は無視する）
+                if(got < nSignals || probe.length != 0) {
+                    reportf(ErrType.TX_SIGNAL_REJECTED, name, "malformed payload: %llu signals declared, %llu complete, %llu trailing bytes",
+                            cast(ulong) nSignals, cast(ulong) got, cast(ulong) (got < nSignals ? 0 : probe.length));
                     break;
                 }
                 // 長さ 0 の信号は，ループ送信の周回の剰余が 0 での割り算になる．命令全体を断り，前の信号を残す
@@ -218,18 +205,20 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                 }
             }
 
+            if(!this.roomForCommand()) break;
+
             if(_singleThread) {
                 UniqueArray!(C, 2) buffer = makeUniqueArray!(C, 2)(totStream);
                 foreach(i; 0 .. totStream) buffer[i] = parseAndAllocArray!C();
 
-                if(!this.threadList[0].invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf, ref UniqueArray!ubyte query) {
+                if(!this.threadList[0].invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf) {
                     size_t idx;
                     foreach(thread.StreamerType e; thread.streamers) {
-                        e.setLoopTransmitSignal(buf.array[idx .. idx + e.numChannel], query.array);
+                        e.setLoopTransmitSignal(buf.array[idx .. idx + e.numChannel], null);
                         idx += e.numChannel;
                     }
                     thread.hasSignal = true;
-                }, move(buffer), move(query))) this.reportQueueFull();
+                }, move(buffer))) this.reportQueueFull();
             } else {
                 foreach(size_t i, this.ThreadType t; this.threadList) {
                     assert(t.streamers.length == 1);
@@ -248,7 +237,9 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
             }
             break;
 
-        case 0b00010001:     // ループ送信の開始
+        case Cmd.START:     // ループ送信の開始
+            auto query = parseStartArgs(payload);
+            if(!this.roomForCommand()) break;
             foreach(ThreadType t; this.threadList)
                 if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
                     if(!thread.isStreaming && !thread.hasSignal) {
@@ -261,37 +252,21 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                     }
                 }, query.dup)) this.reportQueueFull();
             break;
-        case 0b00010010:     // ループ送信の終了
+        case Cmd.STOP:     // ループ送信の終了
+            enforce(payload.length == 0, "STOP takes no payload");
+            if(!this.roomForCommand()) break;
             foreach(ThreadType t; this.threadList)
-                if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
+                if(!t.invoke(function(CyclicTXControllerThread!C thread){
                     if(thread.isStreaming) {
-                        foreach(thread.StreamerType e; thread.streamers) e.stopLoopTransmit(query.array);
+                        foreach(thread.StreamerType e; thread.streamers) e.stopLoopTransmit(null);
                         thread.isStreaming = false;
                     }
-                }, query.dup)) this.reportQueueFull();
+                })) this.reportQueueFull();
             break;
 
-        case 0b00010110:        // サンプルの型の取得
-            enforce(query.length == 0, "Ignore subargs");
-            static if(is(typeof(C.init.re) == float))
-                immutable elemTypeStr = "ComplexFloat32";
-            else static if(is(typeof(C.init.re) == double))
-                immutable elemTypeStr = "ComplexFloat64";
-            else static if(is(typeof(C.init.re) == short))
-                immutable elemTypeStr = "ComplexInt16";
-            else static if(is(typeof(C.init.re) == byte))
-                immutable elemTypeStr = "ComplexInt8";
-            else
-                static assert(false, "Unsupported type");
-
-            rawWriteValue!ulong(writer, elemTypeStr.length);
-            writer(cast(ubyte[]) elemTypeStr);
-            break;
-        
-        
         default:
-            dbg.writefln("Unsupported msgtype %s", msgtype);
-            reportf(ErrType.COMMAND_REJECTED, name, "Unknown msgtype %u", cast(uint) msgtype);
+            dbg.writefln("Unsupported command %s", cmd);
+            reportf(ErrType.COMMAND_REJECTED, name, "Unknown command 0x%02X", cmd);
         }
     }
 
@@ -300,13 +275,6 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
     shared(ILoopTransmitter!C)[] _streamers;
     bool _singleThread = false;
 
-
-    private
-    static void rawWriteValue(T)(scope void delegate(scope const(ubyte)[]) writer, T value)
-    {
-        T[1] arr = [value];
-        writer(cast(ubyte[]) arr[]);
-    }
 }
 
 
@@ -340,11 +308,11 @@ unittest
     auto tx = new CountTx();
     ctrl.setup("T22TxPause", [cast(IStreamer) tx], null);
     ctrl.spawnDeviceThreads();
-    ubyte[8] z;
-    size_t[] len = [1];
+    ulong[2] head = [1, 1];     // 信号の本数と，1 本目の長さ
+    ulong[2] now = [0, 0];
     C[] sig = [C(1, 1)];
-    ctrl.processMessage(z ~ [cast(ubyte)0b0010000] ~ cast(ubyte[]) len ~ cast(ubyte[]) sig, (scope const(ubyte)[] buf){});
-    ctrl.processMessage(z ~ [cast(ubyte)0b00010001], (scope const(ubyte)[] buf){});
+    ctrl.processMessage(Cmd.TX_SET_SIGNAL, cast(ubyte[]) head[] ~ cast(ubyte[]) sig, (scope const(ubyte)[] buf){});
+    ctrl.processMessage(Cmd.START, cast(ubyte[]) now[], (scope const(ubyte)[] buf){});
     waitFor(() => atomicLoad(tx.nStart) == 1);
     ctrl.pauseDeviceThreads();
     waitFor(() => atomicLoad(tx.nStop) == 1 && ctrl.threadList[0].state == IControllerThread.State.PAUSE);
@@ -404,16 +372,15 @@ unittest
     }
 
     C[][] txsignals = [[C(0, 0)], [C(1, 1)], [C(2, 2)], [C(3, 3)], [C(4, 4)], [C(5, 5)]];
-    
-    ubyte[8] subargsLengthBinary = [0, 0, 0, 0, 0, 0, 0, 0];
-    // ubyte[] txmsg = [cast(ubyte)0b0010000] ~ cast(ubyte[])txsignals;
-    ubyte[] txmsg = subargsLengthBinary ~ [cast(ubyte)0b0010000];
-    foreach(e; txsignals) {
-        size_t[] len = [e.length];
-        txmsg ~= cast(ubyte[])len;
-        txmsg ~= cast(ubyte[])e;
-    }
-    assert(txmsg.length == 8 + 1 + (8 + 8) * 6);
+
+    static ubyte[] u64s(ulong[] v...) { return (cast(ubyte[]) v).dup; }
+    immutable ubyte[] startMsg = cast(immutable) u64s(0, 0);
+    void delegate(scope const(ubyte)[]) none = (scope const(ubyte)[] buf){};
+
+    ubyte[] txmsg = u64s(txsignals.length);
+    foreach(e; txsignals)
+        txmsg ~= u64s(e.length) ~ cast(ubyte[])e;
+    assert(txmsg.length == 8 + (8 + 8) * 6);
 
     // 本数が足りない信号（途中で切れたもの，長さが桁あふれするものを含む）は，何も積まずに断る．
     // 例外は投げない（投げると接続が切れる）．スレッドが一本の構成と，ストリーマごとの構成の両方で確かめる
@@ -433,7 +400,7 @@ unittest
 
         void rejects(CyclicTXController!C c, string nm, TestTransmitter[] ds, size_t need) {
             immutable before = pushed(c);
-            ubyte[] hdr = subargsLengthBinary ~ [cast(ubyte)0b0010000];
+            ubyte[] hdr = u64s(need);
 
             // 2 本だけ
             errlog.resetForTest();
@@ -443,19 +410,29 @@ unittest
                 shortmsg ~= cast(ubyte[])len;
                 shortmsg ~= cast(ubyte[])e;
             }
-            c.processMessage(shortmsg, (scope const(ubyte)[] buf){});
+            c.processMessage(Cmd.TX_SET_SIGNAL, shortmsg, none);
             assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 2", need)) == 1);
 
             // 最後の配列が途中で切れている
             errlog.resetForTest();
-            c.processMessage(shortmsg[0 .. $ - 3], (scope const(ubyte)[] buf){});
+            c.processMessage(Cmd.TX_SET_SIGNAL, shortmsg[0 .. $ - 3], none);
             assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 1", need)) == 1);
 
             // 長さ * 8 が 2^64 を越えて 8 に戻る
             errlog.resetForTest();
             size_t[] wrap = [(size_t(1) << 61) + 1];
-            c.processMessage(hdr ~ cast(ubyte[]) wrap ~ new ubyte[8], (scope const(ubyte)[] buf){});
+            c.processMessage(Cmd.TX_SET_SIGNAL, hdr ~ cast(ubyte[]) wrap ~ new ubyte[8], none);
             assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 0", need)) == 1);
+
+            // 本数は足りるが，宣言した本数より少ない・余りがある
+            ubyte[] full = u64s(need);
+            C[] one = [C(1, 1)];
+            foreach(k; 0 .. need) full ~= u64s(1) ~ cast(ubyte[]) one;
+            foreach(bad; [u64s(need + 1) ~ full[8 .. $], full ~ cast(ubyte[]) [1, 2, 3]]) {
+                errlog.resetForTest();
+                c.processMessage(Cmd.TX_SET_SIGNAL, bad, none);
+                assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "malformed payload") == 1);
+            }
 
             Thread.sleep(20.msecs);
             assert(pushed(c) == before);     // 何も積まれていない
@@ -486,7 +463,7 @@ unittest
             scope(exit) c.killDeviceThreads();
 
             ubyte[] msg(size_t emptyIdx) {
-                ubyte[] m = subargsLengthBinary ~ [cast(ubyte)0b0010000];
+                ubyte[] m = u64s(nsig);
                 foreach(k; 0 .. nsig) {
                     C[] sig = k == emptyIdx ? [] : [C(k, k)];
                     size_t[] len = [sig.length];
@@ -495,10 +472,8 @@ unittest
                 }
                 return m;
             }
-            ubyte[] startMsg = subargsLengthBinary ~ [cast(ubyte)0b00010001];
-
             errlog.resetForTest();
-            c.processMessage(msg(1), (scope const(ubyte)[] buf){});
+            c.processMessage(Cmd.TX_SET_SIGNAL, msg(1), none);
             assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "signal of length 0") == 1);
             settle();
             assert(pushed(c) == 0);
@@ -506,21 +481,21 @@ unittest
 
             // 信号が無いままの開始は断る
             errlog.resetForTest();
-            c.processMessage(startMsg, (scope const(ubyte)[] buf){});
+            c.processMessage(Cmd.START, startMsg, none);
             settle();
             assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "no transmit signal has been set; not starting") == nthreads);
             foreach(d; ds) { assert(d.state == "init"); assert(d.cntPerf == 0); }
 
             // その後，設定して開始すれば始まる
-            c.processMessage(msg(size_t.max), (scope const(ubyte)[] buf){});
-            c.processMessage(startMsg, (scope const(ubyte)[] buf){});
+            c.processMessage(Cmd.TX_SET_SIGNAL, msg(size_t.max), none);
+            c.processMessage(Cmd.START, startMsg, none);
             settle();
             foreach(d; ds) assert(d.state == "start");
 
             // 正常な設定のあとに長さ 0 を含む設定を送ると，断られ，前の信号が残る
             auto setBefore = ds.map!(d => atomicLoad(d.cntSet)).array;
             errlog.resetForTest();
-            c.processMessage(msg(2), (scope const(ubyte)[] buf){});
+            c.processMessage(Cmd.TX_SET_SIGNAL, msg(2), none);
             settle();
             assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "signal of length 0") == 1);
             assert(ds.map!(d => atomicLoad(d.cntSet)).array == setBefore);
@@ -535,10 +510,10 @@ unittest
     }
 
     // 信号の設定
-    ctrl.processMessage(txmsg, (scope const(ubyte)[] buf){});
+    ctrl.processMessage(Cmd.TX_SET_SIGNAL, txmsg, none);
 
     // ループ送信の開始
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010001], (scope const(ubyte)[] buf){});
+    ctrl.processMessage(Cmd.START, startMsg, none);
     Thread.sleep(10.msecs);
 
     size_t cnt;
@@ -568,78 +543,26 @@ unittest
     foreach(d; devs) assert(d.state == "start");
 
     // ループ送信している状態でループ送信開始命令を送っても無視
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010001], (scope const(ubyte)[] buf){});
+    ctrl.processMessage(Cmd.START, startMsg, none);
     Thread.sleep(10.msecs);
     foreach(d; devs) assert(d.state == "start");
 
     // ループ送信の終了
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b0010010], (scope const(ubyte)[] buf){});
+    ctrl.processMessage(Cmd.STOP, null, none);
     Thread.sleep(10.msecs);
     foreach(d; devs) assert(d.state == "stop");
     foreach(d; devs) assert(d.cntPerf > 0);
 
     // ループ送信が止まっている状態でループ送信停止命令を送っても無視
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b0010010], (scope const(ubyte)[] buf){});
+    ctrl.processMessage(Cmd.STOP, null, none);
     Thread.sleep(10.msecs);
-
-    // サンプル型の取得
-    ubyte[] respbuf;
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010110], (scope const(ubyte)[] buf){
-        respbuf ~= buf;
-    });
-    writefln("respbuf = %s", respbuf);
-    assert(respbuf.length == (8 + "ComplexFloat32".length));
-    assert(respbuf[0] == "ComplexFloat32".length);
-    foreach(i; 1 .. 8)
-        assert(respbuf[i] == 0);
-
-    assert(cast(char[])respbuf[8 .. $] == "ComplexFloat32");
-
-    // 命令のオプションの形の検査（#28）．形の壊れた開始は，どのデバイスにも届かない
-    {
-        import std.exception : assertThrown;
-        import device.addinfo : putOptArg, CommandTimeInfo;
-        import dispatcher : MessageDispatcher;
-
-        ubyte[] opt;
-        auto app = appender(&opt);
-        app.putOptArg(CommandTimeInfo(123));
-        ubyte[] bad = opt[0 .. 16].dup;     // 時刻のタグで値が 4 バイト
-        bad[0] = 4;
-        ubyte[] msgWith(ubyte[] o, ubyte type) { ubyte[8] l = 0; l[0] = cast(ubyte) o.length; return l[] ~ o ~ [type]; }
-
-        // 2 つ目のコントローラ．@allctrls で，最初の 1 つが断れば，どれも動かない
-        auto ctrl2 = new CyclicTXController!C();
-        TestTransmitter[] devs2 = [new TestTransmitter(1)];
-        ctrl2.setup("TestTXController2", devs2.map!(a => cast(IStreamer) a).array(), null);
-        ctrl2.spawnDeviceThreads();
-        scope(exit) ctrl2.killDeviceThreads();
-        Thread.sleep(10.msecs);
-        auto disp = new MessageDispatcher(null, ["TestTXController": cast(IController) ctrl, "TestTXController2": cast(IController) ctrl2]);
-
-        assertThrown!Exception(ctrl.processMessage(msgWith(bad, 0b00010001), (scope const(ubyte)[] buf){}));
-        assertThrown!Exception(disp.dispatch("@allctrls", msgWith(bad, 0b00010001), (scope const(ubyte)[] buf){}));
-        Thread.sleep(10.msecs);
-        foreach(d; devs) assert(d.state == "stop");
-        foreach(d; devs2) assert(d.state == "init");
-
-        // 停止に付けた正しい形の時刻は，今までどおり無視される
-        ctrl.processMessage(msgWith(opt, 0b0010010), (scope const(ubyte)[] buf){});
-        // 正しい形の時刻つきの開始は通る
-        ctrl.processMessage(msgWith(opt, 0b00010001), (scope const(ubyte)[] buf){});
-        Thread.sleep(10.msecs);
-        foreach(d; devs) assert(d.state == "start");
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b0010010], (scope const(ubyte)[] buf){});
-        Thread.sleep(10.msecs);
-        foreach(d; devs) assert(d.state == "stop");
-    }
 
     // 知らないコマンド
     {
         import errlog;
         errlog.resetForTest();
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0xEE], (scope const(ubyte)[] buf){});
-        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController", "Unknown msgtype 238") == 1);
+        ctrl.processMessage(0xEE, null, none);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController", "Unknown command 0xEE") == 1);
     }
 
     // デバイススレッドのタスクが満杯のとき，捨てた命令は記録簿に入る
@@ -653,9 +576,9 @@ unittest
             while(t.invoke(function(CyclicTXControllerThread!C th) @nogc {})) {}
         }
         errlog.resetForTest();
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010001], (scope const(ubyte)[] buf){});
-        // 3 本のスレッドがそれぞれ 1 回断るので，まとめられた 1 件の件数は 3
-        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController", "task queue full; command dropped") == 3);
-        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController") == 3);
+        ctrl.processMessage(Cmd.START, startMsg, none);
+        // 積むのは全部か無しかなので，断るのは命令ごとに 1 回
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController", "task queue full; command dropped") == 1);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestTXController") == 1);
     }
 }

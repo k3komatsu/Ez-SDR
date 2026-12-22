@@ -4,6 +4,8 @@ module errlog;
 
 import core.sys.posix.time : clock_gettime, timespec, CLOCK_REALTIME;
 import core.stdc.stdio : snprintf;
+import core.stdc.stdlib : malloc, free;
+import core.atomic;
 
 import multithread : SpinLock;
 
@@ -42,11 +44,63 @@ struct ErrRecord
     ulong sourceHash;    /// FNV-1a of the full source (part of the coalescing key)
     size_t messageFullLen;  /// length of the message before truncation
     ulong messageHash;   /// FNV-1a of the full message (part of the coalescing key)
+    ulong cmdSeq;        /// この記録を出した命令の通し番号．非同期なら 0（まとめる鍵の一部）
+    long devFirstNs = long.min;   /// 装置の時刻 [ns]．無ければ long.min
+    long devLastNs = long.min;
     char[sourceMax] sourceBuf;
     char[messageMax] messageBuf;
 
     const(char)[] source() const return @nogc nothrow { return sourceBuf[0 .. sourceLen]; }
     const(char)[] message() const return @nogc nothrow { return messageBuf[0 .. messageLen]; }
+}
+
+/// 命令の印（v3.1 §3.1）．TCP スレッドと，その命令の作業を実行するデバイススレッドが持つ．
+/// 待ちを打ち切ったあとで走る作業も書き込むので，手放した持ち主の数で解放する
+struct CommandMark
+{
+    ulong cmdSeq;
+    shared uint refs = 1;       /// 持ち主の数（1 より大きい間は，作業が済んでいない）
+    shared uint reported;       /// この命令の印が付いた記録の数（まとめた分も数える）
+    shared uint created;        /// 記録簿に新しく作った件数（消えていないかの判定）
+    shared bool timedOut;       /// 待ちを打ち切った
+}
+
+private CommandMark* mark_;     // スレッドごと．static this() は使わない（D に登録していないスレッドもある）
+
+CommandMark* newCommandMark(ulong cmdSeq) @nogc nothrow
+{
+    auto p = cast(CommandMark*) malloc(CommandMark.sizeof);
+    assert(p !is null);
+    *p = CommandMark.init;
+    p.cmdSeq = cmdSeq;
+    return p;
+}
+
+void retain(CommandMark* m) @nogc nothrow { if(m !is null) atomicOp!"+="(m.refs, 1); }
+void release(CommandMark* m) @nogc nothrow { if(m !is null && atomicOp!"-="(m.refs, 1) == 0) free(m); }
+
+CommandMark* currentMark() @nogc nothrow { return mark_; }
+
+/// このスレッドの印を入れ替え，前の印を返す
+CommandMark* setMark(CommandMark* m) @nogc nothrow
+{
+    auto prev = mark_;
+    mark_ = m;
+    return prev;
+}
+
+/// C++ の，送信の通知を読む所で印を外すため（errlog.hpp の UnmarkedReports）
+extern(C) void* ezsdrSetReportMark(void* m) @nogc nothrow { return setMark(cast(CommandMark*) m); }
+
+/// 命令の応答に載せない種類は，どのスレッドで出ても印を付けない
+bool isAsyncType(uint type) @nogc nothrow pure
+{
+    switch(type) {
+        case ErrType.TX_UNDERFLOW, ErrType.TX_SEQ_ERROR, ErrType.TX_TIME_ERROR, ErrType.RX_OVERFLOW, ErrType.RX_LATE_COMMAND:
+            return true;
+        default:
+            return false;
+    }
 }
 
 private:
@@ -96,9 +150,12 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
     immutable msgFullLen = message.length;
     source = truncUtf8(source, sourceMax);
     message = truncUtf8(message, messageMax);
+    auto mark = isAsyncType(type) ? null : mark_;
+    immutable cmdSeq = mark is null ? 0 : mark.cmdSeq;
 
     lock_.lock();
     scope(exit) lock_.unlock();
+    if(mark !is null) atomicOp!"+="(mark.reported, 1);     // 締める側（readByCommand）と同じロックの中で数える
     immutable t = nowUs();
 
     // scan newest to oldest over the unread, still retained records
@@ -107,7 +164,7 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
     for(ulong s = nextSeq_; s > from;) {
         --s;
         auto r = &ring_[cast(size_t)((s - 1) % ringSize)];
-        if(r.type == type && r.sourceHash == srcHash && r.sourceFullLen == srcFullLen && r.source == source
+        if(r.type == type && r.cmdSeq == cmdSeq && r.sourceHash == srcHash && r.sourceFullLen == srcFullLen && r.source == source
            && r.messageHash == msgHash && r.messageFullLen == msgFullLen && r.message == message) {
             if(r.count != uint.max) ++r.count;
             r.lastTimeUs = t;
@@ -120,7 +177,11 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
     r.firstTimeUs = t;
     r.lastTimeUs = t;
     r.type = type;
+    r.cmdSeq = cmdSeq;
+    r.devFirstNs = long.min;
+    r.devLastNs = long.min;
     r.count = 1;
+    if(mark !is null) atomicOp!"+="(mark.created, 1);
     r.sourceFullLen = srcFullLen;
     r.sourceHash = srcHash;
     r.messageHash = msgHash;
@@ -174,6 +235,24 @@ private size_t readSinceImpl(ulong since, ErrRecord[] buf, out ulong latest, out
         buf[n++] = ring_[cast(size_t)((s - 1) % ringSize)];
     latest = newest > since ? newest : since;
     if(latest > lastRead_) lastRead_ = latest;
+    return n;
+}
+
+/// 命令の締め：ロックを 1 回だけ取って，記録簿に残っている命令の記録を古い順に buf へ写して数を返す（読み済みにはしない）．
+/// 同じ時点の最新の通し番号 latest，記録の一部が消えたか lost，記録があったか reported も返す
+size_t readByCommand(CommandMark* m, ErrRecord[] buf, out ulong latest, out bool lost, out bool reported) @nogc nothrow
+{
+    lock_.lock();
+    scope(exit) lock_.unlock();
+    immutable oldest = nextSeq_ > ringSize ? nextSeq_ - ringSize : 1;
+    size_t n = 0;
+    foreach(s; oldest .. nextSeq_) {
+        auto r = &ring_[cast(size_t)((s - 1) % ringSize)];
+        if(r.cmdSeq == m.cmdSeq && n < buf.length) buf[n++] = *r;
+    }
+    latest = nextSeq_ - 1;
+    lost = n < atomicLoad(m.created);
+    reported = atomicLoad(m.reported) != 0;
     return n;
 }
 
@@ -332,6 +411,32 @@ unittest // messages sharing the stored prefix stay distinct
     assert(readSince(0, tbuf_[], latest, lost) == 2 && tbuf_[0].count == 2 && tbuf_[1].count == 1);
 }
 
+unittest // 命令の印：cmdSeq が付き，非同期の種類には付かず，印の違う記録はまとめない
+{
+    resetForTest();
+    auto m = newCommandMark(7);
+    scope(exit) release(m);
+    report(ErrType.DEVICE_ERROR, "d", "x");
+    setMark(m);
+    report(ErrType.DEVICE_ERROR, "d", "x");
+    report(ErrType.DEVICE_ERROR, "d", "x");
+    report(ErrType.TX_UNDERFLOW, "d", "u");
+    auto prev = ezsdrSetReportMark(null);   // 送信の通知を読む間
+    report(ErrType.DEVICE_ERROR, "d", "unexpected");
+    ezsdrSetReportMark(prev);
+    assert(currentMark() is m);
+    setMark(null);
+    assert(atomicLoad(m.reported) == 2 && atomicLoad(m.created) == 1);
+    ulong latest; bool lost;
+    assert(readSince(0, tbuf_[], latest, lost) == 4);
+    assert(tbuf_[0].cmdSeq == 0 && tbuf_[1].cmdSeq == 7 && tbuf_[1].count == 2);
+    assert(tbuf_[2].cmdSeq == 0 && tbuf_[3].cmdSeq == 0);
+    assert(tbuf_[1].devFirstNs == long.min && tbuf_[1].devLastNs == long.min);
+    bool reported;
+    assert(readByCommand(m, tbuf_[], latest, lost, reported) == 1 && tbuf_[0].seq == 2);
+    assert(latest == 4 && !lost && reported);
+}
+
 unittest // reportf formats on the stack
 {
     resetForTest();
@@ -450,6 +555,21 @@ unittest // report from raw POSIX threads (not registered with druntime) while a
     drain();
     assert(overlapReads >= 1);
     foreach(i; 0 .. nT) assert(got[i] == rawPer);
+}
+
+version(unittest) private extern(C) void ezsdrTestReportUnmarked(uint type, const(char)* source, const(char)* msg) nothrow;
+
+unittest // 送信の通知を読む間（C++ の UnmarkedReports）の記録には印が付かず，抜けると印が戻る
+{
+    resetForTest();
+    auto m = newCommandMark(3);
+    scope(exit) release(m);
+    setMark(m);
+    scope(exit) setMark(null);
+    ezsdrTestReportUnmarked(ErrType.DEVICE_ERROR, "s", "unexpected asynchronous transmit event");
+    assert(atomicLoad(m.reported) == 0 && currentMark() is m);
+    ulong latest; bool lost;
+    assert(readSince(0, tbuf_[], latest, lost) == 1 && tbuf_[0].cmdSeq == 0);
 }
 
 // default 送信の非同期の通知の event code → 種類と文面（cpp/txasync.hpp）．値は UHD 4.7〜4.11 の event_code_t

@@ -53,6 +53,7 @@ inline void drainTxAsync(uhd::tx_streamer& s, char const* source, TxAsyncPoller&
     auto const now = std::chrono::steady_clock::now();
     if(!force && now - poller.last < std::chrono::milliseconds(10)) return;
     poller.last = now;
+    UnmarkedReports const unmarked;    // 読み取りの例外の記録も，命令に数えない
     try {
         uhd::async_metadata_t md;
         for(int n = 0; n < 1024 && s.recv_async_msg(md, 0.0); ++n) {
@@ -80,6 +81,13 @@ inline void drainTxAsync(uhd::tx_streamer& s, char const* source, TxAsyncPoller&
 extern "C" uint32_t ezsdrClassifyTxAsyncEvent(int ev, char const** msg) noexcept
 {
     return ezsdr::classifyTxAsyncEvent(ev, *msg);
+}
+
+// 印を外している間の記録を D の unittest から確かめるための入口
+extern "C" void ezsdrTestReportUnmarked(uint32_t type, char const* source, char const* msg) noexcept
+{
+    ezsdr::UnmarkedReports const unmarked;
+    ezsdrReportError(type, source, msg);
 }
 
 extern "C" void ezsdrFormatTxAsyncMessage(char* buf, size_t n, char const* msg, size_t channel) noexcept

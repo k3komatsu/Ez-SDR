@@ -12,14 +12,14 @@ import std.format;
 import std.json;
 
 import controller;
+import errlog : currentMark;
 import device;
-import device.addinfo : enforceValidOptArgs;
 import multithread;
 import utils;
 import types;
 import errlog;
-import stopflag : stop_signal_called;
 import settingfile : ConfigError;
+version(unittest) import stopflag : stop_signal_called;
 
 
 // 完了の待ち行列の長さ．受信結果の取得の最小数はこれを超えられない
@@ -768,26 +768,23 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
 
 
     override
-    void processMessage(scope const(ubyte)[] msgbin, void delegate(scope const(ubyte)[]) writer)
+    void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) writer)
     {
-        dbg.writefln("msgbin.length = %s [bytes]", msgbin.length);
-        dbg.writefln("msgbin = %s", msgbin);
+        dbg.writefln("cmd = %s, payload.length = %s [bytes]", cmd, payload.length);
 
-        auto reader = BinaryReader(msgbin);
-        const(ubyte)[] subargs = reader.tryDeserializeArray!ubyte.enforceIsNotNull("Cannot read subargs").get;
-        dbg.writefln("subargs = %s", subargs);
-        enforceValidOptArgs(subargs);
-        UniqueArray!ubyte query = makeUniqueArray!ubyte(subargs.length);
-        query.array[] = subargs[];
+        auto reader = BinaryReader(payload);
+        // 本体が u64 の並びの命令は，長さがちょうどでなければ断る
+        ulong arg(size_t i, size_t n)
+        {
+            enforce(payload.length == n * ulong.sizeof, "Malformed payload");
+            auto r = BinaryReader(payload[i * ulong.sizeof .. $]);
+            return r.read!ulong;
+        }
 
-        ubyte msgtype = reader.tryDeserialize!ubyte.enforceIsNotNull("Cannot read msgtype").get;
-        dbg.writefln("msgtype = 0x%X", msgtype);
-
-        switch(msgtype) {
-        // case 0b00010000:
-        //     break;
-        
-        case 0b00010001:        // ループ受信の開始
+        switch(cmd) {
+        case Cmd.START:        // ループ受信の開始
+            auto query = parseStartArgs(payload);
+            if(!this.roomForCommand()) break;
             foreach(size_t i, ThreadType t; this.threadList) {
                 if(!t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query){
                     if(!atomicLoad(thread._isStreaming)) {
@@ -798,24 +795,25 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             }
             break;
 
-        case 0b00010010:        // ループ受信の終了
+        case Cmd.STOP:        // ループ受信の終了
+            enforce(payload.length == 0, "STOP takes no payload");
+            if(!this.roomForCommand()) break;
             foreach(size_t i, ThreadType t; this.threadList) {
-                if(!t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query){
+                if(!t.invoke(function(CyclicRXControllerThread!C thread){
                     if(atomicLoad(thread._isStreaming)) {
                         atomicStore(thread._isStreaming, false);
                         foreach(thread.StreamerType s; thread.streamers)
-                            s.stopContinuousReceive(query.array);
+                            s.stopContinuousReceive(null);
                     }
                     // 諦めた後に受け付けた要求も，STOP の後の tick で失敗として返す（この時点で待っている分まで）
                     if(thread._lateGaveUp)
                         thread._failPending = (thread._requestNow.hasRequest ? 1 : 0) + thread._requestWaitQueue.lengthAcquire;
-                }, query.dup)) this.reportQueueFull();
+                })) this.reportQueueFull();
             }
             break;
 
-        case 0b00010011:         // alignSizeの変更
-            enforce(query.length == 0, "Ignore subargs");
-            ulong newAlignSize = reader.tryDeserialize!ulong.enforceIsNotNull("Cannot read align size").get;
+        case Cmd.RX_SET_ALIGN:         // alignSizeの変更
+            ulong newAlignSize = arg(0, 1);      // 作業の列へ移すので，immutable にしない
             if(newAlignSize == 0) {
                 reportf(ErrType.COMMAND_REJECTED, name, "alignSize of 0; alignSize not changed");
                 break;
@@ -825,6 +823,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                 reportf(ErrType.COMMAND_REJECTED, name, "alignSize of %llu exceeds the limit %llu; alignSize not changed", newAlignSize, alignLimit);
                 break;
             }
+            if(!this.roomForCommand()) break;   // 積めないときは，受け付ける値も変えない
             this._alignSize = newAlignSize;
 
             foreach(size_t i, ThreadType t; this.threadList) {
@@ -834,45 +833,26 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             }
             break;
 
-        case 0b00010100:        // 受信要求
-            enforce(query.length == 0, "Ignore subargs");
-            size_t numRecvSamples = reader.tryDeserialize!ulong.enforceIsNotNull("Cannot read number of samples").get;
+        case Cmd.RX_REQUEST:        // 受信要求
+            immutable size_t numRecvSamples = arg(0, 1);
             dbg.writefln("numRecvSamples = %s", numRecvSamples);
 
             // 受信要求を各スレッドにプッシュする
-            this.pushReceiveRequest(numRecvSamples, writer);
+            this.pushReceiveRequest(numRecvSamples);
             break;
 
-        case 0b00010101:        // 受信結果の取得
-            enforce(query.length == 0, "Ignore subargs");
-            size_t maxResult = reader.tryDeserialize!ulong.enforceIsNotNull("Cannot read max result").get;
-            size_t minResult = reader.tryDeserialize!ulong.enforceIsNotNull("Cannot read min result").get;
+        case Cmd.RX_FETCH:        // 受信結果の取得
+            immutable size_t minResult = arg(0, 2);
+            immutable size_t maxResult = arg(1, 2);
             dbg.writefln("maxResult = %s, minResult = %s", maxResult, minResult);
 
             // 各スレッドから受信結果をポップする
             this.popReceiveResult(maxResult, minResult, writer);
             break;
-        
-        case 0b00010110:        // サンプルの型の取得
-            enforce(query.length == 0, "Ignore subargs");
-            static if(is(typeof(C.init.re) == float))
-                immutable elemTypeStr = "ComplexFloat32";
-            else static if(is(typeof(C.init.re) == double))
-                immutable elemTypeStr = "ComplexFloat64";
-            else static if(is(typeof(C.init.re) == short))
-                immutable elemTypeStr = "ComplexInt16";
-            else static if(is(typeof(C.init.re) == byte))
-                immutable elemTypeStr = "ComplexInt8";
-            else
-                static assert(false, "Unsupported type");
-
-            rawWriteValue!ulong(writer, elemTypeStr.length);
-            writer(cast(ubyte[]) elemTypeStr);
-            break;
 
         default:
-            dbg.writefln("Unsupported msgtype %X", msgbin[0]);
-            reportf(ErrType.COMMAND_REJECTED, name, "Unknown msgtype %u", cast(uint) msgtype);
+            dbg.writefln("Unsupported command %s", cmd);
+            reportf(ErrType.COMMAND_REJECTED, name, "Unknown command 0x%02X", cmd);
             break;
         }
     }
@@ -913,20 +893,19 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
     }
 
 
-    void pushReceiveRequest(size_t numRecvSamples, scope void delegate(scope const(ubyte)[]) writer)
+    /// 積めたら true．断った理由は記録簿に入れる
+    bool pushReceiveRequest(size_t numRecvSamples)
     {
         // 装置の録音領域を超える要求は断る
         if(numRecvSamples > _maxCaptureSamples) {
-            writer(cast(ubyte[1])['F']);
             dbg.writefln("Cannot push receive request: %s samples exceed the device's capture size %s.", numRecvSamples, _maxCaptureSamples);
             reportf(ErrType.COMMAND_REJECTED, name, "Capture area exceeded: %llu samples requested, device capacity %llu", cast(ulong) numRecvSamples, cast(ulong) _maxCaptureSamples);
-            return;
+            return false;
         }
 
         if(numRecvSamples == 0) {
-            writer(cast(ubyte[1])['F']);
             reportf(ErrType.COMMAND_REJECTED, name, "Receive request of 0 samples");
-            return;
+            return false;
         }
 
         this.dropOwed();   // 捨てた要求のバッファーを先に手放す（合計から引かれる）
@@ -937,14 +916,13 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         bool exceeds() { return perSample != 0 && numRecvSamples > (rxMemoryLimit - min(rxPendingBytes_, rxMemoryLimit)) / perSample; }
         if(exceeds()) foreach(r; rxControllers_) r.dropOwed();    // 完了キューを読むのは TCP スレッドだけなので，ほかのコントローラの分も SPSC の決まりを守る
         if(exceeds()) {
-            writer(cast(ubyte[1])['F']);
             if(numRecvSamples <= ulong.max / perSample)
                 reportf(ErrType.COMMAND_REJECTED, name, "Receive request too large: %llu samples x %llu channels needs %llu bytes, %llu bytes are pending, limit %llu bytes",
                         cast(ulong) numRecvSamples, channels, cast(ulong) numRecvSamples * perSample, cast(ulong) rxPendingBytes_, cast(ulong) rxMemoryLimit);
             else
                 reportf(ErrType.COMMAND_REJECTED, name, "Receive request too large: %llu samples x %llu channels needs more than the limit, %llu bytes are pending, limit %llu bytes",
                         cast(ulong) numRecvSamples, channels, cast(ulong) rxPendingBytes_, cast(ulong) rxMemoryLimit);
-            return;
+            return false;
         }
 
         // まずは全てのスレッドのキューに空きがあるかを確認する
@@ -958,24 +936,21 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
 
         // 空きがなかったらクライアントに"F"を返す
         if(!allNotFilled) {
-            writer(cast(ubyte[1])['F']);    // Failure
             dbg.writefln("Cannot push receive request: all queues are filled.");
             reportf(ErrType.COMMAND_REJECTED, name, "Receive request queue full");
-            return;
+            return false;
         }
 
         // 全スレッドの分を先に確保し，どれか失敗したら何も積まずに断る
         if(this.threadList.length == 0) {
-            writer(cast(ubyte[1])['F']);
             reportf(ErrType.COMMAND_REJECTED, name, "No receive thread to take the request");
-            return;
+            return false;
         }
         auto reqs = alloc.makeArray!(ThreadType.ReceiveRequest)(this.threadList.length);
         scope(exit) alloc.dispose(reqs);
         if(reqs.length != this.threadList.length) {
-            writer(cast(ubyte[1])['F']);
             reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive request of %llu samples", cast(ulong) numRecvSamples);
-            return;
+            return false;
         }
         bool allocated = true;
         foreach(size_t i, ThreadType t; this.threadList) {
@@ -986,18 +961,16 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         }
         if(!allocated) {
             foreach(ref r; reqs) this.disposeReceiveRequest(r);
-            writer(cast(ubyte[1])['F']);
             reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive request of %llu samples", cast(ulong) numRecvSamples);
-            return;
+            return false;
         }
 
         // 全スレッド共通の印．失敗した要求をスレッドの間で知らせる．各スレッドの分を手放すたびに数を減らし，0 で解放する（disposeReceiveRequest）
         auto group = cast(shared(ThreadType.ReqGroup)*) alloc.make!(ThreadType.ReqGroup)();
         if(group is null) {
             foreach(ref r; reqs) this.disposeReceiveRequest(r);
-            writer(cast(ubyte[1])['F']);
             reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive request");
-            return;
+            return false;
         }
         (cast(ThreadType.ReqGroup*) group).refs = this.threadList.length;
         foreach(ref r; reqs) r.group = group;
@@ -1007,7 +980,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
 
         // すべてのスレッドに受信要求を送ったら成功を返す
         ++_accepted;
-        writer(cast(ubyte[1])['S']);
+        return true;
     }
 
 
@@ -1025,13 +998,20 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
     }
 
 
+    /// 本体は，先頭に本体の長さ（u64）を付けて書く（v3.1 の設計 §2.5．時刻と抜けの欄は S5 までは 0）
     void popReceiveResult(size_t maxResult, size_t minResult, scope void delegate(scope const(ubyte)[]) writer)
     {
+        void writeNoResult()
+        {
+            ulong[2] head = [ulong.sizeof, 0];
+            writer(cast(ubyte[]) head[]);
+        }
+
         // 満たせない数を待つと TCP スレッドが止まるので，断って結果の数 0 を返す．結果は取り出さない
         if(maxResult < minResult || minResult > maxResultQueueLength) {
             reportf(ErrType.COMMAND_REJECTED, name, "Invalid result count: max %llu, min %llu (max must be >= min, and min must be <= %llu); no result returned",
                     cast(ulong) maxResult, cast(ulong) minResult, cast(ulong) maxResultQueueLength);
-            rawWriteValue!ulong(writer, 0);
+            writeNoResult();
             return;
         }
 
@@ -1040,7 +1020,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         if(minResult > outstanding) {
             reportf(ErrType.COMMAND_REJECTED, name, "Result count exceeds outstanding requests: min %llu, outstanding %llu; no result returned",
                     cast(ulong) minResult, outstanding);
-            rawWriteValue!ulong(writer, 0);
+            writeNoResult();
             return;
         }
 
@@ -1064,7 +1044,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
 
         // 永久に待たないよう，二つの場合は待つのをやめる（#16）
         size_t numResult;
-        bool notRunning, stalled, shuttingDown;
+        bool notRunning, stalled, shuttingDown, threadDead;
         while(1) {
             numResult = countReady();
 
@@ -1073,8 +1053,15 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                 break;
 
             // 終了の合図が来たら諦める．待ち続けると docker stop の期限までに終われない
-            if(atomicLoad(stop_signal_called)) {
+            if(atomicLoad(*_stopFlag)) {
                 shuttingDown = true;
+                numResult = countReady();
+                break;
+            }
+
+            // 終わったデバイススレッドがあれば，結果は揃わない
+            if(this.anyDeviceThreadFinished) {
+                threadDead = true;
                 numResult = countReady();
                 break;
             }
@@ -1104,85 +1091,106 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         }
 
         immutable ulong missing = numResult < minResult ? minResult - numResult : 0;
+        immutable size_t nthreads = this.threadList.length;
 
-        // 1 件分を全スレッドから先に取り出す．書き出しが途中で失敗しても（送信の時間切れなど），
-        // スレッドごとの完了キューの数がずれないようにする（#25）
-        void writeOne(ThreadType.ReceiveRequest[] reqs)
-        {
-            rawWriteValue!ulong(writer, this._numTotalStreamAllThread);
-
-            // 失敗は応答単位で決める：どれかのスレッドが失敗した要求は，全スレッドの全チャネルを長さ0で返す
-            // （長さの違うチャネルが混ざると，クライアントが配列にできない）．取り出した後でも，
-            // どれかのスレッドが group に失敗の印を立てていれば同じである
-            bool anyFailed = false;
-            foreach(ref req; reqs) {
-                anyFailed |= req.failed;
-                if(req.group !is null) anyFailed |= atomicLoad(req.group.failed);
-            }
-
-            foreach(ref req; reqs) {
-                foreach(k, C[] e; cast(C[][]) req.buffer) {
-                    immutable len = anyFailed ? 0 : e.length;     // 失敗した受信は長さ0で返す
-                    rawWriteValue!ulong(writer, len);
-                    writer(cast(ubyte[])e[0 .. len]);
-                }
-            }
-        }
-
-        // スレッドが無いときは結果を作れないので，消費に数えない
-        immutable ulong nthreads = this.threadList.length;
-
-        if(missing == 0) {
-            // numResultをクライアントに返す
-            rawWriteValue!ulong(writer, numResult);
-
-            foreach(i; 0 .. numResult) {
-                auto reqs = new ThreadType.ReceiveRequest[this.threadList.length];
-                size_t popped;
-                scope(exit) foreach(ref r; reqs[0 .. popped]) this.disposeReceiveRequest(r);
-                foreach(size_t j, ThreadType t; this.threadList) {
-                    enforce(t._requestDoneQueue.pop(reqs[j]));
-                    ++popped;
-                }
-                if(nthreads != 0) ++_consumed;   // 取り出した時点で消費したことにする（書き出しの失敗に関わらない）
-
-                writeOne(reqs);
-            }
+        // そろっている numResult 件は先に全部取り出し，捨てる要求の状態を，書き出しの前にすべて確定する．
+        // 書き出しが途中で失敗しても（送信の時間切れなど），スレッドごとの完了キューの数がずれず（#25），捨てた要求は戻らない．
+        // 捨てた要求は，デバイススレッドが完了の列へ移し，TCP スレッドが取り除く
+        // サーバは GC.disable() しているので，取得ごとの配列は GC で作らない
+        auto reqs = alloc.makeArray!(ThreadType.ReceiveRequest)(numResult * nthreads);
+        scope(exit) alloc.dispose(reqs);
+        auto failed = alloc.makeArray!bool(numResult);
+        scope(exit) alloc.dispose(failed);
+        if(reqs.length != numResult * nthreads || failed.length != numResult) {
+            reportf(ErrType.COMMAND_REJECTED, name, "Cannot allocate a receive result; no result returned");
+            writeNoResult();
             return;
         }
-
-        // 諦める．そろっている numResult 件は先に全部取り出し，捨てる要求の状態を，書き出しの前にすべて確定する．
-        // 書き出しが失敗しても，捨てた要求は戻らない．デバイススレッドが完了の列へ移し，TCP スレッドが取り除く
-        auto reqs = new ThreadType.ReceiveRequest[numResult * this.threadList.length];
         size_t popped;
         scope(exit) foreach(ref r; reqs[0 .. popped]) this.disposeReceiveRequest(r);
         foreach(i; 0 .. numResult) {
             foreach(size_t j, ThreadType t; this.threadList) {
-                enforce(t._requestDoneQueue.pop(reqs[i * this.threadList.length + j]));
+                enforce(t._requestDoneQueue.pop(reqs[i * nthreads + j]));
                 ++popped;
             }
         }
-        _consumed += numResult + missing;
-        foreach(size_t i, ThreadType t; this.threadList) {
-            _owed[i] += missing;
-            atomicStore(t._failUpTo, _consumed);
-        }
-        if(shuttingDown)
-            reportf(ErrType.COMMAND_REJECTED, name, "server is shutting down; %llu request(s) abandoned and returned with zero length", missing);
-        else if(notRunning)
-            reportf(ErrType.COMMAND_REJECTED, name, "Receive loop is not running; %llu request(s) abandoned and returned with zero length", missing);
-        else
-            reportf(ErrType.RX_ERROR, name, "No samples for %llu s while waiting for a receive result; %llu request(s) abandoned and returned with zero length",
-                    cast(ulong) rxStallLimit.total!"seconds", missing);
+        if(nthreads != 0) _consumed += numResult + missing;   // スレッドが無いときは結果を作れないので，消費に数えない
 
-        // 足りない分を長さ 0 で返して，結果の数を最小数にそろえる
-        rawWriteValue!ulong(writer, numResult + missing);
-        foreach(i; 0 .. numResult)
-            writeOne(reqs[i * this.threadList.length .. (i + 1) * this.threadList.length]);
-        foreach(_; 0 .. missing) {
-            rawWriteValue!ulong(writer, this._numTotalStreamAllThread);
-            foreach(_2; 0 .. this._numTotalStreamAllThread) rawWriteValue!ulong(writer, 0);
+        if(missing != 0) {
+            foreach(size_t i, ThreadType t; this.threadList) {
+                _owed[i] += missing;
+                atomicStore(t._failUpTo, _consumed);
+            }
+            if(shuttingDown) {
+                reportf(ErrType.COMMAND_REJECTED, name, "server is shutting down; %llu request(s) abandoned and returned with zero length", missing);
+                if(auto m = currentMark()) atomicStore(m.timedOut, true);
+            }
+            else if(threadDead)
+                reportf(ErrType.COMMAND_REJECTED, name, "A device thread of this controller has finished; %llu request(s) abandoned and returned with zero length", missing);
+            else if(notRunning)
+                reportf(ErrType.COMMAND_REJECTED, name, "Receive loop is not running; %llu request(s) abandoned and returned with zero length", missing);
+            else
+                reportf(ErrType.RX_ERROR, name, "No samples for %llu s while waiting for a receive result; %llu request(s) abandoned and returned with zero length",
+                        cast(ulong) rxStallLimit.total!"seconds", missing);
         }
+
+        // 失敗は結果の単位で決める：どれかのスレッドが失敗した要求は，全スレッドの全チャネルを長さ0で返す
+        // （長さの違うチャネルが混ざると，クライアントが配列にできない）．取り出した後でも，
+        // どれかのスレッドが group に失敗の印を立てていれば同じである
+        static bool isFailed(scope ThreadType.ReceiveRequest[] one)
+        {
+            foreach(ref req; one)
+                if(req.failed || (req.group !is null && atomicLoad(req.group.failed))) return true;
+            return false;
+        }
+
+        // 結果の間で group の印が変わると本体の長さがずれるので，先に一度だけ決める
+        foreach(i; 0 .. numResult) failed[i] = isFailed(reqs[i * nthreads .. (i + 1) * nthreads]);
+
+        ulong nStreamers, nChannels;
+        foreach(ThreadType t; this.threadList) {
+            nStreamers += t.streamers.length;
+            nChannels += t._numTotalStream;
+        }
+
+        // Result = 見出し（u64 3 個）+ Part（u64 9 個）x nStreamers + チャネルごとの (u64 長さ + サンプル)
+        ulong bodyLen = ulong.sizeof + (numResult + missing) * (3 * ulong.sizeof + nStreamers * 9 * ulong.sizeof + nChannels * ulong.sizeof);
+        foreach(i; 0 .. numResult) {
+            if(failed[i]) continue;
+            foreach(ref req; reqs[i * nthreads .. (i + 1) * nthreads])
+                foreach(C[] e; cast(C[][]) req.buffer) bodyLen += e.length * C.sizeof;
+        }
+
+        ulong[2] head = [bodyLen, numResult + missing];
+        writer(cast(ubyte[]) head[]);
+
+        // one が null の結果は，諦めて取り出せなかったもの
+        void writeOne(ThreadType.ReceiveRequest[] one, bool fail)
+        {
+            ulong[3] result = [fail ? 1 : 0, 0, nStreamers];   // status，requestCmdSeq（S2），nStreamers
+            writer(cast(ubyte[]) result[]);
+
+            foreach(size_t j, ThreadType t; this.threadList) {
+                size_t ch;
+                foreach(si; 0 .. t.streamers.length) {
+                    immutable numChannel = t.streamers[si].numChannel;
+                    ulong[9] part = 0;      // flags から nGaps までは S5 まで 0
+                    part[8] = numChannel;
+                    writer(cast(ubyte[]) part[]);
+                    foreach(_; 0 .. numChannel) {
+                        C[] e = fail ? null : (cast(C[][]) one[j].buffer)[ch];
+                        rawWriteValue!ulong(writer, e.length);
+                        writer(cast(ubyte[]) e);
+                        ++ch;
+                    }
+                }
+            }
+        }
+
+        foreach(i; 0 .. numResult)
+            writeOne(reqs[i * nthreads .. (i + 1) * nthreads], failed[i]);
+        foreach(_; 0 .. missing)
+            writeOne(null, true);
     }
 
 
@@ -1229,6 +1237,52 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
     {
         T[1] arr = [value];
         writer(cast(ubyte[]) arr[]);
+    }
+}
+
+
+// unittest の命令の書き方：[u64 0][u8 種類][引数]．命令の番号と本体に直して processMessage に渡し，
+// 応答は短い形に直す（要求は 'S'/'F'，取得は [u64 件数]{[u64 本数]{[u64 長さ][サンプル]}}）
+version(unittest) private void rxMsg(Ctrl)(Ctrl ctrl, scope const(ubyte)[] msg, scope void delegate(scope const(ubyte)[]) writer)
+{
+    immutable type = msg[8];
+    auto args = msg[9 .. $];
+    static ubyte[] u64(ulong v) { return (cast(ubyte*) &v)[0 .. 8].dup; }
+
+    switch(type) {
+        case 0b00010001: ctrl.processMessage(Cmd.START, new ubyte[16], writer); break;
+        case 0b00010010: ctrl.processMessage(Cmd.STOP, null, writer); break;
+        case 0b00010011: ctrl.processMessage(Cmd.RX_SET_ALIGN, args, writer); break;
+        case 0b00010100:
+            auto r = BinaryReader(args);
+            writer(cast(const(ubyte)[]) (ctrl.pushReceiveRequest(r.read!ulong) ? "S" : "F"));
+            break;
+        case 0b00010101:    // 引数は max, min の順
+            ubyte[] resp;
+            ctrl.processMessage(Cmd.RX_FETCH, args[8 .. 16] ~ args[0 .. 8], (scope const(ubyte)[] b){ resp ~= b; });
+            auto r = BinaryReader(resp);
+            immutable bodyLen = r.read!ulong;
+            assert(bodyLen == r.length);
+            immutable n = r.read!ulong;
+            ubyte[] dst = u64(n);
+            foreach(_; 0 .. n) {
+                r.read!ulong; r.read!ulong;     // status，requestCmdSeq
+                ulong nch;
+                ubyte[] chs;
+                foreach(__; 0 .. r.read!ulong) {
+                    foreach(___; 0 .. 8) assert(r.read!ulong == 0);
+                    foreach(____; 0 .. r.read!ulong) {
+                        immutable len = r.read!ulong;
+                        chs ~= u64(len) ~ cast(ubyte[]) r.readArray!(Complex!float)(cast(size_t) len);
+                        ++nch;
+                    }
+                }
+                dst ~= u64(nch) ~ chs;
+            }
+            assert(r.length == 0);
+            writer(dst);
+            break;
+        default: ctrl.processMessage(type, args, writer);
     }
 }
 
@@ -1285,25 +1339,18 @@ unittest
 
     ubyte[8] subargsLengthBinary = [0, 0, 0, 0, 0, 0, 0, 0];
 
-    // 命令のオプションの形の検査（#28）．形の壊れた開始は，どのデバイスにも届かない
+    // 形の誤った開始は，どのデバイスにも届かない
     {
         import std.exception : assertThrown;
-        import device.addinfo : putOptArg, CommandTimeInfo;
-        ubyte[] opt;
-        auto app = appender(&opt);
-        app.putOptArg(CommandTimeInfo(123));
-        ubyte[] bad = opt[0 .. 16].dup;     // 時刻のタグで値が 4 バイト
-        bad[0] = 4;
-        ubyte[] msgWith(ubyte[] o, ubyte type) { ubyte[8] l = 0; l[0] = cast(ubyte) o.length; return l[] ~ o ~ [type]; }
-
-        // 停止に付けた正しい形の時刻は，そのまま装置に届くが，無視される（#41）
-        ctrl.processMessage(msgWith(opt, 0b00010010), (const(ubyte)[] buf){});
+        static ubyte[] u64s(ulong[] v...) { return (cast(ubyte[]) v).dup; }
+        ctrl.processMessage(Cmd.STOP, null, (scope const(ubyte)[] buf){});
         Thread.sleep(10.msecs);
         foreach(d; devs) assert(d.state == "stop");
-        assertThrown!Exception(ctrl.processMessage(msgWith(bad, 0b00010001), (const(ubyte)[] buf){}));
+        foreach(bad; [u64s(1), u64s(2, 0), u64s(0, 0, 0)])
+            assertThrown!Exception(ctrl.processMessage(Cmd.START, bad, (scope const(ubyte)[] buf){}));
         Thread.sleep(10.msecs);
         foreach(d; devs) assert(d.state == "stop");
-        ctrl.processMessage(msgWith(opt, 0b00010001), (const(ubyte)[] buf){});
+        ctrl.processMessage(Cmd.START, u64s(1, 123), (scope const(ubyte)[] buf){});
         Thread.sleep(10.msecs);
         foreach(d; devs) assert(d.state == "start");
     }
@@ -1313,14 +1360,14 @@ unittest
         ulong[1] numRecv = [73];
 
         // 受信要求
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])numRecv[], (const(ubyte)[] buf){
+        rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])numRecv[], (const(ubyte)[] buf){
             responseBinary ~= buf;
         });
 
         ulong[2] minmaxRecv = [1, 1];
 
         // 受信結果の取得
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmaxRecv[], (const(ubyte)[] buf){
+        rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmaxRecv[], (const(ubyte)[] buf){
             responseBinary ~= buf;
         });
 
@@ -1355,19 +1402,6 @@ unittest
 
     // ループ送信は再開されている
     foreach(d; devs) assert(d.state == "start");
-
-    // サンプル型の取得
-    ubyte[] respbuf;
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010110], (scope const(ubyte)[] buf){
-        respbuf ~= buf;
-    });
-    writefln("respbuf = %s", respbuf);
-    assert(respbuf.length == (8 + "ComplexFloat32".length));
-    assert(respbuf[0] == "ComplexFloat32".length);
-    foreach(i; 1 .. 8)
-        assert(respbuf[i] == 0);
-
-    assert(cast(char[])respbuf[8 .. $] == "ComplexFloat32");
 }
 
 
@@ -1434,13 +1468,13 @@ unittest
             while(!cond()) { assert(MonoTime.currTime < deadline); Thread.yield(); }
         }
         void send(ubyte type, ulong[] args = []) {
-            ctrl.processMessage(subargsLengthBinary ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){});
+            rxMsg(ctrl, subargsLengthBinary ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){});
         }
         void changeAlign(ulong a) { send(0b00010011, [a]); }
         void request(ulong n) {
             immutable(ubyte)[] resp;
             ulong[1] num = [n];
-            ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[]) num[], (const(ubyte)[] buf){ resp ~= buf; });
+            rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[]) num[], (const(ubyte)[] buf){ resp ~= buf; });
             assert(resp == [cast(ubyte)'S']);
         }
         // 結果を一つ取り出し，最初のストリームの先頭の番号を返す．各ストリームの先頭が al の倍数で，番号が連続していて NaN が無いことを確かめる
@@ -1449,7 +1483,7 @@ unittest
             waitFor(() => ctrl.threadList.all!(t => t._requestDoneQueue.length >= 1));
             immutable(ubyte)[] resp;
             ulong[2] minmax = [1, 1];
-            ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (const(ubyte)[] buf){ resp ~= buf; });
+            rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (const(ubyte)[] buf){ resp ~= buf; });
             auto reader = BinaryReader(resp);
             assert(reader.read!ulong == 1);
             assert(reader.read!ulong == ctrl._numTotalStreamAllThread);
@@ -1607,10 +1641,10 @@ unittest
     immutable(ubyte)[] request(ulong n) {
         immutable(ubyte)[] resp;
         ulong[1] num = [n];
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ resp ~= buf; });
+        rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ resp ~= buf; });
         if(resp == [cast(ubyte)'S']) {
             ulong[2] minmax = [1, 1];
-            ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmax[], (const(ubyte)[] buf){ resp ~= buf; });
+            rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmax[], (const(ubyte)[] buf){ resp ~= buf; });
         }
         return resp;
     }
@@ -1627,11 +1661,11 @@ unittest
 
     // 変更の後の要求は新しい alignSize で録る．0 は断られ，前の値が残る
     ulong[1] newAlign = [32];
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) newAlign[], (const(ubyte)[] buf){});
+    rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) newAlign[], (const(ubyte)[] buf){});
     request(30);
     assert(dev.lastAlignSize == 32);
     newAlign[0] = 0;
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) newAlign[], (const(ubyte)[] buf){});
+    rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) newAlign[], (const(ubyte)[] buf){});
     request(30);
     assert(dev.lastAlignSize == 32);
 
@@ -1642,12 +1676,12 @@ unittest
     {
         ulong[1] num = [50];
         immutable(ubyte)[] resp;
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ resp ~= buf; });
+        rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ resp ~= buf; });
         assert(resp == [cast(ubyte)'S']);
         while(ctrl.threadList[0]._requestDoneQueue.length == 0) Thread.yield();    // 結果が見えた
         assert(errlog.testCount(ErrType.CAPTURE_FAILED, "TestCapture", "Capture failed: test reason") == 1);
         ulong[2] minmax = [1, 1];
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmax[], (const(ubyte)[] buf){ resp ~= buf; });
+        rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])minmax[], (const(ubyte)[] buf){ resp ~= buf; });
         reader = BinaryReader(resp);
         assert(reader.read!ubyte == 'S');
         assert(reader.read!ulong == 1);
@@ -1666,8 +1700,8 @@ unittest
 
     // 知らないコマンド
     errlog.resetForTest();
-    ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0xEE], (const(ubyte)[] buf){});
-    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCaptureController", "Unknown msgtype 238") == 1);
+    rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0xEE], (const(ubyte)[] buf){});
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "TestCaptureController", "Unknown command 0xEE") == 1);
 
     // 待ち行列が満杯のとき（デバイススレッドを止めて，要求を積み続ける）
     ctrl.pauseDeviceThreads();
@@ -1679,7 +1713,7 @@ unittest
     foreach(i; 0 .. 5000) {
         ulong[1] num = [1];
         r1 = null;
-        ctrl.processMessage(subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ r1 ~= buf; });
+        rxMsg(ctrl, subargsLengthBinary ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] buf){ r1 ~= buf; });
         if(r1 == [cast(ubyte)'F']) break;
         ++accepted;
     }
@@ -1726,7 +1760,7 @@ unittest
     ubyte[8] sub = 0;
     foreach(_; 0 .. 2) {
         ulong[1] num = [25];
-        ctrl.processMessage(sub ~ [cast(ubyte)0b00010100] ~ cast(ubyte[]) num[], (scope const(ubyte)[] buf){});
+        rxMsg(ctrl, sub ~ [cast(ubyte)0b00010100] ~ cast(ubyte[]) num[], (scope const(ubyte)[] buf){});
     }
     immutable deadline = MonoTime.currTime + 10.seconds;
     while(!ctrl.threadList.all!(t => t._requestDoneQueue.length >= 2)) {
@@ -1739,8 +1773,10 @@ unittest
     size_t calls;
     bool thrown;
     try {
-        ctrl.processMessage(sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (scope const(ubyte)[] buf){
-            if(++calls == 4) throw new Exception("send failed");
+        // 本体の書き出しは，長さと件数，結果の見出し，Part，チャネルの長さ，サンプルの順
+        ulong[2] args = [1, 1];
+        ctrl.processMessage(Cmd.RX_FETCH, cast(ubyte[]) args[], (scope const(ubyte)[] buf){
+            if(++calls == 5) throw new Exception("send failed");
         });
     } catch(Exception e) { thrown = true; }
     assert(thrown);
@@ -1748,7 +1784,7 @@ unittest
     // どのスレッドにも 2 件目だけが残っている
     foreach(k; 0 .. ctrl.threadList.length) assert(ctrl.threadList[k]._requestDoneQueue.length == 1);
     ubyte[] resp;
-    ctrl.processMessage(sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (scope const(ubyte)[] buf){ resp ~= buf; });
+    rxMsg(ctrl, sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[]) minmax[], (scope const(ubyte)[] buf){ resp ~= buf; });
     auto reader = BinaryReader(resp);
     assert(reader.read!ulong == 1);
     assert(reader.read!ulong == 2);
@@ -1820,7 +1856,7 @@ unittest
     ubyte[8] sub = 0;
     immutable(ubyte)[] send(ubyte type, ulong[] args = []) {
         immutable(ubyte)[] resp;
-        ctrl.processMessage(sub ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){ resp ~= buf; });
+        rxMsg(ctrl, sub ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){ resp ~= buf; });
         return resp;
     }
     immutable(ubyte)[] request(ulong n) { return send(0b00010100, [n]); }
@@ -1945,7 +1981,7 @@ unittest
     ubyte[8] sub = 0;
     void changeAlign(ulong a) {
         ulong[1] arg = [a];
-        ctrl.processMessage(sub ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) arg[], (scope const(ubyte)[] buf){});
+        rxMsg(ctrl, sub ~ [cast(ubyte)0b00010011] ~ cast(ubyte[]) arg[], (scope const(ubyte)[] buf){});
     }
     errlog.resetForTest();
     changeAlign(1000);
@@ -2032,7 +2068,7 @@ version(unittest)
     {
         immutable(ubyte)[] resp;
         ubyte[8] sub = 0;
-        ctrl.processMessage(sub ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){ resp ~= buf; });
+        rxMsg(ctrl, sub ~ [type] ~ cast(ubyte[]) args, (scope const(ubyte)[] buf){ resp ~= buf; });
         return resp;
     }
 
@@ -2415,7 +2451,7 @@ unittest
         try {
             ubyte[8] sub = 0;
             ulong[2] mm = [1, 1];
-            ctrl.processMessage(sub ~ [fetchCmd] ~ cast(ubyte[]) mm[], (scope const(ubyte)[] buf){ throw new Exception("send failed"); });
+            ctrl.processMessage(Cmd.RX_FETCH, cast(ubyte[]) mm[], (scope const(ubyte)[] buf){ throw new Exception("send failed"); });
         } catch(Exception e) { thrown = true; }
         assert(thrown);
         rxSend(ctrl, start);
@@ -2463,7 +2499,7 @@ unittest
         atomicStore(stop_signal_called, false);
         atomicStore(devs[0].flow, true);
         rxWaitFor(() => ctrl.threadList[0]._requestDoneQueue.length >= 1);
-        ctrl.processMessage(zero8[] ~ [stop], (scope const(ubyte)[] buf){});
+        rxMsg(ctrl, zero8[] ~ [stop], (scope const(ubyte)[] buf){});
         ctrl.dropOwed();
         assert(rxPendingBytes_ == base);
     }
@@ -2645,7 +2681,7 @@ version(unittest)
         ubyte[8] sub = 0;
         immutable(ubyte)[] resp;
         ulong[1] num = [n];
-        ctrl.processMessage(sub ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] b){ resp ~= b; });
+        rxMsg(ctrl, sub ~ [cast(ubyte)0b00010100] ~ cast(ubyte[])num[], (const(ubyte)[] b){ resp ~= b; });
         return resp == [cast(ubyte)'S'];
     }
 
@@ -2670,7 +2706,7 @@ version(unittest)
         immutable(ubyte)[] resp;
         waitFor({
             resp = null;
-            ctrl.processMessage(sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])mm[], (const(ubyte)[] b){ resp ~= b; });
+            rxMsg(ctrl, sub ~ [cast(ubyte)0b00010101] ~ cast(ubyte[])mm[], (const(ubyte)[] b){ resp ~= b; });
             return BinaryReader(resp).read!ulong == 1;
         }, "a receive result");
         auto r = BinaryReader(resp);
@@ -2692,7 +2728,7 @@ version(unittest)
     private void gridSend(CyclicRXController!(Complex!float) ctrl, ubyte msgtype)
     {
         ubyte[8] sub = 0;
-        ctrl.processMessage(sub ~ [msgtype], (const(ubyte)[]){});
+        rxMsg(ctrl, sub ~ [msgtype], (const(ubyte)[]){});
     }
 
     private bool gridIs(Complex!float[] a, ulong first)
@@ -2767,7 +2803,7 @@ unittest
 
     ubyte[8] sub = 0;
     ulong[1] newAlign = [10];
-    ctrl.processMessage(sub ~ [cast(ubyte)0b00010011] ~ cast(ubyte[])newAlign[], (const(ubyte)[]){});
+    rxMsg(ctrl, sub ~ [cast(ubyte)0b00010011] ~ cast(ubyte[])newAlign[], (const(ubyte)[]){});
     res = gridRequest(ctrl, 10);
     assert(res.length == 1 && res[0].length == 10);
     immutable first = cast(ulong) res[0][0].re;
@@ -3280,4 +3316,61 @@ unittest
         }
         if(variant == 2) assert(atomicLoad(plain.stops) == 1);     // 諦めるときは，始め直せないストリーマーも普通の stop で止める
     }
+}
+
+
+// 積むのは全部か無しか：1 本の列に空きが後始末の分（2 つ）しかなければ，どのスレッドにも積まず，alignSize も変えない
+unittest
+{
+    import core.thread : Thread;
+    import errlog;
+
+    errlog.resetForTest();
+    auto ctrl = new RxCtrl();
+    ctrl.setup("S1Full", [cast(IStreamer) new FlowReceiver(1), new FlowReceiver(1)], ["alignSize": JSONValue(10), "initStreaming": JSONValue(false)]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+    ctrl.pauseDeviceThreads();
+    scope(exit) ctrl.resumeDeviceThreads();    // killDeviceThreads より先に動く
+    waitFor({ return ctrl.threadList[0].state == IControllerThread.State.PAUSE && ctrl.threadList[1].state == IControllerThread.State.PAUSE; }, "pause");
+
+    static bool noop(Thread)(Thread t) { return t.invoke(function(CyclicRXControllerThread!(Complex!float) th) @nogc {}); }
+    while(ctrl.threadList[1].hasRoomForCommand) assert(noop(ctrl.threadList[1]));
+    immutable pushed0 = ctrl.threadList[0].tasksPushed, pushed1 = ctrl.threadList[1].tasksPushed;
+
+    ulong[1] newAlign = [32];
+    ctrl.processMessage(Cmd.RX_SET_ALIGN, cast(ubyte[]) newAlign[], (scope const(ubyte)[] buf){});
+    ulong[2] now = [0, 0];
+    ctrl.processMessage(Cmd.START, cast(ubyte[]) now[], (scope const(ubyte)[] buf){});
+    assert(ctrl._alignSize == 10);
+    assert(ctrl.threadList[0].tasksPushed == pushed0 && ctrl.threadList[1].tasksPushed == pushed1);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "S1Full", "task queue full; command dropped") == 2);
+
+    // 後始末の停止は，空けてある 2 つに積める
+    assert(noop(ctrl.threadList[1]) && noop(ctrl.threadList[1]));
+    assert(!noop(ctrl.threadList[1]));
+}
+
+
+// 取得の待ちの最中にデバイススレッドが終わったら，諦めて返る
+unittest
+{
+    import core.thread : Thread;
+    import core.time : msecs;
+    import errlog;
+
+    errlog.resetForTest();
+    auto dev = new FlowReceiver(1);
+    atomicStore(dev.flow, false);    // サンプルが来ないので，要求は終わらない
+    auto ctrl = new RxCtrl();
+    ctrl.setup("S1Dead", [cast(IStreamer) dev], ["alignSize": JSONValue(10), "initStreaming": JSONValue(true)]);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+    assert(ctrl.pushReceiveRequest(100));
+
+    auto killer = new Thread({ Thread.sleep(100.msecs); ctrl.killDeviceThreads(); }).start();
+    ulong[2] minmax = [1, 1];
+    ctrl.processMessage(Cmd.RX_FETCH, cast(ubyte[]) minmax[], (scope const(ubyte)[] buf){});
+    killer.join();
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "S1Dead", "A device thread of this controller has finished") == 1);
 }

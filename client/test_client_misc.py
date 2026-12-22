@@ -1,9 +1,8 @@
-"""onTime，sigdatafmt.compress，消した旧クラス，docs/v3.md の例の自己試験．サーバもハードウェアも要らない．
+"""sigdatafmt.compress と，SimpleMockClient，消した旧クラスの自己試験．サーバもハードウェアも要らない．
 
     python3 client/test_client_misc.py
 """
 import os
-import socket
 import sys
 import zlib
 
@@ -21,14 +20,6 @@ def raises(exc, fn, *a, text=None):
         return
     raise AssertionError(f"{fn.__name__}{a} did not raise {exc.__name__}")
 
-
-# onTime
-assert ezsdr.onTime(0.2).hex() == "0800000000000000" "af02c016" "00c2eb0b00000000"
-assert ezsdr.onTime(0) == ezsdr.onTime(-1e-10)
-raises(ValueError, ezsdr.onTime, -0.1, text="must not be negative")
-raises(ValueError, ezsdr.onTime, -1, text="must not be negative")
-raises(ValueError, ezsdr.onTime, float("nan"))
-raises(OverflowError, ezsdr.onTime, float("inf"))
 
 # compress / decompress
 rng = np.random.default_rng(0)
@@ -67,68 +58,5 @@ assert m.receive(100).shape == (1, 100)
 assert not hasattr(ezsdr.SimpleMockClient, "skipRx")
 assert not hasattr(ezsdr, "SimpleClientWithTimeSeriesPlot")
 assert not hasattr(ezsdr, "plotTimeSeries")
-
-
-# docs/v3.md の「生のソケットで送る」例と同じ
-def sendVersion(sock):
-    sock.sendall(len(b"3.0.11").to_bytes(2, 'little'))
-    sock.sendall(b"3.0.11")
-
-
-def sendMessage(sock, target, message):
-    target = target.encode(encoding="utf-8")
-    sock.sendall(len(target).to_bytes(2, 'little'))
-    sock.sendall(target)
-    sock.sendall(len(message).to_bytes(8, 'little'))
-    sock.sendall(message)
-
-
-def sendCommand(sock, target, cmdid, cmdbin, options):
-    msg = len(options).to_bytes(8, 'little')
-    msg += options
-    msg += cmdid.to_bytes(1, 'little')
-    msg += cmdbin
-    sendMessage(sock, target, msg)
-
-
-def recvAll(sock, peer):
-    peer.shutdown(socket.SHUT_WR)
-    buf = b""
-    while True:
-        d = sock.recv(65536)
-        if not d:
-            return buf
-        buf += d
-
-
-txsignal = np.ones(1024)
-a, b = socket.socketpair()
-sendVersion(a)
-sendCommand(a, "TX0", 0b00010000, len(txsignal).to_bytes(8, 'little') + txsignal.astype(np.complex64).tobytes(), b'')
-sendCommand(a, "TX0", 0b00010001, b'', b'')
-raw = recvAll(b, a)
-a.close()
-b.close()
-
-# ezsdr.py が同じ命令で作るバイト列
-a, b = socket.socketpair()
-client = ezsdr.EzSDRClient(None, 0, errors="ignore")
-client.sock = a
-sigdatafmt.writeStringToSock(a, client.ifaceVersion)   # EzSDRClient.__enter__ が接続の直後に送るもの（errors="ignore" の経路）
-tx = ezsdr.CyclicTransmitter(client, "TX0")
-with client:    # 外側で入っておき，命令ごとに接続が閉じないようにする
-    tx.setTransmitSignal(txsignal.reshape(1, -1))
-    tx.startTransmitLoop()
-expected = b""    # with を出るとクライアントが接続を閉じるので，EOF まで読める
-while True:
-    d = b.recv(65536)
-    if not d:
-        break
-    expected += d
-# docs/v3.md のバイト列の説明と一致する
-head = bytes([0x06, 0x00, 0x33, 0x2e, 0x30, 0x2e, 0x31, 0x31, 0x03, 0x00, 0x54, 0x58, 0x30,
-              0x11, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x00, 0x04, 0, 0, 0, 0, 0, 0])
-assert raw.startswith(head), raw[:45].hex()
-assert raw == expected, (raw[:40].hex(), expected[:40].hex())
 
 print("all passed")

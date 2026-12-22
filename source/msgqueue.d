@@ -455,6 +455,8 @@ struct SharedTaskList(Flag!"locked" locked = Yes.locked)
 
 
     size_t length() shared const @nogc { return _list.length; }
+    static if(!locked)
+        size_t capacity() shared const @nogc { return _list.capacity; }
     bool empty() shared const @nogc { return _list.empty; }
 
 

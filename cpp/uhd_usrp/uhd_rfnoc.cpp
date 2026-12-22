@@ -414,6 +414,7 @@ struct TxReplayStreamer : Streamer
 
     void checkError()
     {
+        ezsdr::UnmarkedReports const unmarked;
         for(uint32_t i = 0; i < this->num_channels; ++i){
             uhd::async_metadata_t async_md;
             bool has_md = this->replay_ctrl[i]->get_play_async_metadata(async_md, 0);

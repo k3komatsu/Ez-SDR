@@ -251,7 +251,15 @@ if(isShareable!T)
     }
 
 
-    size_t length() shared const { return _wpos - _rpos; }
+    // rpos を先に読む（wpos を先に読むと，その間に取り出しが進んで引き算が負になる）
+    size_t length() shared const
+    {
+        immutable rpos = _rpos.atomicLoad!(MemoryOrder.acq);
+        return _wpos.atomicLoad!(MemoryOrder.acq) - rpos;
+    }
+
+
+    size_t capacity() shared const { return _data.length; }
 
 
     // 積む側が公開した分まで確実に見える長さ（消費する側のスレッドで使う）

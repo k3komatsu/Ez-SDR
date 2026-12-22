@@ -9,6 +9,8 @@
 // (it takes a spinlock and could deadlock). A non-null pointer must point to a NUL-terminated string
 // valid for the duration of the call.
 extern "C" void ezsdrReportError(uint32_t type, char const* source, char const* msg) noexcept;
+// このスレッドの命令の印を入れ替えて前の印を返す（source/errlog.d）
+extern "C" void* ezsdrSetReportMark(void* mark) noexcept;
 
 namespace ezsdr {
 enum ErrType : uint32_t {
@@ -24,6 +26,14 @@ enum ErrType : uint32_t {
     RX_ERROR           = 10,
     CAPTURE_FAILED     = 11,
     DEVICE_ERROR       = 12,
+};
+
+// 送信の通知を読む間は，命令の印を外す（通知の記録は，命令の応答に載せない）
+struct UnmarkedReports {
+    void* prev = ezsdrSetReportMark(nullptr);
+    UnmarkedReports() = default;
+    UnmarkedReports(UnmarkedReports const&) = delete;
+    ~UnmarkedReports() { ezsdrSetReportMark(prev); }
 };
 
 // Helpers for the C++ device code. None of them throws except cat().

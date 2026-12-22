@@ -17,6 +17,8 @@ import device;
 import utils;
 import multithread;
 import types;
+import stopflag : stop_signal_called;
+import errlog : CommandMark, currentMark, setMark, retain, release;
 
 
 /++
@@ -58,7 +60,60 @@ interface IController
     /// limit に達したら待つのをやめて true を返す．一時停止中のスレッドがあれば limit まで待つ．
     bool syncDeviceThreads(Duration limit);
 
-    void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter);
+    /// FINISH になった，または死んだデバイススレッドがあるか
+    bool anyDeviceThreadFinished();
+
+    /// processMessage の中で待つ処理が打ち切りに使う終了の合図
+    void setStopFlag(shared(bool)* stop);
+
+    /// コントローラ宛ての命令（0x20 以上）の「積む」段．作業はデバイススレッドに積み，完了は待たない．
+    /// 応答の本体があれば，先頭に本体の長さ（u64）を付けて responseWriter に書く．呼び出し側は最初の書き込みの前に完了を待つ．
+    /// 本体の形の誤りは Exception を投げる
+    void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) responseWriter);
+}
+
+
+/// 命令の番号（v3.1 の設計 §2.4）
+enum Cmd : uint
+{
+    LOG_READ = 0x02,
+    DEV_SET_PARAM = 0x1E,   // 実装の途中だけの仮の命令（S4 で消す）
+    DEV_GET_PARAM = 0x1F,
+    START = 0x20,
+    STOP = 0x21,
+    TX_SET_SIGNAL = 0x30,
+    RX_REQUEST = 0x40,
+    RX_FETCH = 0x41,
+    RX_SET_ALIGN = 0x42,
+}
+
+
+/// 作業の列のうち，後始末の停止のために空けておく数
+enum size_t cleanupSlots = 2;
+
+
+/// START の本体（u64 flags（bit0 ＝ 時刻つき），u64 atNs）を，デバイスへ渡すオプションの形にする．時刻なしは空
+UniqueArray!ubyte parseStartArgs(scope const(ubyte)[] payload)
+{
+    import device.addinfo : putOptArg, CommandTimeInfo;
+
+    enforce(payload.length == 16, "START: the payload must be u64 flags and u64 atNs");
+    auto reader = BinaryReader(payload);
+    immutable flags = reader.read!ulong;
+    immutable atNs = reader.read!ulong;
+    enforce(flags <= 1, "START: unknown flags");
+    if(flags == 0) return typeof(return).init;
+
+    static struct Sink {
+        ubyte[20] buf;
+        size_t len;
+        void put(scope const(ubyte)[] b) { buf[len .. len + b.length] = b[]; len += b.length; }
+    }
+    Sink sink;
+    sink.putOptArg(CommandTimeInfo(atNs));
+    auto dst = makeUniqueArray!ubyte(sink.len);
+    dst.array[] = sink.buf[0 .. sink.len];
+    return move(dst);
 }
 
 
@@ -131,6 +186,9 @@ interface IControllerThread
 
     /// このスレッドの動作を再開する
     void resume() shared;
+
+    /// 普通の命令の作業を積めるか（後始末用の空き cleanupSlots は使わない）
+    bool hasRoomForCommand() shared @nogc;
 
     /// invoke で積めたタスクの数と，実行し終えたタスクの数（syncDeviceThreads が比べる）
     ulong tasksPushed() shared @nogc;
@@ -304,20 +362,33 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     ulong tasksDone() shared @nogc { return atomicLoad(_tasksDone); }
 
 
+    bool hasRoomForCommand() shared @nogc { return _taskList.capacity - _taskList.length > cleanupSlots; }
+
+
     bool invoke(this T, Callable, U...)(Callable fn, auto ref U args) shared @nogc
     {
-        static void impl(ref Callable fn, ref T this_, ref U args)
+        static void impl(ref Callable fn, ref T this_, ref shared(CommandMark*) smark, ref U args)
         {
             auto self = cast(Unqual!T) this_;
             auto base = cast(ControllerThreadImpl) self;
+            // 作業の中の記録には，積んだ命令の印を付ける
+            auto mark = cast(CommandMark*) smark;
+            auto prev = setMark(mark);
             // kill のあとのタスク（開始など）は実行しない．数だけ進めて，syncDeviceThreads が止まらないようにする
             if(!atomicLoad(base._killSwitch)) fn(self, args);
+            setMark(prev);
+            // fn が投げたときは手放さない（スレッドが死ぬ．待つ側は anyDeviceThreadFinished で気づく）
+            // 数を先に進める．印が手放されて応答が出たときには，tasksDone == tasksPushed が見える
             atomicOp!"+="(base._tasksDone, 1);   // pause のタスクは fn の中で止まるので，再開まで進まない
+            release(mark);
         }
 
         // 積む側は TCP スレッドだけ．syncDeviceThreads はこの数を見て，それまでのタスクの完了を待つ
-        immutable pushed = _taskList.push(&impl, move(fn), cast(T) this, forward!args);
+        auto mark = currentMark();
+        retain(mark);
+        immutable pushed = _taskList.push(&impl, move(fn), cast(T) this, cast(shared) mark, forward!args);
         if(pushed) atomicOp!"+="(_tasksPushed, 1);
+        else release(mark);
         return pushed;
     }
 
@@ -380,6 +451,8 @@ shared(IDevice)[] shutdownControllers(IController[] ctrls, Duration limit)
 
 class ControllerImpl(CtrlThread : IControllerThread) : IController
 {
+    protected shared(bool)* _stopFlag = &stop_signal_called;
+
     import std.experimental.allocator.mallocator;
     import std.experimental.allocator;
 
@@ -402,6 +475,30 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
     {
         import errlog : report, ErrType;
         report(ErrType.COMMAND_REJECTED, _name, "task queue full; command dropped");
+    }
+
+
+    /// 全スレッドの列に普通の命令を積めるか．積むのは全部か無しかなので，積む前に確かめる
+    /// （積む側は TCP スレッドだけなので，確かめてから積むまでに空きは減らない）
+    bool roomForCommand()
+    {
+        foreach(t; _threads)
+            if(!t.hasRoomForCommand) {
+                this.reportQueueFull();
+                return false;
+            }
+        return true;
+    }
+
+
+    void setStopFlag(shared(bool)* stop) { _stopFlag = stop; }
+
+
+    bool anyDeviceThreadFinished()
+    {
+        foreach(t; _threads)
+            if(t.finished) return true;
+        return false;
     }
 
 
@@ -473,7 +570,7 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
 
 
     abstract
-    void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter);
+    void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) responseWriter);
 
 
     bool syncDeviceThreads(Duration limit)
@@ -598,7 +695,7 @@ unittest
                 thread.start(s !is null ? true : false);
             }
         }
-        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter) {}
+        override void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) responseWriter) {}
     }
 
     // 別スレッドの処理を待つ．固定の 1 ms では，負荷が高いと間に合わずに落ちることがあった
@@ -804,7 +901,7 @@ unittest
                 t.start(true);
             }
         }
-        override void processMessage(scope const(ubyte)[] msgbuf, void delegate(scope const(ubyte)[]) responseWriter) {}
+        override void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) responseWriter) {}
     }
 
     static bool waitUntil(scope bool delegate() cond)
@@ -934,11 +1031,4 @@ unittest // 例外でデバイススレッドが終わるとき，記録簿に D
     t2.start(true);
     assert(t2.getThread.join(false) is boomErr);
     assert(errlog.testCount(ErrType.DEVICE_EXCEPTION, "DyingErrCtrl", "error in tick") == 1);
-}
-
-
-enum PredefinedCommandIDs : ubyte
-{
-    PAUSE_DEV_THREAD_WITH_OPTARGS = 0b_1000_0000,
-    RESUME_DEV_THREAD_WITH_OPTARGS,
 }
