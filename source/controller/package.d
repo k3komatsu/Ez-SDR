@@ -77,6 +77,7 @@ interface IController
 enum Cmd : uint
 {
     LOG_READ = 0x02,
+    WAIT = 0x05,
     DEV_SET_PARAM = 0x1E,   // 実装の途中だけの仮の命令（S4 で消す）
     DEV_GET_PARAM = 0x1F,
     START = 0x20,
@@ -387,7 +388,10 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
         auto mark = currentMark();
         retain(mark);
         immutable pushed = _taskList.push(&impl, move(fn), cast(T) this, cast(shared) mark, forward!args);
-        if(pushed) atomicOp!"+="(_tasksPushed, 1);
+        if(pushed) {
+            atomicOp!"+="(_tasksPushed, 1);
+            if(mark !is null) ++mark.pushed;
+        }
         else release(mark);
         return pushed;
     }

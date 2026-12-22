@@ -108,6 +108,29 @@ assert srv.requests == [(0x21, 0, "TX0", b""), (0x02, 0, "", struct.pack("<Q", 4
 assert records[0] == ezsdr.ErrorRecord(5, "COMMAND_REJECTED", 2, 7, 10, 20, None, None, "TX0", "断りました")
 assert records[1].type == 99 and records[1].devFirstNs == 123
 
+# batch：NOWAIT の ACCEPTED と，WAIT の Entry の読み取り
+def entry(cmdSeq, cmd, status, flags, target, body=b""):
+    return struct.pack("<QIIII", cmdSeq, cmd, status, flags, 0) + string(target) + struct.pack("<Q", len(body)) + body
+
+
+waited = struct.pack("<Q", 2) + entry(3, 0x20, 0, 0, "TX0") + entry(4, 0x21, 1, 1, "RX0", b"ab")
+srv = FakeServer(hello(0, "v"), [
+    response(0x20, 3, cmdSeq=3),
+    response(0x05, 1, [record(9, 1, 1, 4, "RX0", "x")], body=waited),
+])
+with ezsdr.EzSDRClient("127.0.0.1", srv.port) as client:
+    r = client.call(0x20, "TX0", flags=ezsdr.NOWAIT)
+    assert (r.status, r.cmdSeq, r.records, r.body) == (ezsdr.ACCEPTED, 3, [], b"")
+    r = client.call(0x05)
+    assert r.status == ezsdr.ERROR and r.records[0].cmdSeq == 4
+    assert ezsdr.parseWait(r.body) == [ezsdr.WaitEntry(3, 0x20, ezsdr.OK, 0, "TX0", b""),
+                                       ezsdr.WaitEntry(4, 0x21, ezsdr.ERROR, 1, "RX0", b"ab")]
+srv.join(5)
+assert srv.requests == [(0x20, ezsdr.NOWAIT, "TX0", b""), (0x05, 0, "", b"")]
+for bad, text in ((waited[:-1], "entry body"), (waited[:20], "truncated WAIT body"), (b"", "truncated WAIT body"),
+                  (waited + b"\0", "trailing")):
+    raises(ConnectionError, lambda: ezsdr.parseWait(bad), text)
+
 # 断りの返事と，挨拶の無い古いサーバ
 srv = FakeServer(hello(1, "no old clients"))
 raises(ConnectionError, ezsdr.EzSDRClient("127.0.0.1", srv.port).__enter__, "no old clients")

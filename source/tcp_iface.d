@@ -348,6 +348,7 @@ void eventIOLoop(C, Alloc)(
                     try {
                         if(!greet(client, sendTimeout, stop_signal_called))
                             continue Lconnect;
+                        scope(exit) dispatcher.dropPending();
 
                         console.writeln("Client connected. Waiting for message...");
 
@@ -677,13 +678,14 @@ version(unittest)
     shared bool workGate;       // false の間，WorkController の mode 2 の作業は戻らない
     shared size_t workDone;
 
-    // デバイススレッドを一本持つコントローラ．0x80 の本体の 1 バイト目で，作業の中でする事を選ぶ
+    // デバイススレッドを一本持つコントローラ．0x80 と NOWAIT が効く命令の本体の 1 バイト目で，作業の中でする事を選ぶ
     class WorkController : ControllerImpl!ErrTestThread
     {
         size_t numThreads = 1;
         override void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) writer)
         {
-            if(cmd != 0x80 || !this.roomForCommand()) return;
+            immutable known = cmd == 0x80 || cmd == Cmd.START || cmd == Cmd.STOP || cmd == Cmd.TX_SET_SIGNAL || cmd == Cmd.RX_SET_ALIGN;
+            if(!known || !this.roomForCommand()) return;
             this.threadList[0].invoke(function(ErrTestThread t, ubyte mode) @nogc {
                 final switch(mode) {
                     case 0:     // 命令の記録と，非同期の種類
@@ -766,7 +768,7 @@ version(unittest)
         Thread th;
         TcpSocket client;
         ErrTestController ctrl;
-        WorkController work;
+        WorkController work, work2;
         IController[string] extra;      // start の前に入れると，その名前で届く
         LocalRef!(shared(IDevice))[string] devs;
         Duration retryInterval = 10.seconds;
@@ -779,8 +781,11 @@ version(unittest)
             work = new WorkController();
             work.setup("WORK", null, null);
             work.spawnDeviceThreads();
+            work2 = new WorkController();
+            work2.setup("WORK2", null, null);
+            work2.spawnDeviceThreads();
             th = new Thread({
-                IController[string] cs = ["TEST": cast(IController) ctrl, "WORK": cast(IController) work, "THROW": cast(IController) new ThrowController(),
+                IController[string] cs = ["TEST": cast(IController) ctrl, "WORK": cast(IController) work, "WORK2": cast(IController) work2, "THROW": cast(IController) new ThrowController(),
                     "ERR": cast(IController) new ErrorController(), "BIG": cast(IController) new BigWriteController()];
                 foreach(k, v; extra) cs[k] = v;
                 auto dispatcher = new MessageDispatcher(devs, cs);
@@ -853,6 +858,7 @@ version(unittest)
             atomicStore(stop, true);
             th.join();
             work.killDeviceThreads(2.seconds);
+            work2.killDeviceThreads(2.seconds);
         }
 
         void send(uint cmd, string target, const(ubyte)[] payload = null, uint flags = 0)
@@ -861,12 +867,24 @@ version(unittest)
             client.rawWriteBuffer(bytesOf!ulong(f.length) ~ f);
         }
 
+        // 別のスレッドの GC の合図で receive が EINTR で戻っても，読み続ける
+        void readAll(ubyte[] buf)
+        {
+            import core.stdc.errno : errno, EINTR;
+            while(buf.length) {
+                immutable n = client.receive(buf);
+                if(n == Socket.ERROR && errno == EINTR) continue;
+                assert(n > 0, "no reply");
+                buf = buf[n .. $];
+            }
+        }
+
         TestReply recv()
         {
-            immutable n = client.rawReadValue!ulong();
-            assert(!n.isNull, "no reply");
-            auto buf = new ubyte[cast(size_t) n.get];
-            assert(client.rawReadBuffer(buf) == buf.length);
+            ulong[1] n;
+            readAll(cast(ubyte[]) n[]);
+            auto buf = new ubyte[cast(size_t) n[0]];
+            readAll(buf);
             auto r = BinaryReader(buf);
             TestReply p;
             p.cmd = r.read!uint;
@@ -880,6 +898,34 @@ version(unittest)
             assert(r.length == len);
             p.body_ = r.buffer.dup;
             return p;
+        }
+
+        // WAIT を送り，(応答, Entry の並び) を返す
+        static struct Entry { ulong cmdSeq; uint cmd, status, flags; string target; }
+
+        Entry[] wait(out TestReply p)
+        {
+            p = call(Cmd.WAIT, "");
+            return entries(p);
+        }
+
+        static Entry[] entries(TestReply p)
+        {
+            auto r = BinaryReader(p.body_);
+            Entry[] dst;
+            foreach(i; 0 .. r.read!ulong) {
+                Entry e;
+                e.cmdSeq = r.read!ulong;
+                e.cmd = r.read!uint;
+                e.status = r.read!uint;
+                e.flags = r.read!uint;
+                r.read!uint;
+                e.target = r.tryDeserializeArray!char.get.idup;
+                assert(r.read!ulong == 0);      // 本体は空
+                dst ~= e;
+            }
+            assert(r.length == 0);
+            return dst;
         }
 
         TestReply call(uint cmd, string target, const(ubyte)[] payload = null, uint flags = 0)
@@ -964,9 +1010,11 @@ unittest // 形の誤りは ERROR で，接続は切れない．cmdSeq は増え
     error(srv.call(0x1E, "TEST"), "Invalid target: a device name is required");
     error(srv.call(Cmd.LOG_READ, "TEST", bytesOf!ulong(0)), "A server command takes no target");
     error(srv.call(Cmd.LOG_READ, "", [1, 2]), "LOG_READ: the payload must be u64 since");
-    error(srv.call(0x05, ""), "Unknown command");
+    error(srv.call(0x05, "TEST"), "A server command takes no target");
+    error(srv.call(0x05, "", [1]), "WAIT takes no payload");
+    error(srv.call(0x03, ""), "Unknown command");
     error(srv.call(0x100, "TEST"), "Unknown command");
-    error(srv.call(0x80, "TEST", null, 1), "Unsupported command flags");
+    error(srv.call(0x80, "TEST", null, 2), "Unsupported command flags");
     error(srv.call(0x80, "THROW"), "boom from controller");
 
     // 枠の頭が欠けている
@@ -1051,6 +1099,138 @@ unittest // 終了したデバイススレッドのコントローラへの命�
     auto p = srv.call(0x80, "WORK", [0]);
     assert(p.status == 1 && p.has("A device thread of this controller has finished"));
     assert(MonoTime.currTime - t0 < 3.seconds);
+}
+
+
+unittest // batch：NOWAIT は ACCEPTED．コントローラの間は並行，中は積んだ順．WAIT の Entry と記録は cmdSeq で合う
+{
+    atomicStore(workGate, false);
+    ErrTestServer srv;
+    srv.start(8094);
+    scope(exit) srv.stopAndJoin();
+    errlog.resetForTest();
+    immutable done = atomicLoad(workDone);
+
+    TestReply p;
+    assert(srv.wait(p).length == 0 && p.status == 0);
+    // 積んだ作業が済むのを待つ
+    void drain() { auto t = srv.work.threadList[0]; while(t.tasksDone != t.tasksPushed) Thread.sleep(1.msecs); }
+
+    // WORK の作業を塞いだまま，WORK に二つ目，WORK2 に一つ積む
+    TestReply accepted(string target, ubyte mode, uint cmd = Cmd.START)
+    {
+        auto a = srv.call(cmd, target, [mode], flagNoWait);
+        assert(a.status == Status.ACCEPTED && a.records.length == 0 && a.body_.length == 0 && a.flags == 0);
+        return a;
+    }
+    auto a = accepted("WORK", 2);
+    auto b = accepted("WORK", 0, Cmd.STOP);
+    auto c = accepted("WORK2", 0, Cmd.TX_SET_SIGNAL);
+    auto d = accepted("WORK2", 3, Cmd.RX_SET_ALIGN);
+    // 検査の断りはその場で ERROR になり，WAIT に出ない
+    p = srv.call(Cmd.START, "THROW", null, flagNoWait);
+    assert(p.status == 1 && p.has("boom from controller"));
+    assert(srv.call(Cmd.START, "NOSUCH", null, flagNoWait).status == 1);
+    // 並行：WORK が塞がっていても WORK2 は終わる．順：WORK の二つ目は，一つ目が済むまで走らない
+    while(atomicLoad(workDone) - done < 2) Thread.sleep(1.msecs);
+    Thread.sleep(50.msecs);
+    assert(atomicLoad(workDone) - done == 2);
+
+    srv.send(Cmd.WAIT, "");
+    Thread.sleep(100.msecs);
+    atomicStore(workGate, true);
+    p = srv.recv();
+    auto es = ErrTestServer.entries(p);
+    assert(p.status == 1 && es.length == 4);
+    assert(es[0] == ErrTestServer.Entry(a.cmdSeq, Cmd.START, 1, 0, "WORK"));
+    assert(es[1] == ErrTestServer.Entry(b.cmdSeq, Cmd.STOP, 1, 0, "WORK"));
+    assert(es[2] == ErrTestServer.Entry(c.cmdSeq, Cmd.TX_SET_SIGNAL, 1, 0, "WORK2"));
+    assert(es[3] == ErrTestServer.Entry(d.cmdSeq, Cmd.RX_SET_ALIGN, 0, 0, "WORK2"));
+    // 記録は命令ごとに，受け付けた順
+    assert(p.records.length == 4);
+    foreach(i, s; [a.cmdSeq, a.cmdSeq, b.cmdSeq, c.cmdSeq]) assert(p.records[i].cmdSeq == s);
+    assert(p.records[0].message == "before blocking" && p.records[1].message == "after the timeout");
+    assert(srv.wait(p).length == 0);
+    auto recs = srv.log();
+    ulong seqOf(ulong cmdSeq, string message) { foreach(x; recs) if(x.cmdSeq == cmdSeq && x.message == message) return x.seq; assert(0, message); }
+    assert(seqOf(a.cmdSeq, "after the timeout") < seqOf(b.cmdSeq, "in the task"));
+    assert(seqOf(c.cmdSeq, "in the task") < seqOf(a.cmdSeq, "after the timeout"));
+
+    // WAIT を送らずに普通の命令を送っても，前の結果は次の WAIT で返る
+    a = accepted("WORK", 3);
+    p = srv.call(0x80, "WORK", [0]);
+    assert(p.status == 1 && p.records.length == 1 && p.records[0].cmdSeq == p.cmdSeq);
+    b = accepted("WORK", 0);
+    es = srv.wait(p);
+    assert(p.status == 1 && es.length == 2);
+    assert(es[0] == ErrTestServer.Entry(a.cmdSeq, Cmd.START, 0, 0, "WORK"));
+    assert(es[1] == ErrTestServer.Entry(b.cmdSeq, Cmd.START, 1, 0, "WORK"));
+    assert(p.records.length == 1 && p.records[0].cmdSeq == b.cmdSeq && p.has("in the task"));
+
+    // 効かない命令の NOWAIT は，普通の応答
+    p = srv.call(0x80, "WORK", [0], flagNoWait);
+    assert(p.status == 1 && p.has("in the task"));
+    assert(srv.wait(p).length == 0);
+
+    // 記録が環より多くても状態は正しく，消えた印が立つ
+    a = accepted("WORK", 0);
+    b = accepted("WORK", 1);
+    es = srv.wait(p);
+    assert(p.status == 1 && p.records.length == ringSize);
+    assert(es[0].status == 1 && es[0].flags == 1 && es[1].status == 1 && es[1].flags == 1);
+
+    // 閉じた接続の結果は次の接続の WAIT に出ず，記録は LOG_READ で読める
+    errlog.resetForTest();
+    a = accepted("WORK", 0);
+    srv.client.close();
+    srv.connect(8094);
+    drain();
+    assert(srv.wait(p).length == 0 && p.status == 0);
+    bool found;
+    foreach(x; srv.log()) if(x.cmdSeq == a.cmdSeq) found = true;
+    assert(found);
+
+    // 未報告は 1024 件まで
+    // スレッドの作業の列は短いので，空くのを待ちながら積む
+    foreach(i; 0 .. maxPending) { accepted("WORK", 3); drain(); }
+    p = srv.call(Cmd.START, "WORK", [3], flagNoWait);
+    assert(p.status == 1 && p.records.length == 1 && p.records[0].message[0 .. 17] == "Too many commands");
+    assert(srv.wait(p).length == maxPending && p.status == 0);
+}
+
+
+unittest // batch：塞がったままなら WAIT は TIMEOUT で返し，一覧から外す
+{
+    atomicStore(workGate, false);
+    ErrTestServer srv;
+    srv.commandLimit = 300.msecs;
+    srv.start(8095);
+    scope(exit) srv.stopAndJoin();
+
+    assert(srv.call(Cmd.START, "WORK", [2], flagNoWait).status == Status.ACCEPTED);
+    assert(srv.call(Cmd.START, "WORK2", [3], flagNoWait).status == Status.ACCEPTED);
+    TestReply p;
+    auto es = srv.wait(p);
+    assert(p.status == 2 && es.length == 2 && es[0].status == 2 && es[1].status == 0);
+    assert(srv.wait(p).length == 0 && p.status == 0);
+}
+
+
+unittest // batch：列が満杯の NOWAIT は，その場で ERROR になり，未報告の一覧に入らない
+{
+    atomicStore(workGate, false);
+    ErrTestServer srv;
+    srv.start(8096);
+    scope(exit) srv.stopAndJoin();
+    errlog.resetForTest();
+
+    size_t accepted;
+    TestReply p;
+    while((p = srv.call(Cmd.START, "WORK", [2], flagNoWait)).status == Status.ACCEPTED)
+        assert(++accepted < maxPending);
+    assert(accepted > 0 && p.status == Status.ERROR && p.records.length == 1 && p.has("task queue full; command dropped"));
+    atomicStore(workGate, true);
+    assert(srv.wait(p).length == accepted);
 }
 
 

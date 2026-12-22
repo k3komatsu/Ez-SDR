@@ -22,6 +22,12 @@ _NO_TIME = -2**63
 # 応答の状態
 OK, ERROR, TIMEOUT, ACCEPTED = 0, 1, 2, 3
 
+# call() の flags．START・STOP・送信信号の設定・alignSize の変更は，作業を積んだら ACCEPTED で返り，結果は WAIT で返る
+NOWAIT = 1
+
+# parseWait の一件．status は OK・ERROR・TIMEOUT，flags の bit0 は，この命令の記録の一部が記録簿から消えたこと
+WaitEntry = namedtuple("WaitEntry", "cmdSeq cmd status flags target body")
+
 # type は ErrType の名前．未知の値のときは番号（int）のまま．cmdSeq が 0 の記録は非同期の記録．装置の時刻が無ければ None
 ErrorRecord = namedtuple("ErrorRecord", "seq type count cmdSeq firstTimeUs lastTimeUs devFirstNs devLastNs source message")
 
@@ -58,6 +64,28 @@ def parseLog(body):
     latest, flags = struct.unpack_from("<QI", body, 0)
     records, _ = _readRecords(body, 16)
     return latest, bool(flags & 1), records
+
+
+def parseWait(body):
+    """WAIT（0x05）の応答の本体を WaitEntry のリストにする（受け付けた順）．記録は応答の records で，cmdSeq で対応する．"""
+    entries = []
+    try:
+        (n,) = struct.unpack_from("<Q", body, 0)
+        pos = 8
+        for _ in range(n):
+            cmdSeq, cmd, status, flags, _ = struct.unpack_from("<QIIII", body, pos)
+            target, pos = _readString(body, pos + 24)
+            (size,) = struct.unpack_from("<Q", body, pos)
+            pos += 8
+            if size > len(body) - pos:
+                raise ConnectionError("Malformed response: truncated WAIT entry body.")
+            entries.append(WaitEntry(cmdSeq, cmd, status, flags, target, body[pos:pos + size]))
+            pos += size
+    except struct.error as e:
+        raise ConnectionError("Malformed response: truncated WAIT body.") from e
+    if pos != len(body):
+        raise ConnectionError("Malformed response: trailing bytes after the WAIT entries.")
+    return entries
 
 
 class EzSDRClient:

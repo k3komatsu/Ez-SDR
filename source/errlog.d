@@ -63,6 +63,7 @@ struct CommandMark
     shared uint reported;       /// この命令の印が付いた記録の数（まとめた分も数える）
     shared uint created;        /// 記録簿に新しく作った件数（消えていないかの判定）
     shared bool timedOut;       /// 待ちを打ち切った
+    uint pushed;                /// デバイススレッドに積んだ作業の数（TCP スレッドだけが触る）
 }
 
 private CommandMark* mark_;     // スレッドごと．static this() は使わない（D に登録していないスレッドもある）
@@ -155,7 +156,7 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
 
     lock_.lock();
     scope(exit) lock_.unlock();
-    if(mark !is null) atomicOp!"+="(mark.reported, 1);     // 締める側（readByCommand）と同じロックの中で数える
+    if(mark !is null) atomicOp!"+="(mark.reported, 1);     // 締める側（dispatcher の statusOf）が読む
     immutable t = nowUs();
 
     // scan newest to oldest over the unread, still retained records
@@ -238,21 +239,26 @@ private size_t readSinceImpl(ulong since, ErrRecord[] buf, out ulong latest, out
     return n;
 }
 
-/// 命令の締め：ロックを 1 回だけ取って，記録簿に残っている命令の記録を古い順に buf へ写して数を返す（読み済みにはしない）．
-/// 同じ時点の最新の通し番号 latest，記録の一部が消えたか lost，記録があったか reported も返す
-size_t readByCommand(CommandMark* m, ErrRecord[] buf, out ulong latest, out bool lost, out bool reported) @nogc nothrow
+/// 命令の締め：ロックを 1 回だけ取って，記録簿に残っている命令の記録を命令ごとに古い順で buf へ写して数を返す（読み済みにはしない）．
+/// 同じ時点の最新の通し番号 latest と，命令ごとに記録の一部が消えたか lost（marks と同じ長さ）も返す．
+/// 命令どうしの記録は重ならないので，buf.length が ringSize 以上なら全部入る
+size_t readByCommands(scope CommandMark*[] marks, ErrRecord[] buf, out ulong latest, scope bool[] lost) @nogc nothrow
 {
     lock_.lock();
     scope(exit) lock_.unlock();
     immutable oldest = nextSeq_ > ringSize ? nextSeq_ - ringSize : 1;
     size_t n = 0;
-    foreach(s; oldest .. nextSeq_) {
-        auto r = &ring_[cast(size_t)((s - 1) % ringSize)];
-        if(r.cmdSeq == m.cmdSeq && n < buf.length) buf[n++] = *r;
+    foreach(i, m; marks) {
+        immutable created = atomicLoad(m.created);
+        immutable start = n;
+        // 記録を作っていない命令は環を調べない（デバイススレッドがこのロックを空回りで待つ）
+        if(created) foreach(s; oldest .. nextSeq_) {
+            auto r = &ring_[cast(size_t)((s - 1) % ringSize)];
+            if(r.cmdSeq == m.cmdSeq && n < buf.length) buf[n++] = *r;
+        }
+        lost[i] = n - start < created;
     }
     latest = nextSeq_ - 1;
-    lost = n < atomicLoad(m.created);
-    reported = atomicLoad(m.reported) != 0;
     return n;
 }
 
@@ -432,9 +438,10 @@ unittest // 命令の印：cmdSeq が付き，非同期の種類には付かず�
     assert(tbuf_[0].cmdSeq == 0 && tbuf_[1].cmdSeq == 7 && tbuf_[1].count == 2);
     assert(tbuf_[2].cmdSeq == 0 && tbuf_[3].cmdSeq == 0);
     assert(tbuf_[1].devFirstNs == long.min && tbuf_[1].devLastNs == long.min);
-    bool reported;
-    assert(readByCommand(m, tbuf_[], latest, lost, reported) == 1 && tbuf_[0].seq == 2);
-    assert(latest == 4 && !lost && reported);
+    CommandMark*[1] marks = [m];
+    bool[1] gone;
+    assert(readByCommands(marks[], tbuf_[], latest, gone[]) == 1 && tbuf_[0].seq == 2);
+    assert(latest == 4 && !gone[0]);
 }
 
 unittest // reportf formats on the stack
