@@ -45,6 +45,8 @@ extern(C++, "bladerf_dev") nothrow @nogc
     ulong burstTransmitImpl(TxStreamerHandler, const(void**) signals, ulong sample_size, ulong num_samples);
     void startContinuousReceiveImpl(RxStreamerHandler, scope const(ubyte)* optArgs, ulong optArgsLength);
     bool stopContinuousReceiveImpl(RxStreamerHandler, bool bounded);
+    bool getTimeNow(DeviceHandler handler, long* tick, double* tickRate);
+    double getSampleRate(DeviceHandler handler);
     bool gridPeriodImpl(RxStreamerHandler, ulong alignSize, double* tickRate, long* stepTicks);
     bool takeFirstSampleImpl(RxStreamerHandler, GridStart* info);
     ulong continuousReceiveImpl(RxStreamerHandler, void** buffptr, ulong sizeofElement, ulong numSamples);
@@ -53,7 +55,7 @@ extern(C++, "bladerf_dev") nothrow @nogc
 }
 
 
-class BladeRF : IDevice
+class BladeRF : IDevice, IClockDevice
 {
     this(){}
 
@@ -77,6 +79,15 @@ class BladeRF : IDevice
     string nameImpl() shared @nogc const
     {
         return this._name;
+    }
+
+
+    TimeBase timeBase() shared @nogc { return TimeBase.local; }
+
+
+    bool timeNow(out long tick, out double tickRate) shared @nogc
+    {
+        return .getTimeNow(cast()this.handler, &tick, &tickRate);
     }
 
 
@@ -151,8 +162,10 @@ class BladeRF : IDevice
     }
 
 
-    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C
+    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
     {
+        double channelRate(size_t channel) { return .getSampleRate(cast() _dev.handler); }
+
         this(string name, shared(BladeRF) dev, TxStreamerHandler handler)
         {
             _name = name;
@@ -211,8 +224,10 @@ class BladeRF : IDevice
     }
 
 
-    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C
+    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate
     {
+        double channelRate(size_t channel) { return .getSampleRate(cast() _dev.handler); }
+
         this(string name, shared(BladeRF) dev, RxStreamerHandler handler)
         {
             _name = name;

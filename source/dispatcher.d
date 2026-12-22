@@ -11,6 +11,8 @@ import core.thread : Thread;
 import core.time : Duration, MonoTime, seconds, usecs;
 import std.experimental.allocator.mallocator : Mallocator;
 import errlog;
+import std.json : JSONValue;
+import tcp_iface : serverVersion;
 import stopflag : stop_signal_called;
 
 
@@ -30,6 +32,7 @@ class MessageDispatcher
 
     shared(bool)* stop;                     /// 終了の合図．命令の待ちを打ち切る
     Duration commandLimit = 60.seconds;     /// 作業の完了を待つ上限
+    const(ubyte)[] describeBody;            /// DESCRIBE の応答の本体（先頭は u64 の長さ）．起動時に一度作る
 
 
     this(LocalRef!(shared(IDevice))[string] devices, IController[string] controllers)
@@ -42,6 +45,14 @@ class MessageDispatcher
 
     /// 接続が閉じたときに呼ぶ．未報告の結果を捨てる（積んだ作業は実行され，記録は記録簿に残る）
     void dropPending()
+    {
+        // 始め直しの停止の失敗の後始末は，結果を捨てる前に行う
+        this.settlePending(true);
+        this.releasePending();
+    }
+
+
+    private void releasePending()
     {
         foreach(m; marks_[0 .. nPending_]) release(m);
         nPending_ = 0;
@@ -88,8 +99,7 @@ class MessageDispatcher
             enforce((flags.get & ~flagNoWait) == 0, "Unsupported command flags");
 
             // NOWAIT が効くのは，デバイススレッドで実行するこの四つだけ．ほかの命令では無視する
-            immutable noWait = (flags.get & flagNoWait)
-                && (cmdId == Cmd.START || cmdId == Cmd.STOP || cmdId == Cmd.TX_SET_SIGNAL || cmdId == Cmd.RX_SET_ALIGN);
+            immutable noWait = (flags.get & flagNoWait) && noWaitApplies(cmdId);
             enforce(!noWait || nPending_ < maxPending, "Too many commands without WAIT (limit 1024); send WAIT first");
 
             if(cmdId == Cmd.WAIT) {
@@ -97,13 +107,15 @@ class MessageDispatcher
                 enforce(reader.length == 0, "WAIT takes no payload");
                 this.waitPending(mark, sent, writer);
             } else
-                this.execute(cmd.get, target.get, reader.buffer, ctrl, &respond);
+                this.execute(cmd.get, target.get, reader.buffer, noWait, ctrl, &respond);
 
             // 検査で断ったものは何も積んでいないので，ここを通らず，下で ERROR になる
             if(noWait && !sent && mark.pushed) {
                 retain(mark);
                 marks_[nPending_] = mark;
-                pending_[nPending_++] = Pending(cmdId, ctrl);
+                // 始め直す（停止が失敗しうる）のは，時刻つきの START だけ
+                immutable timedStart = cmdId == Cmd.START && reader.buffer.length == 16 && reader.buffer[0] != 0;
+                pending_[nPending_++] = Pending(cmdId, ctrl, timedStart);
                 sent = true;
                 ulong latest;
                 errlog.readByCommands(null, errBuf_[], latest, null);
@@ -117,7 +129,8 @@ class MessageDispatcher
 
         if(!sent) {
             ulong[1] noBody = 0;
-            respond(cast(ubyte[]) noBody[]);
+            // START・STOP の本体は，デバイススレッドが欄を埋める（締める段で待ったあとに読む）
+            respond(mark.response !is null ? mark.response[0 .. mark.responseLen] : cast(ubyte[]) noBody[]);
         }
     }
 
@@ -128,20 +141,26 @@ class MessageDispatcher
     ulong lastCmdSeq_;      // 接続をまたいで増える
 
     // 未報告の NOWAIT の命令（受け付けた順）．SYNC・TIME_SYNC（S4）は，nPending_ != 0 なら断る
-    static struct Pending { uint cmd; IController ctrl; }
+    static struct Pending { uint cmd; IController ctrl; bool followUp; }    // followUp：後始末の停止を積む機会が残っている
     Pending[maxPending] pending_;
     CommandMark*[maxPending] marks_;    // pending_ と同じ並び
     size_t nPending_;
 
 
     /// 命令の「積む」段．ctrl には，作業を積んだかもしれないコントローラを入れる
-    void execute(uint cmd, scope const(char)[] target, scope const(ubyte)[] payload, ref IController ctrl,
+    void execute(uint cmd, scope const(char)[] target, scope const(ubyte)[] payload, bool noWait, ref IController ctrl,
                  scope void delegate(scope const(ubyte)[]) respond)
     {
         dbg.writefln("cmd = %s, target = %s, payload.length = %s", cmd, target, payload.length);
 
         if(cmd < 0x10) {
             enforce(target.length == 0, "A server command takes no target");
+            if(cmd == Cmd.DESCRIBE) {
+                enforce(payload.length == 0, "DESCRIBE takes no payload");
+                enforce(describeBody.length != 0, "DESCRIBE: not available");
+                respond(describeBody);
+                return;
+            }
             enforce(cmd == Cmd.LOG_READ, "Unknown command");
             this.readLog(payload, respond);
         } else if(cmd < 0x20) {
@@ -155,6 +174,7 @@ class MessageDispatcher
             enforce(!c.anyDeviceThreadFinished, "A device thread of this controller has finished");
             ctrl = *c;
             c.setStopFlag(stop);
+            this.finishPendingStarts(ctrl);
             c.processMessage(cmd, payload, respond);
         }
     }
@@ -166,6 +186,21 @@ class MessageDispatcher
         auto reader = BinaryReader(payload);
         // 短いメッセージは Error（範囲外）ではなく Exception にする
         switch(cmd) {
+        case Cmd.DEV_TIME_GET: {
+            enforce(payload.length == 0, "DEV_TIME_GET takes no payload");
+            auto clock = cast(shared(IClockDevice)) dev.get;
+            uint base = TimeBase.none, valid = 0;
+            long tick = 0;
+            double tickRate = 0;
+            if(clock !is null) {
+                base = clock.timeBase;
+                valid = clock.timeNow(tick, tickRate);
+                if(!valid) { tick = 0; tickRate = 0; }     // out 引数は nan で始まる
+            }
+            ulong[4] buf = [24, base | (cast(ulong) valid << 32), tick, *cast(ulong*) &tickRate];
+            respond(cast(ubyte[]) buf[]);
+            break;
+        }
         case Cmd.DEV_SET_PARAM:
             const(char)[] key = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize key.").get;
             const(char)[] value = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize value.").get;
@@ -227,6 +262,7 @@ class MessageDispatcher
                 setMark(prevMark);
                 break;
             }
+            if(atomicLoad(mark.timedOut)) break;    // 一度打ち切った命令は，もう待たない
             if(MonoTime.currTime >= deadline) {
                 if(atomicLoad(mark.refs) == 1) break;   // 確かめたあとで済んでいた
                 atomicStore(mark.timedOut, true);
@@ -235,6 +271,71 @@ class MessageDispatcher
             }
             Thread.sleep(500.usecs);
         }
+    }
+
+
+    /**
+    命令を締める：作業の完了を待ち，始め直しの停止が失敗した START なら，コントローラの全スレッドに停止を積んで待つ（§1.5）
+    */
+    private void settleCommand(uint cmd, CommandMark* mark, IController ctrl, MonoTime deadline)
+    {
+        this.settle(cmd, mark, ctrl, deadline);
+        if(ctrl !is null && this.queueCleanup(mark, ctrl)) this.settle(cmd, mark, ctrl, deadline);
+    }
+
+
+    /// 始め直しの停止が失敗していれば，全スレッドに停止を積んで true
+    private bool queueCleanup(CommandMark* mark, IController ctrl)
+    {
+        if(!cas(&mark.restartFailed, 1u, 0u)) return false;
+        auto prev = setMark(mark);
+        ctrl.abortStart();
+        setMark(prev);
+        return true;
+    }
+
+
+    /// 未報告の命令を一つの期限で締める．済んだものから後始末を積む（止まらないコントローラが，ほかの後始末を遅らせないように）．
+    /// startsOnly（切断のとき）は，後始末の残る START だけを，停止を積むまで待つ
+    private void settlePending(bool startsOnly)
+    {
+        immutable deadline = MonoTime.currTime + commandLimit;
+        while(MonoTime.currTime < deadline && !atomicLoad(*stop)) {
+            bool waiting;
+            foreach(i, ref p; pending_[0 .. nPending_]) {
+                if(startsOnly && !p.followUp) continue;
+                if(atomicLoad(marks_[i].refs) > 1)
+                    waiting |= !atomicLoad(marks_[i].timedOut) && !p.ctrl.anyDeviceThreadFinished;
+                else if(p.followUp) {
+                    p.followUp = false;
+                    waiting |= this.queueCleanup(marks_[i], p.ctrl);
+                }
+            }
+            if(!waiting) break;
+            Thread.sleep(500.usecs);
+        }
+        // 残りは時間切れ・終了・終わったスレッドの扱いを settle に任せる
+        foreach(i, ref p; pending_[0 .. nPending_]) {
+            if(p.followUp) {
+                p.followUp = false;
+                this.settleCommand(p.cmd, marks_[i], p.ctrl, deadline);
+            } else if(!startsOnly)
+                this.settle(p.cmd, marks_[i], p.ctrl, deadline);
+        }
+    }
+
+
+    /// このコントローラへの次の命令を積む前に（次が NOWAIT でも），NOWAIT の時刻つきの START を締める．
+    /// 後始末の停止が次の命令の作業より後になると，次の START で始めたものを止めてしまう．
+    /// 時間切れで締められなかったものは，この後は後始末をしない
+    private void finishPendingStarts(IController ctrl)
+    {
+        immutable deadline = MonoTime.currTime + commandLimit;
+        foreach(i; 0 .. nPending_)
+            if(pending_[i].followUp && pending_[i].ctrl is ctrl) {
+                pending_[i].followUp = false;
+                this.settleCommand(pending_[i].cmd, marks_[i], ctrl, deadline);
+            }
     }
 
 
@@ -248,7 +349,12 @@ class MessageDispatcher
     private void writeResponse(uint cmd, CommandMark* mark, IController ctrl, scope const(ubyte)[] bodyHead,
                                scope void delegate(scope const(ubyte)[]) writer)
     {
-        this.settle(cmd, mark, ctrl, MonoTime.currTime + commandLimit);
+        this.settleCommand(cmd, mark, ctrl, MonoTime.currTime + commandLimit);
+
+        // 作業が済んでいなければ，デバイススレッドが欄を書いているので読まない
+        immutable ulong[1] noBody = 0;
+        if(mark.response !is null && bodyHead.ptr is mark.response && atomicLoad(mark.refs) != 1)
+            bodyHead = cast(const(ubyte)[]) noBody[];
 
         ulong latest;
         CommandMark*[1] marks = [mark];
@@ -263,14 +369,18 @@ class MessageDispatcher
     private void waitPending(CommandMark* own, ref bool sent, scope void delegate(scope const(ubyte)[]) writer)
     {
         immutable count = nPending_;
+        this.settlePending(false);
+
+        // 作業が済んでいない命令の欄は読まない（本体は空）
+        bool[maxPending] done;
         size_t size = 16;       // 本体の長さと n
-        foreach(ref p; pending_[0 .. count]) size += 40 + p.ctrl.name.length;
+        foreach(i, ref p; pending_[0 .. count]) {
+            done[i] = marks_[i].response !is null && atomicLoad(marks_[i].refs) == 1;
+            size += 40 + p.ctrl.name.length + (done[i] ? marks_[i].responseLen - 8 : 0);
+        }
         auto buf = cast(ubyte[]) Mallocator.instance.allocate(size);
         scope(exit) Mallocator.instance.deallocate(buf);
         enforce(buf.length == size, "WAIT: out of memory");
-
-        immutable deadline = MonoTime.currTime + commandLimit;
-        foreach(i; 0 .. count) this.settle(pending_[i].cmd, marks_[i], pending_[i].ctrl, deadline);
 
         bool[maxPending] lost;
         ulong latest;
@@ -290,9 +400,13 @@ class MessageDispatcher
             w.put(cast(uint) 0);
             w.put(cast(ulong) p.ctrl.name.length);
             w.putBytes(cast(const(ubyte)[]) p.ctrl.name);
-            w.put(cast(ulong) 0);       // NOWAIT が効く命令の本体は，今はどれも空
+            // 待って実行したときと同じ本体（START・STOP は，ストリーマごとの並び）
+            if(done[i])
+                w.putBytes(marks_[i].response[0 .. marks_[i].responseLen]);
+            else
+                w.put(cast(ulong) 0);
         }
-        this.dropPending();             // TIMEOUT のものも一覧から外す
+        this.releasePending();          // TIMEOUT のものも一覧から外す
 
         sent = true;
         this.writeFrame(Cmd.WAIT, total, false, own.cmdSeq, latest, n, buf, writer);
@@ -328,6 +442,33 @@ class MessageDispatcher
             writer(bodyHead);
         }
     }
+}
+
+
+/**
+DESCRIBE の応答の本体（先頭は u64 の長さ）を作る．値は起動したあと変わらないものだけ（§1.8）．起動時に一度だけ呼ぶ（GC を使う）．
+deviceList・controllerList は設定 JSON の並び
+*/
+const(ubyte)[] makeDescribeBody(JSONValue[] deviceList, JSONValue[] controllerList,
+                                LocalRef!(shared(IDevice))[string] devices, IController[string] controllers)
+{
+    JSONValue[] devs, ctrls;
+    foreach(d; deviceList) {
+        auto name = d["name"].str;
+        auto clock = cast(shared(IClockDevice)) devices[name].get;
+        devs ~= JSONValue(["name": JSONValue(name), "type": d["type"],
+                           "timeBase": JSONValue(cast(uint) (clock is null ? TimeBase.none : clock.timeBase))]);
+    }
+    foreach(c; controllerList) {
+        auto name = c["name"].str;
+        auto entry = controllers[name].describe();
+        entry["name"] = name;
+        entry["type"] = c["type"];
+        ctrls ~= entry;
+    }
+    auto text = JSONValue(["server": JSONValue(serverVersion), "devices": JSONValue(devs), "controllers": JSONValue(ctrls)]).toString();
+    ulong[1] len = text.length;
+    return cast(const(ubyte)[]) len[].dup ~ cast(const(ubyte)[]) text;
 }
 
 

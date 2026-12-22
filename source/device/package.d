@@ -144,6 +144,86 @@ interface IGridRestartReceiver(C) : IContinuousReceiver!C
 }
 
 
+/// 時刻の基準（v3.1 の設計 §1.7）．装置の型ではなく，設定で決まる
+enum TimeBase : uint { none = 0, pps = 1, local = 2 }
+
+
+/// UHD の get_time_source() の値が，外から入れた PPS でそろえられるものか
+bool isPpsTimeSource(const(char)[] source) @nogc nothrow pure
+{
+    return source == "external" || source == "gpsdo" || source == "_external_";   // _external_ は N2x0 の外部の PPS
+}
+
+
+/// 装置の時刻の基準を，マザーボードごとの time source から決める．全部が外の PPS でそろえられるものなら pps，一つでも違えば local．
+/// get は 1 を返せば buf に m 番目の time source（0 終端），0 は m 番目が無い，負は読めなかった（記録は get の中で行う）
+TimeBase readTimeBase(scope int delegate(size_t m, char* buf, size_t len) @nogc get) @nogc
+{
+    import core.stdc.string : strlen;
+    size_t m;
+    for(; ; ++m) {
+        char[64] buf = 0;
+        immutable r = get(m, buf.ptr, buf.length);
+        if(r < 0) return TimeBase.local;
+        if(r == 0) break;
+        if(!isPpsTimeSource(buf[0 .. strlen(buf.ptr)])) return TimeBase.local;
+    }
+    return m == 0 ? TimeBase.local : TimeBase.pps;
+}
+
+
+/// 時刻を持つ装置．持たない装置（HackRF）は実装しない
+interface IClockDevice
+{
+    TimeBase timeBase() shared @nogc;
+
+    /// 今の時刻（刻みと刻みのレート）．読めない（bladeRF で原点が決まる前など）ときは false
+    bool timeNow(out long tick, out double tickRate) shared @nogc;
+}
+
+
+/// 時刻 0 の時刻つきの開始を「指定なし」として扱うストリーマー（Replay 送信）
+interface IZeroTimeIgnored {}
+
+
+/// 信号の設定が失敗しても，前の信号を送れるままにすることがあるストリーマー
+interface IKeepsSignal
+{
+    bool hasValidSignal() @nogc;
+}
+
+
+/// チャネルのサンプルのレートが分かるストリーマー（DESCRIBE）
+interface IChannelRate
+{
+    /// 分からなければ 0
+    double channelRate(size_t channel);
+}
+
+
+unittest // 時刻の基準の判定
+{
+    foreach(s; ["external", "gpsdo", "_external_"]) assert(isPpsTimeSource(s));
+    foreach(s; ["internal", "none", "mimo", "sfp0", "", "External", "unknown"]) assert(!isPpsTimeSource(s));
+
+    static TimeBase of(string[] sources, bool fail = false)
+    {
+        return readTimeBase((size_t m, char* buf, size_t len) {
+            if(m >= sources.length) return 0;
+            if(fail && m == 1) return -1;
+            buf[0 .. sources[m].length] = sources[m][];
+            return 1;
+        });
+    }
+    assert(of(["external", "gpsdo"]) == TimeBase.pps);
+    assert(of(["_external_"]) == TimeBase.pps);
+    assert(of(["external", "internal"]) == TimeBase.local);
+    assert(of(["external", "newname"]) == TimeBase.local);
+    assert(of(["external", "external"], true) == TimeBase.local);
+    assert(of([]) == TimeBase.local);
+}
+
+
 interface ILoopTransmitter(C) : IStreamer
 {
     void setLoopTransmitSignal(scope const C[][], scope const(ubyte)[] optArgs) @nogc;

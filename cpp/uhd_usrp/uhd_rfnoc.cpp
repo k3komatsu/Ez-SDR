@@ -191,8 +191,28 @@ UpstreamRadio findUpstreamRadio(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPor
 }
 
 
+// startから下流をたどり，チャネルのサンプルのレートを返す（DUC の入力，無ければ Radio）．たどれなければ 0
+double downstreamRate(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPort cur)
+{
+    for(size_t hop = 0; hop <= 8; ++hop) {
+        if(cur.id.match("DUC")) return graph->get_block<uhd::rfnoc::duc_block_control>(cur.id)->get_input_rate(cur.port);
+        if(cur.id.match("Radio")) return graph->get_block<uhd::rfnoc::radio_control>(cur.id)->get_rate();
+
+        auto edges = graph->enumerate_active_connections();
+        auto it = std::find_if(edges.begin(), edges.end(), [&](auto const& e){
+            return uhd::rfnoc::block_id_t(e.src_blockid) == cur.id && e.src_port == cur.port;
+        });
+        if(it == edges.end()) break;
+        cur = BlockAndPort{uhd::rfnoc::block_id_t(it->dst_blockid), static_cast<uint32_t>(it->dst_port)};
+    }
+    return 0;
+}
+
+
 struct Streamer
 {
+    uhd::rfnoc::rfnoc_graph::sptr rateGraph;    // レートをたどるグラフと，チャネルごとの出発点（ストリーマーがつないだブロック）
+    std::vector<BlockAndPort> ends;
     std::string name;   // "{Device}:{TX|RX}:{Index}"。エラー記録の出どころ
     virtual ~Streamer() = default;
 };
@@ -652,6 +672,9 @@ struct RxDefaultStreamer : Streamer
         }
         const bool drainedAll = std::string(endReason) == "timeout";
         this->grid.onStop();
+        // 利用者の STOP の失敗は記録して，コントローラに「分からない」状態にさせる（再予約の STOP の失敗は D 側が記録する）
+        if(!drainedAll && !bounded)
+            ezsdrReportError(ezsdr::DEVICE_ERROR, this->name.c_str(), "stop: the old data was not drained within 10000 reads; reception may still be running");
 
         // 試験（err_bench E2e）用：STOPが済んだ装置の時刻と，捨てたサンプル数
         try {
@@ -995,8 +1018,10 @@ struct Device
                     }
 
                     graph->connect(tx_streamer, i, last_blockid, last_port);
+                    tx_default_streamer->ends.push_back(BlockAndPort{last_blockid, static_cast<uint32_t>(last_port)});
                 }
 
+                tx_default_streamer->rateGraph = graph;
                 this->tx_streamer_objects.push_back(tx_default_streamer);
             }
             else if(type == "replay")
@@ -1031,6 +1056,8 @@ struct Device
                     << " to " << tx_replay_streamer->replay_buff_addr.back() + mem_stride << std::endl;
                 }
 
+                tx_replay_streamer->rateGraph = graph;
+                tx_replay_streamer->ends = baps;
                 this->tx_streamer_objects.push_back(tx_replay_streamer);
             }
             else
@@ -1097,6 +1124,7 @@ struct Device
                     graph->connect(last_blockid, last_port, rx_streamer, i);
 
                     // 先頭のチャネルについて，late commandの後の予約し直しに使うRadioとDDCを探す．見つからなくても起動は失敗させない
+                    rx_default_streamer->ends.push_back(BlockAndPort{last_blockid, static_cast<uint32_t>(last_port)});
                     if(i == 0) {
                         rx_default_streamer->graph = graph;
                         try {
@@ -1110,6 +1138,7 @@ struct Device
                     }
                 }
 
+                rx_default_streamer->rateGraph = graph;
                 this->rx_streamer_objects.push_back(rx_default_streamer);
             }
             else if(type == "replay")
@@ -1147,6 +1176,8 @@ struct Device
                         << ", Memory Address: " << mem_addr << " to " << mem_addr + mem_stride << std::endl;
                 }
 
+                s->rateGraph = graph;
+                s->ends = baps;
                 this->rx_streamer_objects.push_back(s);
             }
             else
@@ -1425,8 +1456,9 @@ static DeviceHandler setupDeviceImpl(
         graph->get_mb_controller(i)->set_clock_source(clockref[i]);
     }
 
-    for(size_t i = 0; i < timeref.size(); ++i) {
-        graph->get_mb_controller(i)->set_time_source(timeref[i]);
+    for(size_t i = 0; i < timeref.size(); ++i) {   // 空文字列は「このマザーボードは指定しない」
+        if(timeref[i].size() != 0)
+            graph->get_mb_controller(i)->set_time_source(timeref[i]);
     }
 
     dev->setupRadios(config);
@@ -1443,6 +1475,63 @@ DeviceHandler setupDevice(char const* name, char const* configJSON)
     catch(...) { ezsdr::setSetupErrorFromCurrent(); }
     return DeviceHandler{nullptr};
 }
+
+
+// マザーボード m の time source を buf に書いて 1．m が無ければ 0．読めなければ記録して -1
+int getTimeSource(DeviceHandler handler, uint64_t m, char* buf, uint64_t len)
+{
+    try {
+        if(m >= handler.dev->graph->get_num_mboards()) return 0;
+        std::snprintf(buf, len, "%s", handler.dev->graph->get_mb_controller(m)->get_time_source().c_str());
+        return 1;
+    }
+    catch(std::exception const& e) { reportException(handler.dev->name, "get_time_source", e.what()); }
+    catch(...) { reportException(handler.dev->name, "get_time_source", "unknown exception"); }
+    return -1;
+}
+
+
+// マザーボード 0 の今の時刻．刻みのレートはマザーボード 0 の最初の Radio のレート（受信の格子と同じ）
+bool getTimeNow(DeviceHandler handler, int64_t* tick, double* tickRate)
+{
+    try {
+        auto graph = handler.dev->graph;
+        auto radios = graph->find_blocks<uhd::rfnoc::radio_control>("");
+        // ブロックの装置番号がマザーボードの番号
+        const auto radio = std::find_if(radios.begin(), radios.end(), [](uhd::rfnoc::block_id_t const& b){ return b.get_device_no() == 0; });
+        if(radio == radios.end()) throw std::runtime_error("no Radio block on mboard 0");
+        std::shared_lock<std::shared_mutex> lock(handler.dev->timemtx);
+        *tickRate = graph->get_block<uhd::rfnoc::radio_control>(*radio)->get_rate();
+        *tick = graph->get_mb_controller(0)->get_timekeeper(0)->get_time_now().to_ticks(*tickRate);
+        return true;
+    }
+    catch(std::exception const& e) { reportException(handler.dev->name, "DEV_TIME_GET", e.what()); }
+    catch(...) { reportException(handler.dev->name, "DEV_TIME_GET", "unknown exception"); }
+    return false;
+}
+
+
+static double txChannelRate(Streamer const& s, uint64_t ch)
+{
+    try { return downstreamRate(s.rateGraph, s.ends.at(ch)); }
+    catch(...) { return 0; }
+}
+
+
+static double rxChannelRate(Streamer const& s, uint64_t ch)
+{
+    try {
+        auto up = findUpstreamRadio(s.rateGraph, s.ends.at(ch));
+        return up.ddc ? up.ddc->get_output_rate(up.ddc_chan) : up.radio->get_rate();
+    }
+    catch(...) { return 0; }
+}
+
+
+double getChannelRate(TxReplayStreamerHandler handler, uint64_t ch) { return txChannelRate(*handler.streamer, ch); }
+double getChannelRate(TxDefaultStreamerHandler handler, uint64_t ch) { return txChannelRate(*handler.streamer, ch); }
+double getChannelRate(RxDefaultStreamerHandler handler, uint64_t ch) { return rxChannelRate(*handler.streamer, ch); }
+double getChannelRate(RxReplayStreamerHandler handler, uint64_t ch) { return rxChannelRate(*handler.streamer, ch); }
 
 
 // streamers[index] を T として返す．範囲外と種類の違いは例外にする（getXxxStreamer が止める）

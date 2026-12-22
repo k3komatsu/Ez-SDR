@@ -232,6 +232,9 @@ void mainImpl(C)(JSONValue[string] settings)
     }
 
 
+    // 構成は起動したあと変わらないので，GC を止める前に一度だけ作る
+    auto describe = makeDescribeBody(deviceList, controllerList, devs, ctrls);
+
     writeln("START");
 
     GC.disable();
@@ -247,6 +250,7 @@ void mainImpl(C)(JSONValue[string] settings)
 
         try {
             MessageDispatcher dispatcher = new MessageDispatcher(devs, ctrls);
+            dispatcher.describeBody = describe;
             // イベントループを始める
             eventIOLoop!C(stop_signal_called, cast(ushort)settings["port"].integer, theAllocator, dispatcher);
         }

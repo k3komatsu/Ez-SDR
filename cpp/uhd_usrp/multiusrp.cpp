@@ -59,6 +59,7 @@ struct TxStreamer
     std::vector<std::complex<float> const*> buffptrs;
     int numChannel;
     ezsdr::StreamerElementType elementType;
+    std::vector<size_t> channels;
 
     bool has_time_spec;
     uhd::time_spec_t time_spec;
@@ -77,6 +78,7 @@ struct RxStreamer
     std::vector<std::complex<float> const*> buffptrs;
     int numChannel;
     ezsdr::StreamerElementType elementType;
+    std::vector<size_t> channels;
 
     bool has_time_spec;
     uhd::time_spec_t time_spec;
@@ -448,6 +450,7 @@ static TxStreamerHandler getTxStreamerImpl(char const* name, DeviceHandler handl
     txstreamer->streamer = tx_stream;
     txstreamer->buffptrs.resize(channels.size());
     txstreamer->numChannel = channels.size();
+    txstreamer->channels = channels;
     txstreamer->elementType = ezsdr::convertStreamerElementType(srvfmt);
 
     uhd::tx_metadata_t md;
@@ -493,6 +496,7 @@ static RxStreamerHandler getRxStreamerImpl(char const* name, DeviceHandler handl
     rxstreamer->streamer = rx_stream;
     rxstreamer->buffptrs.resize(channels.size());
     rxstreamer->numChannel = channels.size();
+    rxstreamer->channels = channels;
     rxstreamer->firstChannel = channels.at(0);
     {   // チャネル番号 → マザーボード（各マザーボードのサブデバイス指定の数を順に数える）
         size_t base = 0;
@@ -528,6 +532,50 @@ void destroyDevice(DeviceHandler& handler)
     dev->asyncTaskPool.waitAll();
     delete dev;
     handler.dev = nullptr;
+}
+
+
+// マザーボード m の time source を buf に書いて 1．m が無ければ 0．読めなければ記録して -1
+int getTimeSource(DeviceHandler handler, uint64_t m, char* buf, uint64_t len)
+{
+    try {
+        if(m >= handler.dev->usrp->get_num_mboards()) return 0;
+        std::snprintf(buf, len, "%s", handler.dev->usrp->get_time_source(m).c_str());
+        return 1;
+    }
+    catch(std::exception const& e) { reportException(handler.dev->name, "get_time_source", e.what()); }
+    catch(...) { reportException(handler.dev->name, "get_time_source", "unknown exception"); }
+    return -1;
+}
+
+
+// マザーボード 0 の今の時刻
+bool getTimeNow(DeviceHandler handler, int64_t* tick, double* tickRate)
+{
+    try {
+        std::shared_lock<std::shared_mutex> lock(handler.dev->timemtx);
+        *tickRate = handler.dev->usrp->get_master_clock_rate(0);
+        *tick = handler.dev->usrp->get_time_now(0).to_ticks(*tickRate);
+        return true;
+    }
+    catch(std::exception const& e) { reportException(handler.dev->name, "DEV_TIME_GET", e.what()); }
+    catch(...) { reportException(handler.dev->name, "DEV_TIME_GET", "unknown exception"); }
+    return false;
+}
+
+
+// 分からなければ 0
+double getTxChannelRate(TxStreamerHandler handler, uint64_t ch)
+{
+    try { return handler.streamer->dev->usrp->get_tx_rate(handler.streamer->channels.at(ch)); }
+    catch(...) { return 0; }
+}
+
+
+double getRxChannelRate(RxStreamerHandler handler, uint64_t ch)
+{
+    try { return handler.streamer->dev->usrp->get_rx_rate(handler.streamer->channels.at(ch)); }
+    catch(...) { return 0; }
 }
 
 
@@ -821,6 +869,9 @@ bool stopContinuousReceiveImplUnsafe(RxStreamerHandler handler, bool bounded)
     }
     const bool drainedAll = std::string(endReason) == "timeout";
     handler.streamer->grid.onStop();
+    // 利用者の STOP の失敗は記録して，コントローラに「分からない」状態にさせる（再予約の STOP の失敗は D 側が記録する）
+    if(!drainedAll && !bounded)
+        ezsdrReportError(ezsdr::DEVICE_ERROR, handler.streamer->name.c_str(), "stop: the old data was not drained within 10000 reads; reception may still be running");
 
     // 試験（err_bench E2e）用：STOPが済んだ装置の時刻と，捨てたサンプル数
     try {

@@ -22,6 +22,7 @@ import utils;
 import multithread;
 import types;
 import errlog;
+import errlog : currentMark;
 
 
 
@@ -39,7 +40,9 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
     override
     void onInit()
     {
-        isStreaming = false;
+        immutable n = this.streamers.length;
+        _state = alloc.makeArray!RunState(n);
+        _hasSignal = alloc.makeArray!bool(n);
     }
 
 
@@ -50,10 +53,9 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
     override
     void onRunTick()
     {
-        if(isStreaming) {
-            foreach(StreamerType e; this.streamers)
+        foreach(size_t i, StreamerType e; this.streamers)
+            if(_state[i] == RunState.running)
                 e.performLoopTransmit(null);
-        }
     }
 
 
@@ -61,44 +63,58 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
     void onFinish()
     {
         // 一時停止中は onPause が止めている（kill で起きた場合に，もう一度止めない）
-        if(isStreaming && state != State.PAUSE) {
-            foreach(StreamerType e; this.streamers)
-                e.stopLoopTransmit(null);
+        if(state != State.PAUSE) {
+            foreach(size_t i, StreamerType e; this.streamers)
+                if(_state[i] != RunState.stopped)
+                    e.stopLoopTransmit(null);
         }
 
-        isStreaming = false;
+        alloc.dispose(_state);
+        _state = null;
+        alloc.dispose(_hasSignal);
+        _hasSignal = null;
     }
 
 
     override
     void onPause()
     {
-        if(isStreaming) {
-            foreach(StreamerType e; this.streamers) {
+        foreach(size_t i, StreamerType e; this.streamers)
+            if(_state[i] == RunState.running) {
                 e.stopLoopTransmit(_addinfoOnNextPause.array);
                 _addinfoOnNextPause.resize(0);
-            }
-        }
+            } else if(_state[i] == RunState.unknown)
+                stopStreamer(_state[i], { e.stopLoopTransmit(null); });
     }
 
 
     override
     void onResume()
     {
-        if(isStreaming) {
-            foreach(StreamerType e; this.streamers) {
-                e.startLoopTransmit(_addinfoOnNextResume.array);
+        foreach(size_t i, StreamerType e; this.streamers)
+            if(_state[i] == RunState.running) {
+                // 開始の失敗は「動いている」にしない
+                if(reportsFailure({ e.startLoopTransmit(_addinfoOnNextResume.array); }))
+                    _state[i] = reportsFailure({ e.stopLoopTransmit(null); }) ? RunState.unknown : RunState.stopped;
                 _addinfoOnNextResume.resize(0);
             }
-        }
     }
 
 
   private:
-    bool isStreaming = false;
-    bool hasSignal = false;     // 一度でも信号が設定されたか
+    RunState[] _state;          // ストリーマごと
+    bool[] _hasSignal;          // ストリーマごと：最後の信号の設定が成功した
+    size_t _firstSlot;          // このスレッドの最初のストリーマの，コントローラの中の番号（START・STOP の応答の欄の位置）
     UniqueArray!(ubyte) _addinfoOnNextResume;
     UniqueArray!(ubyte) _addinfoOnNextPause;
+}
+
+
+/// 信号の設定のあとに，送れる信号があるか．失敗しても前の信号を残す装置は，自分で答える
+private bool hasSignalAfter(S)(S streamer, bool failed) @nogc
+{
+    auto keeps = cast(IKeepsSignal) streamer;
+    return keeps is null ? !failed : keeps.hasValidSignal;
 }
 
 
@@ -138,9 +154,10 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
             this.registerThread(thread);
             thread.start();
         } else {
-            foreach(e; _streamers) {
+            foreach(i, e; _streamers) {
                 auto thread = new CyclicTXControllerThread!C();
                 thread.registerStreamer(cast()e);
+                thread._firstSlot = i;
 
                 this.registerThread(thread);
                 thread.start();
@@ -176,7 +193,12 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
 
             immutable nSignals = reader.tryDeserialize!ulong.enforceIsNotNull("Cannot read the number of signals").get;
 
-            // 本数が足りない信号は，何も積まずに断る（#15 Q8）
+            // 本数がチャネル数と違う信号は，何も積まずに断る（#15 Q8）
+            if(nSignals != totStream) {
+                reportf(ErrType.TX_SIGNAL_REJECTED, name, "TX_SET_SIGNAL: expected %llu signal(s) for %llu channel(s), got %llu",
+                        cast(ulong) totStream, cast(ulong) totStream, cast(ulong) nSignals);
+                break;
+            }
             {
                 auto probe = reader;
                 size_t got = 0;
@@ -185,14 +207,10 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                     immutable n = probe.read!size_t;
                     if(!probe.canReadArray!C(n)) break;
                     probe.readArray!C(n);
-                    if(n == 0 && got < totStream) hasEmpty = true;
+                    if(n == 0) hasEmpty = true;
                     ++got;
                 }
-                if(got < totStream) {
-                    reportf(ErrType.TX_SIGNAL_REJECTED, name, "expected %llu signals, got %llu", cast(ulong) totStream, cast(ulong) got);
-                    break;
-                }
-                // 途中で切れた本体と，余りのある本体は断る（揃っている余分な信号は無視する）
+                // 途中で切れた本体と，余りのある本体は断る
                 if(got < nSignals || probe.length != 0) {
                     reportf(ErrType.TX_SIGNAL_REJECTED, name, "malformed payload: %llu signals declared, %llu complete, %llu trailing bytes",
                             cast(ulong) nSignals, cast(ulong) got, cast(ulong) (got < nSignals ? 0 : probe.length));
@@ -213,11 +231,11 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
 
                 if(!this.threadList[0].invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf) {
                     size_t idx;
-                    foreach(thread.StreamerType e; thread.streamers) {
-                        e.setLoopTransmitSignal(buf.array[idx .. idx + e.numChannel], null);
+                    foreach(size_t i, thread.StreamerType e; thread.streamers) {
+                        immutable failed = reportsFailure({ e.setLoopTransmitSignal(buf.array[idx .. idx + e.numChannel], null); });
+                        thread._hasSignal[i] = hasSignalAfter(e, failed);
                         idx += e.numChannel;
                     }
-                    thread.hasSignal = true;
                 }, move(buffer))) this.reportQueueFull();
             } else {
                 foreach(size_t i, this.ThreadType t; this.threadList) {
@@ -230,8 +248,8 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                     }
 
                     if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!(C, 2) buf) {
-                        thread.streamers[0].setLoopTransmitSignal(buf.array, null);
-                        thread.hasSignal = true;
+                        immutable failed = reportsFailure({ thread.streamers[0].setLoopTransmitSignal(buf.array, null); });
+                        thread._hasSignal[0] = hasSignalAfter(thread.streamers[0], failed);
                     }, move(buffer))) this.reportQueueFull();
                 }
             }
@@ -239,35 +257,65 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
 
         case Cmd.START:     // ループ送信の開始
             auto query = parseStartArgs(payload);
+            ulong atNs = startAtNs(payload);     // 作業の列へ移すので，immutable にしない
             if(!this.roomForCommand()) break;
+            auto entries = newResponse(_streamers.length, StartEntry(RunState.unknown, 3));
             foreach(ThreadType t; this.threadList)
-                if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query){
-                    if(!thread.isStreaming && !thread.hasSignal) {
-                        report(ErrType.TX_SIGNAL_REJECTED, thread.sourceName, "no transmit signal has been set; not starting");
-                        return;
+                if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!ubyte query, ulong atNs, shared(StartEntry)* entries){
+                    immutable timed = query.array.length != 0;
+                    foreach(size_t i, thread.StreamerType e; thread.streamers) {
+                        auto r = startStreamer(thread._state[i], timed, timed ? timeUseOf(e, atNs) : 0, thread._hasSignal[i], thread.sourceName,
+                            { e.startLoopTransmit(query.array); }, { e.stopLoopTransmit(null); });
+                        if(entries !is null) (cast(StartEntry*) entries)[thread._firstSlot + i] = r;
                     }
-                    if(!thread.isStreaming) {
-                        foreach(thread.StreamerType e; thread.streamers) e.startLoopTransmit(query.array);
-                        thread.isStreaming = true;
-                    }
-                }, query.dup)) this.reportQueueFull();
+                }, query.dup, atNs, cast(shared(StartEntry)*) entries.ptr)) this.reportQueueFull();
             break;
         case Cmd.STOP:     // ループ送信の終了
             enforce(payload.length == 0, "STOP takes no payload");
             if(!this.roomForCommand()) break;
+            auto stopped = newResponse(_streamers.length, StopEntry(RunState.unknown, RunState.unknown));
             foreach(ThreadType t; this.threadList)
-                if(!t.invoke(function(CyclicTXControllerThread!C thread){
-                    if(thread.isStreaming) {
-                        foreach(thread.StreamerType e; thread.streamers) e.stopLoopTransmit(null);
-                        thread.isStreaming = false;
+                if(!t.invoke(function(CyclicTXControllerThread!C thread, shared(StopEntry)* entries){
+                    foreach(size_t i, thread.StreamerType e; thread.streamers) {
+                        auto r = stopStreamer(thread._state[i], { e.stopLoopTransmit(null); });
+                        if(entries !is null) (cast(StopEntry*) entries)[thread._firstSlot + i] = r;
                     }
-                })) this.reportQueueFull();
+                }, cast(shared(StopEntry)*) stopped.ptr)) this.reportQueueFull();
             break;
 
         default:
             dbg.writefln("Unsupported command %s", cmd);
             reportf(ErrType.COMMAND_REJECTED, name, "Unknown command 0x%02X", cmd);
         }
+    }
+
+
+    override
+    void abortStart()
+    {
+        foreach(ThreadType t; this.threadList)
+            if(!t.invoke(function(CyclicTXControllerThread!C thread){
+                auto m = currentMark();
+                foreach(size_t i, thread.StreamerType e; thread.streamers) {
+                    stopStreamer(thread._state[i], { e.stopLoopTransmit(null); });
+                    if(m !is null && m.response !is null)
+                        with((cast(StartEntry*) (m.response + 2 * ulong.sizeof))[thread._firstSlot + i]) { action = 3; timeUse = 0; }
+                }
+            })) this.reportQueueFull();
+    }
+
+
+    override
+    JSONValue describe()
+    {
+        IStreamer[] list;
+        foreach(e; _streamers) list ~= cast(IStreamer) cast() e;
+        return JSONValue([
+            "direction": JSONValue("tx"),
+            "sampleType": JSONValue(elementTypeName!C),
+            "streamers": describeStreamers(list),
+            "commands": commandList(Cmd.START, Cmd.STOP, Cmd.TX_SET_SIGNAL),
+        ]);
     }
 
 
@@ -411,24 +459,30 @@ unittest
                 shortmsg ~= cast(ubyte[])e;
             }
             c.processMessage(Cmd.TX_SET_SIGNAL, shortmsg, none);
-            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 2", need)) == 1);
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "malformed payload") == 1);
 
             // 最後の配列が途中で切れている
             errlog.resetForTest();
             c.processMessage(Cmd.TX_SET_SIGNAL, shortmsg[0 .. $ - 3], none);
-            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 1", need)) == 1);
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "malformed payload") == 1);
 
             // 長さ * 8 が 2^64 を越えて 8 に戻る
             errlog.resetForTest();
             size_t[] wrap = [(size_t(1) << 61) + 1];
             c.processMessage(Cmd.TX_SET_SIGNAL, hdr ~ cast(ubyte[]) wrap ~ new ubyte[8], none);
-            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("expected %s signals, got 0", need)) == 1);
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "malformed payload") == 1);
 
             // 本数は足りるが，宣言した本数より少ない・余りがある
             ubyte[] full = u64s(need);
             C[] one = [C(1, 1)];
             foreach(k; 0 .. need) full ~= u64s(1) ~ cast(ubyte[]) one;
-            foreach(bad; [u64s(need + 1) ~ full[8 .. $], full ~ cast(ubyte[]) [1, 2, 3]]) {
+            // 本数がチャネル数と違えば，本数を入れた文面で断る
+            foreach(n; [need - 1, need + 1]) {
+                errlog.resetForTest();
+                c.processMessage(Cmd.TX_SET_SIGNAL, u64s(n) ~ full[8 .. $], none);
+                assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, format("TX_SET_SIGNAL: expected %s signal(s) for %s channel(s), got %s", need, need, n)) == 1);
+            }
+            foreach(bad; [full ~ cast(ubyte[]) [1, 2, 3]]) {
                 errlog.resetForTest();
                 c.processMessage(Cmd.TX_SET_SIGNAL, bad, none);
                 assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "malformed payload") == 1);
@@ -443,7 +497,7 @@ unittest
         rejects(single, "TestTX1T", devs1, 3);
 
         // 長さ 0 の信号を含む設定，設定の前の開始
-        void emptyAndNoSignal(bool singleThread, string nm, size_t nthreads, size_t nsig) {
+        void emptyAndNoSignal(bool singleThread, string nm, size_t nsig) {
             auto c = new CyclicTXController!C();
             // タスクがすべて終わるまで待つ（固定の待ちは負荷で揺れる）
             void settle() {
@@ -483,7 +537,7 @@ unittest
             errlog.resetForTest();
             c.processMessage(Cmd.START, startMsg, none);
             settle();
-            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "no transmit signal has been set; not starting") == nthreads);
+            assert(errlog.testCount(ErrType.TX_SIGNAL_REJECTED, nm, "no transmit signal has been set; not starting") == ds.length);
             foreach(d; ds) { assert(d.state == "init"); assert(d.cntPerf == 0); }
 
             // その後，設定して開始すれば始まる
@@ -505,8 +559,8 @@ unittest
                 ++cnt;
             }
         }
-        emptyAndNoSignal(false, "TestTXNoSig", 2, 3);
-        emptyAndNoSignal(true, "TestTXNoSig1T", 1, 3);
+        emptyAndNoSignal(false, "TestTXNoSig", 3);
+        emptyAndNoSignal(true, "TestTXNoSig1T", 3);
     }
 
     // 信号の設定

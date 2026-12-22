@@ -49,6 +49,10 @@ extern(C++, "uhd_usrp_multiusrp") nothrow @nogc
 
     TxStreamerHandler getTxStreamer(const(char)*, DeviceHandler, uint index);
     RxStreamerHandler getRxStreamer(const(char)*, DeviceHandler, uint index);
+    int getTimeSource(DeviceHandler handler, ulong mboard, char* buf, ulong len);
+    bool getTimeNow(DeviceHandler handler, long* tick, double* tickRate);
+    double getTxChannelRate(TxStreamerHandler handler, ulong channel);
+    double getRxChannelRate(RxStreamerHandler handler, ulong channel);
     ulong numTxStream(TxStreamerHandler handler);
     ulong numRxStream(RxStreamerHandler handler);
     StreamerElementType getTxStreamerElementType(TxStreamerHandler handler);
@@ -57,7 +61,7 @@ extern(C++, "uhd_usrp_multiusrp") nothrow @nogc
 }
 
 
-class UHDMultiUSRP : IDevice
+class UHDMultiUSRP : IDevice, IClockDevice
 {
     import multithread : SpinLock;
 
@@ -75,6 +79,17 @@ class UHDMultiUSRP : IDevice
         this._name = name;
         this.handler = setupDevice(name.toStringz(), JSONValue(configJSON).toString().toStringz());
         if(this.handler._payload is null) throw lastSetupFailure("devices." ~ name);
+        // 時刻の基準は，設定の文字列ではなく，UHD が実際に使っている time source で決める（v3.1 の設計 §1.7）
+        this._timeBase = readTimeBase((size_t m, char* buf, size_t len) => .getTimeSource(this.handler, m, buf, len));
+    }
+
+
+    TimeBase timeBase() shared @nogc { return _timeBase; }
+
+
+    bool timeNow(out long tick, out double tickRate) shared @nogc
+    {
+        return .getTimeNow(cast()this.handler, &tick, &tickRate);
     }
 
 
@@ -159,12 +174,15 @@ class UHDMultiUSRP : IDevice
 
   private:
     string _name;
+    TimeBase _timeBase;
     DeviceHandler handler;
     shared(SpinLock) spinLock;
 
 
-    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C
+    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
     {
+        double channelRate(size_t channel) { return .getTxChannelRate(_handler, channel); }
+
         this(string name, shared(UHDMultiUSRP) dev, TxStreamerHandler handler)
         {
             _name = name;
@@ -237,8 +255,10 @@ class UHDMultiUSRP : IDevice
     }
 
 
-    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C
+    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate
     {
+        double channelRate(size_t channel) { return .getRxChannelRate(_handler, channel); }
+
         this(string name, shared(UHDMultiUSRP) dev, RxStreamerHandler handler)
         {
             _name = name;

@@ -774,6 +774,7 @@ version(unittest)
         Duration retryInterval = 10.seconds;
         Duration sendTimeout = 60.seconds;
         Duration commandLimit = 60.seconds;
+        const(ubyte)[] describe;        // DESCRIBE の本体
 
         void startServer(ushort port)
         {
@@ -790,6 +791,7 @@ version(unittest)
                 foreach(k, v; extra) cs[k] = v;
                 auto dispatcher = new MessageDispatcher(devs, cs);
                 dispatcher.commandLimit = commandLimit;
+                dispatcher.describeBody = describe;
                 eventIOLoop!(Complex!float)(stop, port, theAllocator, dispatcher, retryInterval, sendTimeout);
             }).start();
             Thread.sleep(500.msecs);
@@ -1301,7 +1303,7 @@ unittest // CyclicTX と CyclicRX を実ソケットで：開始・停止・信�
     auto sig = bytesOf!C(C(1, 1));
     // 2 チャネルに信号を 1 本
     auto p = srv.call(Cmd.TX_SET_SIGNAL, "TXC", bytesOf!ulong(1, 1) ~ sig);
-    assert(p.status == 1 && p.has("expected 2 signals, got 1") && p.records[0].type == ErrType.TX_SIGNAL_REJECTED);
+    assert(p.status == 1 && p.has("TX_SET_SIGNAL: expected 2 signal(s) for 2 channel(s), got 1") && p.records[0].type == ErrType.TX_SIGNAL_REJECTED);
     // 信号が無いままの開始
     p = srv.call(Cmd.START, "TXC", bytesOf!ulong(0, 0));
     assert(p.status == 1 && p.has("no transmit signal has been set; not starting"));
@@ -1316,7 +1318,7 @@ unittest // CyclicTX と CyclicRX を実ソケットで：開始・停止・信�
     assert(srv.call(Cmd.START, "TXC", bytesOf!ulong(1, 123)).status == 0);
     assert(atomicLoad(mini.cntStart) == 1 && atomicLoad(mini.startNs) == 123);
     p = srv.call(Cmd.STOP, "TXC");
-    assert(p.status == 0 && p.records.length == 0 && p.body_.length == 0);
+    assert(p.status == 0 && p.records.length == 0 && p.body_ == bytesOf!ulong(1) ~ bytesOf!uint(1, 0));     // 動いていた → 止まった
     assert(atomicLoad(mini.cntStop) == 1);
     auto recs = srv.log(p.latest - 1);
     assert(recs.length == 1 && recs[0].source == "MiniTx" && recs[0].cmdSeq == 0);
@@ -1327,12 +1329,13 @@ unittest // CyclicTX と CyclicRX を実ソケットで：開始・停止・信�
 
     // 受信：要求の cmdSeq と，結果の枠（2 ストリーマ，付属情報は 0）
     assert(srv.call(Cmd.RX_SET_ALIGN, "RXC", bytesOf!ulong(16)).status == 0);
-    assert(srv.call(Cmd.RX_REQUEST, "RXC", bytesOf!ulong(5)).status == 0);
+    auto q = srv.call(Cmd.RX_REQUEST, "RXC", bytesOf!ulong(5));
+    assert(q.status == 0);
     p = srv.call(Cmd.RX_FETCH, "RXC", bytesOf!ulong(1, 1));
     assert(p.status == 0);
     auto r = BinaryReader(p.body_);
     assert(r.read!ulong == 1);
-    assert(r.read!ulong == 0 && r.read!ulong == 0 && r.read!ulong == 2);    // status，requestCmdSeq，nStreamers
+    assert(r.read!ulong == 0 && r.read!ulong == q.cmdSeq && r.read!ulong == 2);    // status，requestCmdSeq，nStreamers
     foreach(i; 0 .. 2) {
         foreach(k; 0 .. 8) assert(r.read!ulong == 0);
         assert(r.read!ulong == 1 && r.read!ulong == 5);
@@ -1340,20 +1343,22 @@ unittest // CyclicTX と CyclicRX を実ソケットで：開始・停止・信�
     }
     assert(r.length == 0);
 
-    // 止まった受信で足りない結果は，長さ 0 の失敗した結果で返り，状態は ERROR
+    // 止まった受信で足りない結果は，要求を残して ERROR．開始のあとの取得で返る
     assert(srv.call(Cmd.STOP, "RXC").status == 0);
-    assert(srv.call(Cmd.RX_REQUEST, "RXC", bytesOf!ulong(5)).status == 0);
+    q = srv.call(Cmd.RX_REQUEST, "RXC", bytesOf!ulong(5));
+    assert(q.status == 0);
     p = srv.call(Cmd.RX_FETCH, "RXC", bytesOf!ulong(1, 1));
     assert(p.status == 1 && p.records.length == 1 && p.records[0].type == ErrType.COMMAND_REJECTED);
+    assert(p.has("RX_FETCH: the receiver is stopped (1 request(s) waiting, 0 result(s) ready); start it and fetch again"));
+    assert(p.body_ == bytesOf!ulong(0));
+    auto started = srv.call(Cmd.START, "RXC", bytesOf!ulong(0, 0));
+    assert(started.status == 0 && started.body_ == bytesOf!ulong(2) ~ bytesOf!uint(0, 1, 0, 0, 0, 1, 0, 0));   // 止まっていた → 始めた
+    p = srv.call(Cmd.RX_FETCH, "RXC", bytesOf!ulong(1, 1));
+    assert(p.status == 0);
     r = BinaryReader(p.body_);
-    assert(r.read!ulong == 1 && r.read!ulong == 1);     // 1 件，失敗
-    r.read!ulong;
-    assert(r.read!ulong == 2);
-    foreach(i; 0 .. 2) {
-        foreach(k; 0 .. 8) r.read!ulong;
-        assert(r.read!ulong == 1 && r.read!ulong == 0);
-    }
-    assert(r.length == 0);
+    assert(r.read!ulong == 1 && r.read!ulong == 0 && r.read!ulong == q.cmdSeq && r.read!ulong == 2);
+    foreach(k; 0 .. 2) assert(r.read!ulong == 0);       // flags と ticksPerSample，tickRate
+    assert(r.read!ulong == started.cmdSeq);             // startSeq
     // 要求が無いときの取得は，結果 0 件の ERROR
     p = srv.call(Cmd.RX_FETCH, "RXC", bytesOf!ulong(1, 1));
     assert(p.status == 1 && p.body_ == bytesOf!ulong(0));
@@ -1547,4 +1552,635 @@ unittest // 少しずつでも読んでいれば，合計が時間切れより�
     assert(got == 56 + BigWriteController.total);
     assert(MonoTime.currTime - t0 > srv.sendTimeout);   // 転送全体は時間切れより長い．進みが無い時間だけが数えられる
     assert(errlog.testCount(ErrType.COMMAND_REJECTED, "@server") == 0);
+}
+
+
+// ---- S2（開始・構成・時刻）の試験．偽のストリーマーで，実際のコントローラとディスパッチャを通す ----
+
+version(unittest)
+{
+    import device : ILoopTransmitter, IGridRestartReceiver, IAlignedCaptureReceiver, IClockDevice, IZeroTimeIgnored,
+                    IChannelRate, IKeepsSignal, TimeBase, GridStart;
+
+    private alias S2C = Complex!float;
+
+    private class S2Dev : IDevice, IClockDevice
+    {
+        void construct() {}
+        void destruct() {}
+        void setup(string, JSONValue[string]) {}
+        string nameImpl() shared const @nogc { return "D"; }
+        IStreamer makeStreamer(string[] args) shared { return null; }
+        void setParam(const(char)[], const(char)[], scope const(ubyte)[]) shared @nogc {}
+        UniqueArray!char getParam(const(char)[], scope const(ubyte)[]) shared @nogc { return typeof(return).init; }
+        void query(scope const(ubyte)[], scope void delegate(scope const(ubyte)[])) shared @nogc {}
+        TimeBase timeBase() shared @nogc { return TimeBase.pps; }
+        bool timeNow(out long tick, out double tickRate) shared @nogc { tick = 1234; tickRate = 1e6; return true; }
+    }
+
+    private class S2Tx : ILoopTransmitter!S2C, IChannelRate
+    {
+        shared size_t nStart, nStop, nSet;
+        shared bool failStart, failStop, failSet, block;
+        shared uint stopMsecs;      // 停止にかかる時間
+        shared(IDevice) dev;
+        this(shared(IDevice) d = null) { dev = d; }
+        string nameImpl() shared const @nogc { return "S2Tx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return dev; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        double channelRate(size_t) { return 2e6; }
+        void setLoopTransmitSignal(scope const S2C[][], scope const(ubyte)[]) @nogc
+        {
+            atomicOp!"+="(nSet, 1);
+            if(atomicLoad(failSet)) errlog.report(ErrType.TX_SIGNAL_REJECTED, "S2Tx", "set failed");
+        }
+        void startLoopTransmit(scope const(ubyte)[]) @nogc
+        {
+            atomicOp!"+="(nStart, 1);
+            while(atomicLoad(block)) Thread.sleep(1.msecs);
+            if(atomicLoad(failStart)) errlog.report(ErrType.DEVICE_ERROR, "S2Tx", "start failed");
+        }
+        void stopLoopTransmit(scope const(ubyte)[]) @nogc
+        {
+            atomicOp!"+="(nStop, 1);
+            Thread.sleep(atomicLoad(stopMsecs).msecs);
+            if(atomicLoad(failStop)) errlog.report(ErrType.DEVICE_ERROR, "S2Tx", "stop failed");
+        }
+        void performLoopTransmit(scope const(ubyte)[]) @nogc { Thread.sleep(1.msecs); }
+    }
+
+    private class S2TxReplay : S2Tx, IZeroTimeIgnored { this(shared(IDevice) d) { super(d); } }
+    // 設定が失敗しても前の信号が残る
+    private class S2TxKeeps : S2Tx, IKeepsSignal { bool hasValidSignal() @nogc { return true; } }
+
+    private class S2NoTimeDev : S2Dev
+    {
+        override bool timeNow(out long tick, out double tickRate) shared @nogc { return false; }
+    }
+
+    // サンプルの値は (開始からの番号, 何回目の開始か)
+    private class S2Rx : IGridRestartReceiver!S2C
+    {
+        shared size_t nStart, nStop;
+        shared bool flow = true, failStart, failStop;
+        shared ulong limit = ulong.max;     // 1 回の開始で出すサンプル数の上限
+        ulong idx, startNo;
+        long timedAt;
+        bool firstPending;
+        string nameImpl() shared const @nogc { return "S2Rx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void startContinuousReceive(scope const(ubyte)[] q) @nogc
+        {
+            atomicOp!"+="(nStart, 1);
+            if(atomicLoad(failStart)) { errlog.report(ErrType.DEVICE_ERROR, "S2Rx", "start failed"); return; }
+            idx = 0;
+            ++startNo;
+            firstPending = q.length == 20;
+            if(firstPending) timedAt = *cast(const(long)*) (q.ptr + 12);
+        }
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc
+        {
+            atomicOp!"+="(nStop, 1);
+            if(atomicLoad(failStop)) errlog.report(ErrType.DEVICE_ERROR, "S2Rx", "stop failed");
+        }
+        void singleReceive(scope S2C[][] bufs, scope const(ubyte)[], scope size_t[] rx) @nogc
+        {
+            Thread.sleep(200.usecs);
+            immutable lim = atomicLoad(limit);
+            size_t n = !atomicLoad(flow) || idx >= lim ? 0 : (bufs[0].length < 4 ? bufs[0].length : 4);
+            if(n > lim - idx) n = cast(size_t) (lim - idx);
+            foreach(j; 0 .. n) bufs[0][j] = S2C(idx + j, startNo);
+            idx += n;
+            rx[] = n;
+        }
+        bool takeLate() @nogc { return false; }
+        bool stopForRegrid() @nogc { return true; }
+        bool gridPeriod(size_t alignSize, out double tickRate, out long stepTicks) @nogc { tickRate = 1e6; stepTicks = alignSize; return true; }
+        bool takeFirstSample(out GridStart info) @nogc
+        {
+            if(!firstPending) return false;
+            firstPending = false;
+            info.reservedTick = info.actualTick = timedAt;
+            info.hasActual = true;
+            return true;
+        }
+        ulong nextGridIndex(size_t, double) @nogc { return 0; }
+        bool restartOnGrid(size_t, ulong) @nogc { return true; }
+    }
+
+    // 1 回おきに失敗する，装置に録る受信器
+    private class S2Capture : IAlignedCaptureReceiver!S2C
+    {
+        size_t n;
+        string nameImpl() shared const @nogc { return "S2Capture"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void startContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void singleReceive(scope S2C[][], scope const(ubyte)[], scope size_t[]) @nogc { assert(0); }
+        size_t maxCaptureSamples() @nogc { return 100; }
+        bool alignedCapture(scope S2C[][] buffers, size_t) @nogc
+        {
+            if(++n % 2 == 0) { errlog.report(ErrType.RX_ERROR, "S2Capture", "capture failed"); return false; }
+            buffers[0][] = S2C(7, 7);
+            return true;
+        }
+    }
+
+    private struct S2Part { ulong tickRate, startSeq, startTick; S2C[] samples; }
+    private struct S2Result { ulong status, requestCmdSeq; S2Part[] parts; }
+
+    private S2Result[] s2Results(const(ubyte)[] bytes)
+    {
+        auto r = BinaryReader(bytes);
+        S2Result[] dst;
+        foreach(_; 0 .. r.read!ulong) {
+            S2Result res;
+            res.status = r.read!ulong;
+            res.requestCmdSeq = r.read!ulong;
+            foreach(__; 0 .. r.read!ulong) {
+                ulong[9] w;
+                foreach(ref e; w) e = r.read!ulong;
+                S2Part part = S2Part(w[1], w[2], w[3]);
+                foreach(___; 0 .. w[8]) {
+                    immutable n = cast(size_t) r.read!ulong;
+                    part.samples ~= r.readArray!S2C(n);
+                }
+                res.parts ~= part;
+            }
+            dst ~= res;
+        }
+        assert(r.length == 0);
+        return dst;
+    }
+
+    // START の本体は {wasRunning, action, timeUse, 予備}，STOP は {wasRunning, state} の並び
+    private uint[] s2Words(const(ubyte)[] bytes, size_t perStreamer)
+    {
+        auto r = BinaryReader(bytes);
+        immutable n = r.read!ulong;
+        uint[] dst;
+        foreach(_; 0 .. n * perStreamer) dst ~= r.read!uint;
+        assert(r.length == 0);
+        return dst;
+    }
+
+    // すべてが一つの開始の連続したサンプル
+    private void s2Continuous(S2C[] e, size_t len, ulong startNo, ulong first = ulong.max)
+    {
+        assert(e.length == len);
+        if(first != ulong.max) assert(e[0].re == first);
+        foreach(i, x; e) assert(x.re == e[0].re + i && x.im == startNo);
+    }
+}
+
+
+unittest // S2：送信の開始・停止の意味と応答
+{
+    import controller.cyclictx;
+    import core.atomic;
+
+    auto dev = cast(shared(IDevice)) new S2Dev;
+    auto a = new S2Tx(dev), b = new S2Tx(dev), plain = new S2Tx, replay = new S2TxReplay(dev);
+    auto tx = new CyclicTXController!S2C();
+    auto tx2 = new CyclicTXController!S2C();
+    auto txp = new CyclicTXController!S2C();
+    auto txr = new CyclicTXController!S2C();
+    tx.setup("TX", [cast(IStreamer) a], null);
+    auto c = new S2Tx(dev);
+    tx2.setup("TX2", [cast(IStreamer) c, b], null);
+    txp.setup("TXP", [cast(IStreamer) plain], null);
+    txr.setup("TXR", [cast(IStreamer) replay], null);
+    auto keeps = new S2TxKeeps;
+    auto txk = new CyclicTXController!S2C();
+    txk.setup("TXK", [cast(IStreamer) keeps], null);
+    foreach(x; [tx, tx2, txp, txr, txk]) x.spawnDeviceThreads();
+    scope(exit) foreach(x; [tx, tx2, txp, txr, txk]) x.killDeviceThreads(2.seconds);
+
+    ErrTestServer srv;
+    srv.extra = ["TX": cast(IController) tx, "TX2": cast(IController) tx2, "TXP": cast(IController) txp, "TXR": cast(IController) txr,
+                 "TXK": cast(IController) txk];
+    srv.start(8097);
+    scope(exit) srv.stopAndJoin();
+    errlog.resetForTest();
+
+    auto sig = bytesOf!S2C(S2C(1, 1));
+    auto one = bytesOf!ulong(1, 1) ~ sig;
+    auto two = bytesOf!ulong(2, 1) ~ sig ~ bytesOf!ulong(1) ~ sig;
+    auto now = bytesOf!ulong(0, 0);
+    auto at = bytesOf!ulong(1, 5);
+    TestReply start(string t, const(ubyte)[] p = null) { return srv.call(Cmd.START, t, p is null ? now : p); }
+    uint[] startWords(TestReply p) { return s2Words(p.body_, 4); }
+    TestReply stopIt(string t) { return srv.call(Cmd.STOP, t); }
+
+    foreach(t; ["TX", "TXP", "TXR"]) assert(srv.call(Cmd.TX_SET_SIGNAL, t, one).status == 0);
+
+    // 止まっている → 始めた．動いている所への時刻なしは何もしない
+    auto p = start("TX");
+    assert(p.status == 0 && startWords(p) == [0, 1, 0, 0]);
+    p = start("TX");
+    assert(p.status == 0 && startWords(p) == [1, 0, 0, 0]);
+    assert(atomicLoad(a.nStart) == 1 && atomicLoad(a.nStop) == 0);
+    // 時刻つきは停止 1 回と開始 1 回
+    p = start("TX", at);
+    assert(p.status == 0 && startWords(p) == [1, 2, 1, 0]);
+    assert(atomicLoad(a.nStart) == 2 && atomicLoad(a.nStop) == 1);
+
+    // 停止の失敗 → 分からない．もう一度の STOP は装置に届く
+    atomicStore(a.failStop, true);
+    p = stopIt("TX");
+    assert(p.status == 1 && s2Words(p.body_, 2) == [1, 2]);
+    // 分からない状態への時刻つきの開始は，停止を送り直す．また失敗したら開始しない
+    p = start("TX", at);
+    assert(p.status == 1 && startWords(p) == [2, 3, 0, 0]);
+    assert(atomicLoad(a.nStart) == 2 && atomicLoad(a.nStop) == 4);     // STOP，送り直し，後始末の停止
+    atomicStore(a.failStop, false);
+    p = stopIt("TX");
+    assert(p.status == 0 && s2Words(p.body_, 2) == [2, 0] && atomicLoad(a.nStop) == 5);
+    assert(s2Words(stopIt("TX").body_, 2) == [0, 0] && atomicLoad(a.nStop) == 5);
+    // 分からない状態への時刻なしの開始は，止まっているとみなして始める．時刻つきは送り直してから始める
+    foreach(timed; [false, true]) {
+        start("TX");
+        atomicStore(a.failStop, true);
+        stopIt("TX");
+        atomicStore(a.failStop, false);
+        immutable stops = atomicLoad(a.nStop);
+        p = start("TX", timed ? at : now);
+        assert(p.status == 0 && startWords(p) == (timed ? [2, 2, 1, 0] : [2, 1, 0, 0]));
+        assert(atomicLoad(a.nStop) == stops + (timed ? 1 : 0));
+        stopIt("TX");
+    }
+
+    // 開始の失敗は「動いている」にしない
+    atomicStore(a.failStart, true);
+    immutable stops = atomicLoad(a.nStop);
+    p = start("TX");
+    assert(p.status == 1 && startWords(p) == [0, 3, 0, 0] && atomicLoad(a.nStop) == stops + 1);
+    atomicStore(a.failStart, false);
+    p = start("TX");
+    assert(p.status == 0 && startWords(p) == [0, 1, 0, 0]);
+    stopIt("TX");
+
+    // 最後の信号の設定が失敗したら，開始しない
+    atomicStore(a.failSet, true);
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TX", one).status == 1);
+    p = start("TX");
+    assert(p.status == 1 && p.has("no transmit signal has been set; not starting") && startWords(p) == [0, 3, 0, 0]);
+    atomicStore(a.failSet, false);
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TX", one).status == 0);
+    assert(start("TX").status == 0);
+
+    // timeUse：時刻の無い装置と，Replay への時刻 0 は 3
+    assert(startWords(start("TXP", at)) == [0, 1, 3, 0]);
+    assert(startWords(start("TXR", bytesOf!ulong(1, 0))) == [0, 1, 3, 0]);
+    assert(startWords(start("TXR", at)) == [1, 2, 1, 0]);
+
+    // 前の信号を残す装置は，設定が失敗しても開始できる
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TXK", one).status == 0);
+    atomicStore(keeps.failSet, true);
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TXK", one).status == 1);
+    assert(start("TXK").status == 0);
+
+    // 2 スレッドで片方の始め直しの停止が失敗すると，全スレッドが止まって ERROR
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TX2", two).status == 0);
+    foreach(noWait; [false, true]) {
+        assert(start("TX2").status == 0);
+        atomicStore(b.failStop, true);
+        immutable cStops = atomicLoad(c.nStop);
+        if(noWait) {
+            auto q = srv.call(Cmd.START, "TX2", at, flagNoWait);
+            assert(q.status == Status.ACCEPTED);
+            p = srv.call(Cmd.WAIT, "");
+            assert(p.status == 1);
+            auto r = BinaryReader(p.body_);
+            assert(r.read!ulong == 1 && r.read!ulong == q.cmdSeq && r.read!uint == Cmd.START && r.read!uint == 1);
+            r.read!uint; r.read!uint;
+            assert(cast(string) r.readArray!char(cast(size_t) r.read!ulong) == "TX2");
+            assert(r.read!ulong == r.length && s2Words(r.buffer, 4) == [1, 3, 0, 0, 1, 3, 0, 0]);
+        } else {
+            p = start("TX2", at);
+            assert(p.status == 1 && startWords(p) == [1, 3, 0, 0, 1, 3, 0, 0]);
+        }
+        assert(atomicLoad(c.nStop) == cStops + 2);      // 始め直しと，後始末
+        atomicStore(b.failStop, false);
+        p = stopIt("TX2");
+        assert(s2Words(p.body_, 2) == [0, 0, 2, 0]);
+    }
+
+    // NOWAIT の始め直しの後始末は，後の NOWAIT の STOP・START より先に積む（後の START で始めたものは止めない）
+    assert(start("TX2").status == 0);
+    atomicStore(b.failStop, true);
+    atomicStore(c.stopMsecs, 200);
+    assert(srv.call(Cmd.START, "TX2", at, flagNoWait).status == Status.ACCEPTED);
+    assert(srv.call(Cmd.STOP, "TX2", null, flagNoWait).status == Status.ACCEPTED);
+    atomicStore(b.failStop, false);
+    atomicStore(c.stopMsecs, 0);
+    assert(srv.call(Cmd.START, "TX2", now, flagNoWait).status == Status.ACCEPTED);
+    srv.call(Cmd.WAIT, "");
+    p = start("TX2");
+    assert(p.status == 0 && startWords(p) == [1, 0, 0, 0, 1, 0, 0, 0]);
+    stopIt("TX2");
+}
+
+
+unittest // S2：受信の要求と開始の順，止まっている間の取得，Part の startSeq・startTick
+{
+    import controller.cyclicrx;
+    import core.atomic;
+
+    auto a = new S2Rx, b0 = new S2Rx, b1 = new S2Rx;
+    auto rx = new CyclicRXController!S2C();
+    auto rx2 = new CyclicRXController!S2C();
+    auto cap = new CyclicRXController!S2C();
+    rx.setup("RX", [cast(IStreamer) a], ["alignSize": JSONValue(10)]);
+    rx2.setup("RX2", [cast(IStreamer) b0, b1], ["alignSize": JSONValue(10)]);
+    cap.setup("CAP", [cast(IStreamer) new S2Capture], null);
+    foreach(x; [rx, rx2, cap]) x.spawnDeviceThreads();
+    scope(exit) foreach(x; [rx, rx2, cap]) x.killDeviceThreads(2.seconds);
+
+    ErrTestServer srv;
+    srv.extra = ["RX": cast(IController) rx, "RX2": cast(IController) rx2, "CAP": cast(IController) cap];
+    srv.start(8098);
+    scope(exit) srv.stopAndJoin();
+    errlog.resetForTest();
+
+    TestReply start(const(ubyte)[] p = null) { return srv.call(Cmd.START, "RX", p is null ? bytesOf!ulong(0, 0) : p); }
+    auto at = bytesOf!ulong(1, 5000);
+    TestReply stopIt() { return srv.call(Cmd.STOP, "RX"); }
+    TestReply req(ulong n, string t = "RX") { auto p = srv.call(Cmd.RX_REQUEST, t, bytesOf!ulong(n)); assert(p.status == 0); return p; }
+    TestReply fetch(string t = "RX") { return srv.call(Cmd.RX_FETCH, t, bytesOf!ulong(1, 1)); }
+    S2Result one(string t = "RX") { auto p = fetch(t); assert(p.status == 0, p.records.length ? p.records[0].message : ""); auto r = s2Results(p.body_); assert(r.length == 1); return r[0]; }
+    void align_(ulong n) { assert(srv.call(Cmd.RX_SET_ALIGN, "RX", bytesOf!ulong(n)).status == 0); }
+    void pause_() { Thread.sleep(100.msecs); }
+
+    // 動いている受信への要求は開始を待たずに録られ，あとの時刻つきの開始で消えない
+    auto q = req(30);
+    pause_();
+    auto s = start(at);
+    assert(s.status == 0 && s2Words(s.body_, 4) == [1, 2, 3, 0]);      // 装置が無いので timeUse 3
+    assert(atomicLoad(a.nStart) == 2 && atomicLoad(a.nStop) == 1);
+    auto r = one();
+    assert(r.requestCmdSeq == q.cmdSeq && r.parts[0].startSeq == 0 && r.parts[0].startTick == 0);
+    s2Continuous(r.parts[0].samples, 30, 1);
+
+    // 時刻つきの開始のあとの要求は，その開始の枠から録られる
+    req(20);
+    r = one();
+    assert(r.parts[0].startSeq == s.cmdSeq && r.parts[0].startTick == 5000 && r.parts[0].tickRate != 0);
+    s2Continuous(r.parts[0].samples, 20, 2);
+
+    // 始め直しをまたいだ要求は，後の開始のサンプルだけ
+    atomicStore(a.limit, 15);
+    start(at);
+    req(30);
+    pause_();
+    s = start(at);
+    atomicStore(a.limit, ulong.max);
+    r = one();
+    assert(r.parts[0].startSeq == s.cmdSeq);
+    s2Continuous(r.parts[0].samples, 30, 4, 0);
+
+    // 止めて録りかけになった要求は，時刻なしの開始でも頭から録り直す
+    atomicStore(a.limit, 15);
+    start(at);
+    req(30);
+    pause_();
+    assert(s2Words(stopIt().body_, 2) == [1, 0]);
+    s = start();
+    atomicStore(a.limit, ulong.max);
+    r = one();
+    assert(r.parts[0].startSeq == s.cmdSeq && r.parts[0].startTick == 0);
+    s2Continuous(r.parts[0].samples, 30, 6, 0);
+
+    // できている結果が足りていれば，止まっていても OK
+    req(10);
+    pause_();
+    stopIt();
+    s2Continuous(one().parts[0].samples, 10, 6);
+
+    // 止まっている間に積んだ要求は，開始の後の最初の枠から．alignSize が違っても捨て読みは入らない
+    align_(7);
+    req(14);
+    align_(10);
+    auto f = fetch();
+    assert(f.status == 1 && f.body_ == bytesOf!ulong(0));
+    start();
+    s2Continuous(one().parts[0].samples, 14, 7, 0);
+
+    // 時刻つきの開始の後に alignSize を変えた要求は，新しい格子の次の点から
+    atomicStore(a.flow, false);
+    start(at);
+    pause_();
+    align_(7);
+    req(14);
+    atomicStore(a.flow, true);
+    r = one();
+    assert(r.parts[0].samples[0].re > 0 && r.parts[0].samples[0].re % 7 == 0);
+    align_(10);
+
+    // 待っている最中に止まった取得は ERROR で，要求が残る
+    atomicStore(a.flow, false);
+    pause_();
+    req(10);
+    assert(srv.call(Cmd.STOP, "RX", null, flagNoWait).status == Status.ACCEPTED);
+    f = fetch();
+    assert(f.status == 1 && f.body_ == bytesOf!ulong(0));
+    assert(f.has("RX_FETCH: the receiver is stopped (1 request(s) waiting, 0 result(s) ready); start it and fetch again"));
+    assert(srv.call(Cmd.WAIT, "").status == 0);
+    atomicStore(a.flow, true);
+
+    // 開始の失敗は ERROR で action 3．受信は止まっている扱いのまま，次の開始で始まる
+    atomicStore(a.failStart, true);
+    s = start();
+    assert(s.status == 1 && s2Words(s.body_, 4) == [0, 3, 0, 0]);
+    assert(fetch().status == 1);
+    atomicStore(a.failStart, false);
+    assert(s2Words(start().body_, 4) == [0, 1, 0, 0]);
+    one();
+
+    // 停止の失敗
+    atomicStore(a.failStop, true);
+    auto t = stopIt();
+    assert(t.status == 1 && s2Words(t.body_, 2) == [1, 2]);
+    atomicStore(a.failStop, false);
+    t = stopIt();
+    assert(t.status == 0 && s2Words(t.body_, 2) == [2, 0]);
+
+    // 2 スレッド：録り終えていた Part は録り直さない．Part ごとに startSeq が違う
+    atomicStore(b1.flow, false);
+    q = req(10, "RX2");
+    pause_();
+    s = srv.call(Cmd.START, "RX2", at);
+    assert(s.status == 0);
+    atomicStore(b1.flow, true);
+    r = one("RX2");
+    assert(r.requestCmdSeq == q.cmdSeq);
+    assert(r.parts[0].startSeq == 0 && r.parts[1].startSeq == s.cmdSeq);
+    assert(r.parts[0].startTick == 0 && r.parts[1].startTick == 5000);
+    s2Continuous(r.parts[0].samples, 10, 1);
+    s2Continuous(r.parts[1].samples, 10, 2, 0);
+
+    // 失敗の結果を含む取得は ERROR で，正しい結果も本体に入る
+    auto q1 = req(8, "CAP"), q2 = req(8, "CAP");
+    pause_();
+    f = srv.call(Cmd.RX_FETCH, "CAP", bytesOf!ulong(2, 2));
+    assert(f.status == 1);
+    auto both = s2Results(f.body_);
+    assert(both.length == 2);
+    assert(both[0].status == 0 && both[0].requestCmdSeq == q1.cmdSeq && both[0].parts[0].samples.length == 8);
+    assert(both[1].status == 1 && both[1].requestCmdSeq == q2.cmdSeq && both[1].parts[0].samples.length == 0);
+}
+
+
+unittest // S2：1 スレッドの受信の開始の失敗と，完了キューの空きを待つ要求
+{
+    import controller.cyclicrx;
+    import core.atomic;
+
+    auto a = new S2Rx, b = new S2Rx, c = new S2Rx;
+    auto rx = new CyclicRXController!S2C();
+    auto one = new CyclicRXController!S2C();
+    rx.setup("RX", [cast(IStreamer) a, b], ["alignSize": JSONValue(10), "singleThread": JSONValue(true)]);
+    one.setup("ONE", [cast(IStreamer) c], ["alignSize": JSONValue(1)]);
+    foreach(x; [rx, one]) x.spawnDeviceThreads();
+    scope(exit) foreach(x; [rx, one]) x.killDeviceThreads(2.seconds);
+
+    ErrTestServer srv;
+    srv.extra = ["RX": cast(IController) rx, "ONE": cast(IController) one];
+    srv.start(8100);
+    scope(exit) srv.stopAndJoin();
+    errlog.resetForTest();
+    auto now = bytesOf!ulong(0, 0), at = bytesOf!ulong(1, 5000);
+    // サーバと同じく GC を止める（回収の信号がサーバの recv を打ち切る）
+    import core.memory : GC;
+    GC.disable();
+    scope(exit) GC.enable();
+
+    // 片方の開始が失敗したら，もう片方も止める．次の開始は両方を始める
+    assert(srv.call(Cmd.STOP, "RX").status == 0);
+    atomicStore(b.failStart, true);
+    immutable stops = atomicLoad(a.nStop);
+    auto p = srv.call(Cmd.START, "RX", at);
+    assert(p.status == 1 && s2Words(p.body_, 4) == [0, 3, 0, 0, 0, 3, 0, 0]);
+    assert(atomicLoad(a.nStop) == stops + 1);
+    atomicStore(b.failStart, false);
+    p = srv.call(Cmd.START, "RX", now);
+    assert(p.status == 0 && s2Words(p.body_, 4) == [0, 1, 0, 0, 0, 1, 0, 0]);
+
+    // 完了キュー（1024 件）の空きを待つ録り終えた要求は，始め直しで録り直さない
+    foreach(i; 0 .. 1025) assert(srv.call(Cmd.RX_REQUEST, "ONE", bytesOf!ulong(1)).status == 0);
+    Thread.sleep(1.seconds);
+    assert(srv.call(Cmd.START, "ONE", at).status == 0);
+    Thread.sleep(100.msecs);
+    S2Result[] all;
+    while(all.length < 1025) {
+        p = srv.call(Cmd.RX_FETCH, "ONE", bytesOf!ulong(1, 1025 - all.length));
+        assert(p.status == 0);
+        all ~= s2Results(p.body_);
+    }
+    assert(all[$ - 1].parts[0].startSeq == 0 && all[$ - 1].parts[0].samples[0].im == 1);
+
+    // 空きを待つ録り終えた要求は，停止した受信でも，空きができれば結果になる
+    foreach(i; 0 .. 1025) assert(srv.call(Cmd.RX_REQUEST, "ONE", bytesOf!ulong(1)).status == 0);
+    Thread.sleep(1.seconds);
+    assert(srv.call(Cmd.STOP, "ONE").status == 0);
+    for(size_t got = 0; got < 1025; ) {
+        p = srv.call(Cmd.RX_FETCH, "ONE", bytesOf!ulong(1, 1025 - got));
+        assert(p.status == 0);
+        got += s2Results(p.body_).length;
+    }
+}
+
+
+unittest // S2：打ち切った NOWAIT の START を，後の命令で待ち直さない
+{
+    import controller.cyclictx;
+    import core.atomic;
+
+    auto a = new S2Tx;
+    auto tx = new CyclicTXController!S2C();
+    tx.setup("TX", [cast(IStreamer) a], null);
+    tx.spawnDeviceThreads();
+    scope(exit) tx.killDeviceThreads(2.seconds);
+
+    ErrTestServer srv;
+    srv.extra = ["TX": cast(IController) tx];
+    srv.commandLimit = 500.msecs;
+    srv.start(8101);
+    scope(exit) srv.stopAndJoin();
+    scope(exit) atomicStore(a.block, false);        // stopAndJoin より先に外す
+    errlog.resetForTest();
+
+    auto sig = bytesOf!ulong(1, 1) ~ bytesOf!S2C(S2C(1, 1));
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TX", sig).status == 0);
+    atomicStore(a.block, true);
+    assert(srv.call(Cmd.START, "TX", bytesOf!ulong(1, 5), flagNoWait).status == Status.ACCEPTED);
+    immutable t0 = MonoTime.currTime;
+    foreach(i; 0 .. 4) assert(srv.call(Cmd.TX_SET_SIGNAL, "TX", sig, flagNoWait).status == Status.ACCEPTED);
+    auto p = srv.call(Cmd.WAIT, "");
+    assert(p.status == Status.TIMEOUT);
+    assert(MonoTime.currTime - t0 < 2000.msecs);     // 上限 1 回分（後の命令と WAIT の分を含めても 2 回）
+    // 打ち切った START の本体は空
+    auto r = BinaryReader(p.body_);
+    assert(r.read!ulong == 5);
+    r.read!ulong;
+    assert(r.read!uint == Cmd.START && r.read!uint == Status.TIMEOUT);
+    r.read!uint; r.read!uint;
+    r.readArray!char(cast(size_t) r.read!ulong);
+    assert(r.read!ulong == 0);
+}
+
+
+unittest // S2：DESCRIBE の形と DEV_TIME_GET
+{
+    import controller.cyclictx;
+    import controller.cyclicrx;
+    import std.json : parseJSON, JSONType;
+
+    LocalRef!(shared(IDevice))[string] devs;
+    devs["D"] = localRef(cast(shared(IDevice)) new S2Dev);
+    devs["N"] = localRef(cast(shared(IDevice)) new S2NoTimeDev);
+    auto tx = new CyclicTXController!S2C();
+    tx.setup("TX", [cast(IStreamer) new S2Tx], null);
+    auto rx = new CyclicRXController!S2C();
+    rx.setup("RX", [cast(IStreamer) new S2Rx], ["alignSize": JSONValue(10)]);
+    IController[string] ctrls = ["TX": cast(IController) tx, "RX": cast(IController) rx];
+
+    ErrTestServer srv;
+    srv.extra = ctrls;
+    srv.devs = devs;
+    srv.describe = makeDescribeBody([parseJSON(`{"name": "D", "type": "MultiUSRP"}`)],
+        [parseJSON(`{"name": "TX", "type": "CyclicTX"}`), parseJSON(`{"name": "RX", "type": "CyclicRX"}`)], devs, ctrls);
+    // app.d と同じ順：本体を作ってから，デバイススレッドを起こす
+    tx.spawnDeviceThreads();
+    rx.spawnDeviceThreads();
+    scope(exit) { tx.killDeviceThreads(2.seconds); rx.killDeviceThreads(2.seconds); }
+    srv.start(8099);
+    scope(exit) srv.stopAndJoin();
+
+    auto p = srv.call(Cmd.DESCRIBE, "");
+    assert(p.status == 0);
+    auto j = parseJSON(cast(string) p.body_.idup);
+    assert(j["server"].str == serverVersion);
+    assert(j["devices"][0]["name"].str == "D" && j["devices"][0]["type"].str == "MultiUSRP" && j["devices"][0]["timeBase"].integer == 1);
+    auto t = j["controllers"][0], r = j["controllers"][1];
+    assert(t["name"].str == "TX" && t["type"].str == "CyclicTX" && t["direction"].str == "tx" && t["sampleType"].str == "ComplexFloat32");
+    assert(r["streamers"].array.length == 1);
+    assert(t["streamers"][0]["name"].str == "S2Tx" && t["streamers"][0]["channels"][0]["rate"].get!double == 2e6);
+    assert(t["streamers"][0]["channels"][0]["params"].array.length == 0);
+    assert(t["commands"][0]["code"].integer == 32 && t["commands"][0]["name"].str == "START" && t["commands"][0]["nowait"].type == JSONType.true_);
+    assert(r["direction"].str == "rx" && r["alignSize"].integer == 10);
+    assert(r["streamers"][0]["channels"][0]["rate"].type == JSONType.null_);       // レートを持たないストリーマー
+    assert(r["commands"].array.length == 5 && r["commands"][3]["name"].str == "RX_FETCH" && r["commands"][3]["nowait"].type == JSONType.false_);
+
+    p = srv.call(Cmd.DEV_TIME_GET, "D");
+    assert(p.status == 0 && p.body_ == bytesOf!uint(1, 1) ~ bytesOf!long(1234) ~ bytesOf!double(1e6));
+    assert(srv.call(Cmd.DEV_TIME_GET, "D", bytesOf!ulong(0)).status == 1);
+    // 読めない時刻は，刻みもレートも 0
+    p = srv.call(Cmd.DEV_TIME_GET, "N");
+    assert(p.status == 0 && p.body_ == bytesOf!uint(1, 0) ~ bytesOf!ulong(0, 0));
 }

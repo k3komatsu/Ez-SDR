@@ -1,6 +1,7 @@
 module controller;
 
 import core.thread;
+import core.atomic : atomicStore;
 import core.lifetime;
 
 import std.stdio;
@@ -18,7 +19,7 @@ import utils;
 import multithread;
 import types;
 import stopflag : stop_signal_called;
-import errlog : CommandMark, currentMark, setMark, retain, release;
+import errlog : CommandMark, currentMark, setMark, retain, release, reportsFailure, report, ErrType;
 
 
 /++
@@ -70,6 +71,143 @@ interface IController
     /// 応答の本体があれば，先頭に本体の長さ（u64）を付けて responseWriter に書く．呼び出し側は最初の書き込みの前に完了を待つ．
     /// 本体の形の誤りは Exception を投げる
     void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) responseWriter);
+
+    /// 始め直しの中の停止が失敗した START の後始末：全スレッドに停止を積む（今の印はその START のもの）
+    void abortStart();
+
+    /// DESCRIBE の 1 件分（名前と型は呼び出し側が足す）．起動時に 1 回だけ呼ぶ
+    JSONValue describe();
+}
+
+
+/// ストリーマの状態（v3.1 の設計 §1.5，§2.4）．unknown は停止が失敗した
+enum RunState : uint { stopped = 0, running = 1, unknown = 2 }
+
+
+/// START の応答のストリーマごとの欄．action：0 何もしない，1 始めた，2 始め直した，3 失敗した．
+/// timeUse：0 頼まれていない（か予約していない），1 pps，2 local，3 時刻を使わなかった
+struct StartEntry { uint wasRunning, action, timeUse, reserved; }
+
+/// STOP の応答のストリーマごとの欄．state は命令のあとの状態
+struct StopEntry { uint wasRunning, state; }
+
+
+/// 今の命令の応答の本体（u64 長さ，u64 n，欄[n]）を作り，欄を返す．欄はデバイススレッドが埋める（埋まる前の値は init）．
+/// 命令の外（unittest）や確保の失敗では null
+T[] newResponse(T)(size_t n, T init) @nogc
+{
+    import core.stdc.stdlib : malloc;
+    auto mark = currentMark();
+    if(mark is null) return null;
+    immutable len = 2 * ulong.sizeof + n * T.sizeof;
+    auto p = cast(ubyte*) malloc(len);
+    if(p is null) return null;
+    (cast(ulong*) p)[0] = len - ulong.sizeof;
+    (cast(ulong*) p)[1] = n;
+    auto entries = (cast(T*) (p + 2 * ulong.sizeof))[0 .. n];
+    entries[] = init;
+    mark.response = p;
+    mark.responseLen = len;
+    return entries;
+}
+
+
+/// ストリーマー一つを開始する（§1.5 の表）．state を更新し，応答の欄を返す．
+/// timeUse は呼び出し側が渡す「予約できたときの値」．canStart が偽（送信信号が無い）なら何もしないで断る
+StartEntry startStreamer(ref RunState state, bool timed, uint timeUse, bool canStart, const(char)[] source,
+                         scope void delegate() @nogc start, scope void delegate() @nogc stop) @nogc
+{
+    StartEntry r = StartEntry(state, 0, 0, 0);
+    if(state == RunState.running && !timed) return r;       // 何もしない
+    if(!canStart) {
+        report(ErrType.TX_SIGNAL_REJECTED, source, "no transmit signal has been set; not starting");
+        r.action = 3;
+        return r;
+    }
+    // 時刻つきは，動いているか分からなければ，先に止める
+    immutable restart = state != RunState.stopped && timed;
+    if(restart) {
+        if(reportsFailure(stop)) {
+            state = RunState.unknown;
+            if(auto m = currentMark()) atomicStore(m.restartFailed, 1u);
+            r.action = 3;
+            return r;
+        }
+        state = RunState.stopped;
+    }
+    if(reportsFailure(start)) {
+        state = reportsFailure(stop) ? RunState.unknown : RunState.stopped;
+        r.action = 3;
+        return r;
+    }
+    state = RunState.running;
+    r.action = restart ? 2 : 1;
+    r.timeUse = timeUse;
+    return r;
+}
+
+
+/// ストリーマー一つを停止する．分からない状態には，もう一度停止を送る
+StopEntry stopStreamer(ref RunState state, scope void delegate() @nogc stop) @nogc
+{
+    immutable was = state;
+    if(state != RunState.stopped)
+        state = reportsFailure(stop) ? RunState.unknown : RunState.stopped;
+    return StopEntry(was, state);
+}
+
+
+/// 時刻つきの開始で時刻がどう使われるか（StartEntry.timeUse の値）．atNs は Replay 送信の「時刻 0」の判定だけに使う
+uint timeUseOf(IStreamer s, ulong atNs) @nogc
+{
+    auto clock = cast(IClockDevice) cast() (cast(shared) s).device;
+    if(clock is null) return 3;
+    immutable base = (cast(shared) clock).timeBase;
+    if(base == TimeBase.none || (atNs == 0 && cast(IZeroTimeIgnored) s !is null)) return 3;
+    return base;
+}
+
+
+/// START の本体の時刻（時刻なしは 0）
+ulong startAtNs(scope const(ubyte)[] payload) @nogc
+{
+    return payload.length == 16 ? *cast(const(ulong)*) (payload.ptr + 8) : 0;
+}
+
+
+/// 命令の一覧（DESCRIBE）
+JSONValue commandList(Cmd[] cmds...)
+{
+    import std.conv : to;
+    JSONValue[] r;
+    foreach(c; cmds)
+        r ~= JSONValue(["code": JSONValue(cast(uint) c), "name": JSONValue(c.to!string),
+                        "nowait": JSONValue(noWaitApplies(c))]);
+    return JSONValue(r);
+}
+
+
+/// NOWAIT が効く命令
+bool noWaitApplies(uint cmd) @nogc nothrow pure
+{
+    return cmd == Cmd.START || cmd == Cmd.STOP || cmd == Cmd.TX_SET_SIGNAL || cmd == Cmd.RX_SET_ALIGN;
+}
+
+
+/// DESCRIBE のストリーマの一覧．params（setParam で使えるキー）は，SET_PARAM が入るまで空
+JSONValue describeStreamers(IStreamer[] streamers)
+{
+    JSONValue[] r;
+    foreach(s; streamers) {
+        auto rate = cast(IChannelRate) s;
+        JSONValue[] channels;
+        foreach(ch; 0 .. s.numChannel) {
+            immutable v = rate is null ? 0 : rate.channelRate(ch);
+            channels ~= JSONValue(["rate": v > 0 ? JSONValue(v) : JSONValue(null), "params": JSONValue(cast(JSONValue[]) [])]);
+        }
+        r ~= JSONValue(["name": JSONValue(s.name), "channels": JSONValue(channels)]);
+    }
+    return JSONValue(r);
 }
 
 
@@ -78,6 +216,8 @@ enum Cmd : uint
 {
     LOG_READ = 0x02,
     WAIT = 0x05,
+    DESCRIBE = 0x01,
+    DEV_TIME_GET = 0x10,
     DEV_SET_PARAM = 0x1E,   // 実装の途中だけの仮の命令（S4 で消す）
     DEV_GET_PARAM = 0x1F,
     START = 0x20,
@@ -496,6 +636,12 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
 
 
     void setStopFlag(shared(bool)* stop) { _stopFlag = stop; }
+
+
+    void abortStart() {}
+
+
+    JSONValue describe() { return JSONValue(["commands": JSONValue(cast(JSONValue[]) [])]); }
 
 
     bool anyDeviceThreadFinished()

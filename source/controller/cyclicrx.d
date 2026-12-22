@@ -5,14 +5,15 @@ import core.sync.event;
 import core.lifetime;
 import core.time : Duration, MonoTime, msecs, seconds;
 
-import std.algorithm : min, max;
+import std.algorithm : min, max, map;
+import std.array : array;
 import std.exception;
 import std.experimental.allocator;
 import std.format;
 import std.json;
 
 import controller;
-import errlog : currentMark;
+import errlog : currentMark, reportsFailure;
 import device;
 import multithread;
 import utils;
@@ -128,6 +129,9 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _firstInfo = alloc.makeArray!GridStart(this.streamers.length);
         _skipLeft = alloc.makeArray!size_t(this.streamers.length);
         _skipLeft[] = 0;
+        _state = alloc.makeArray!RunState(this.streamers.length);
+        _startTick = alloc.makeArray!long(this.streamers.length);
+        _startRate = alloc.makeArray!double(this.streamers.length);
     }
 
 
@@ -136,9 +140,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     {
         // onStart の前に kill された場合は，受信を始めていないので止めない
         // 一時停止中は onPause が止めている（kill で起きた場合に，もう一度止めない）
-        if(_isStreaming && _started && state != State.PAUSE) {
-            foreach(StreamerType d; this.streamers)
-                d.stopContinuousReceive(null);
+        if(_started && state != State.PAUSE) {
+            foreach(size_t i, StreamerType d; this.streamers)
+                if(_isStreaming || _state[i] != RunState.stopped)
+                    d.stopContinuousReceive(null);
         }
 
         alloc.disposeMultidimensionalArray(_receiveBuffers);
@@ -151,13 +156,19 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _skipLeft = null;
         _firstOk = null;
         _firstInfo = null;
+        alloc.dispose(_state);
+        _state = null;
+        alloc.dispose(_startTick);
+        _startTick = null;
+        alloc.dispose(_startRate);
+        _startRate = null;
     }
 
 
     override
     void onStart()
     {
-        this._startWithQuery(null);
+        if(atomicLoad(_isStreaming)) this._startAll(null);
     }
 
 
@@ -174,7 +185,64 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
-    private void _startWithQuery(scope const(ubyte)[] query) @nogc
+    // 起動時と再開の開始．失敗したストリーマは「動いている」にしない
+    private void _startAll(scope const(ubyte)[] query) @nogc
+    {
+        this._resetForStart();
+        bool all = true;
+        foreach(size_t i, StreamerType d; this.streamers) {
+            if(reportsFailure({ d.startContinuousReceive(query); }))
+                _state[i] = reportsFailure({ d.stopContinuousReceive(null); }) ? RunState.unknown : RunState.stopped;
+            else
+                _state[i] = RunState.running;
+            all &= _state[i] == RunState.running;
+        }
+        if(!all) this._stopRunning();
+        atomicStore(_isStreaming, all);
+    }
+
+
+    // このスレッドの一つでも開始に失敗したら，残りも止める（要求が録れず，読まないまま流れ続けるため）
+    private void _stopRunning() @nogc
+    {
+        foreach(size_t i, StreamerType d; this.streamers)
+            if(_state[i] == RunState.running) this._stopOne(i, d);
+    }
+
+
+    // 開始の命令．ストリーマごとに §1.5 の表に従う．一つでも開始するなら，録りかけの要求は頭から録り直す
+    private void _startCommand(scope const(ubyte)[] query, ulong atNs, StartEntry* entries) @nogc
+    {
+        immutable timed = query.length != 0;
+        bool needed = timed;
+        foreach(st; _state) needed |= st != RunState.running;
+        if(needed) {
+            this._resetForStart();
+            if(auto m = currentMark()) _startSeq = m.cmdSeq;
+        }
+        bool all = true;
+        foreach(size_t i, StreamerType d; this.streamers) {
+            auto r = startStreamer(_state[i], timed, timed ? timeUseOf(d, atNs) : 0, true, this.sourceName,
+                { d.startContinuousReceive(query); }, { d.stopContinuousReceive(null); });
+            if(entries !is null) entries[_firstSlot + i] = r;
+            all &= _state[i] == RunState.running;
+        }
+        if(!all) {
+            this._stopRunning();
+            if(entries !is null)
+                foreach(i; 0 .. _state.length) entries[_firstSlot + i].action = 3, entries[_firstSlot + i].timeUse = 0;
+        }
+        atomicStore(_isStreaming, all);     // 一つでも動いていなければ，要求は録れないので，止まっていると数える
+    }
+
+
+    private StopEntry _stopOne(size_t i, StreamerType d) @nogc
+    {
+        return stopStreamer(_state[i], { d.stopContinuousReceive(null); });
+    }
+
+
+    private void _resetForStart() @nogc
     {
         _started = true;
         _blockPos = 0;
@@ -186,11 +254,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _lateRecorded = false;
         _firstOk[] = false;
         _skipLeft[] = 0;
-        if(_isStreaming) {
-            foreach(StreamerType d; this.streamers) {
-                d.startContinuousReceive(query);
-            }
-        }
+        _startTick[] = 0;
+        _startRate[] = 0;
+        // 録りかけは頭から録り直す（§1.5 の 4）．録り終えて完了キューの空きを待つものは録り直さない
+        if(_requestNow.hasRequest && _requestNow.remain > 0) _requestNow.remain = _requestNow.buffer[0].length;
     }
 
 
@@ -199,10 +266,18 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     {
         // dbg.writefln("isStreaming=%s, alignSize=%s, _receiveBuffers.ptr=%s, _request.hasRequest=%s", _isStreaming, _alignSize, _receiveBuffers.ptr, _request.hasRequest);
 
+        atomicOp!"+="(_ticks, 1);       // 止まっているときの取得が，失敗にする要求が残っていないかを確かめるのに使う
+
         // TCP スレッドが捨てた要求は，中身を入れずに完了キューへ移す（#16）
         if(_completed < atomicLoad(_failUpTo)) {
             this._failCurrent();
             return;
+        }
+
+        // 録り終えて完了キューの空きを待つ要求は，受信の状態や枠の切れ目によらず先に積む
+        // （止まっている受信で未完了と数えられ，次の開始の要求が一枠遅れるため）．長さ 0 の要求は下の経路で積む
+        if(_requestNow.hasRequest && _requestNow.remain == 0 && _requestNow.buffer[0].length != 0 && this._pushDone()) {
+            if(_failPending > 0) --_failPending;
         }
 
         if(_capture !is null) {
@@ -279,9 +354,17 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                         break;      // 残りのストリーマーは読まず，すぐ予約し直す
                     }
 
-                    // 予約し直した後の最初のサンプル．全ストリーマーで揃うまで保っておく
-                    if(dones[0] > 0 && _lateRestarts > 0 && !_lateRecorded && _grid[si] !is null && !_firstOk[si])
+                    // 時刻つきの開始（予約し直しを含む）の後の最初のサンプル．予約した刻みは結果の startTick にする．
+                    // 予約し直した後は，全ストリーマーで揃うまで情報を保っておく
+                    if(dones[0] > 0 && !_lateRecorded && _grid[si] !is null && !_firstOk[si]) {
                         _firstOk[si] = _grid[si].takeFirstSample(_firstInfo[si]);
+                        double rate;
+                        long step;
+                        if(_firstOk[si] && _grid[si].gridPeriod(_alignSize, rate, step)) {
+                            _startTick[si] = _firstInfo[si].reservedTick;
+                            _startRate[si] = rate;
+                        }
+                    }
                 }
 
                 // 次のスレッドへ
@@ -333,21 +416,29 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                     _requestNow.buffer[i][$ - _requestNow.remain .. $ - _requestNow.remain + num] = e[0 .. num];
                 
                 _requestNow.remain -= num;
+                if(num != 0 && _requestNow.remain == 0) this._stamp(_requestNow.stamps);     // 後の開始で書き換わらないよう，録り終えた時に書く
 
                 // リクエストが完了したら，完了キューに追加
-                if(_requestNow.remain == 0) {
-                    ReceiveRequest doneReq;
-                    doneReq.buffer = cast(shared) _requestNow.buffer;
-                    doneReq.group = _requestNow.group;
-                    if(_requestDoneQueue.push(doneReq)) {
-                        ++_completed;
-                        _requestNow.hasRequest = false;
-                        _requestNow.buffer = null;
-                        _requestNow.group = null;
-                    }
-                }
+                if(_requestNow.remain == 0) this._pushDone();
             }
         }
+    }
+
+
+    // 録り終えた現在の要求を完了キューへ移す．空きが無ければ false
+    private bool _pushDone() @nogc
+    {
+        ReceiveRequest doneReq;
+        doneReq.buffer = cast(shared) _requestNow.buffer;
+        doneReq.group = _requestNow.group;
+        doneReq.stamps = cast(shared) _requestNow.stamps;
+        if(!_requestDoneQueue.push(doneReq)) return false;
+        ++_completed;
+        _requestNow.hasRequest = false;
+        _requestNow.buffer = null;
+        _requestNow.group = null;
+        _requestNow.stamps = null;
+        return true;
     }
 
 
@@ -357,6 +448,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _firstOk[] = false;
         _skipLeft[] = 0;
         _lateRecorded = false;
+        _startTick[] = 0;       // 予約し直した開始の値は，最初のサンプルで入れ直す
+        _startRate[] = 0;
 
         if(_lateRestarts >= maxLateRestarts) {
             this._giveUp("gave up after 5 restarts", this._stopAll());
@@ -421,7 +514,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _stopUnknown = false;
         foreach(StreamerType s; this.streamers) {
             if(_grid[si] !is null) ok &= _grid[si].stopForRegrid();
-            else { s.stopContinuousReceive(null); _stopUnknown = true; }   // HackRF など：stop は結果を返さない
+            else { ok &= !reportsFailure({ s.stopContinuousReceive(null); }); _stopUnknown = true; }   // HackRF など：stop は記録でしか失敗が分からない
             ++si;
         }
         return ok;
@@ -510,6 +603,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     private void _giveUp(const(char)[] reason, bool stopped) @nogc
     {
         _lateGaveUp = true;
+        _state[] = stopped ? RunState.stopped : RunState.unknown;    // 開始の判定では止まっている扱い（停止が失敗したら分からない）
         _failPending = (_requestNow.hasRequest ? 1 : 0) + _requestWaitQueue.lengthAcquire;
         reportf(ErrType.RX_LATE_COMMAND, this.sourceName, "late command: %.*s; %s. Stop and start the receive loop again",
             cast(int) reason.length, reason.ptr,
@@ -527,8 +621,16 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             _requestNow.remain = req.buffer[0].length;
             _requestNow.alignSize = req.alignSize;
             _requestNow.group = req.group;
+            _requestNow.stamps = cast(Stamp[]) req.stamps;
             _requestNow.hasRequest = true;
         }
+    }
+
+
+    // 要求を録った開始（Part の startSeq・startTick）を書く
+    private void _stamp(Stamp[] stamps) @nogc
+    {
+        foreach(i, ref e; stamps) e = Stamp(_startSeq, _startTick[i], _startRate[i]);
     }
 
 
@@ -557,11 +659,14 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         req.alignSize = _requestNow.alignSize;
         req.buffer = cast(shared) _requestNow.buffer;
         req.group = _requestNow.group;
+        this._stamp(_requestNow.stamps);
+        req.stamps = cast(shared) _requestNow.stamps;
         req.failed = true;
         if(req.group !is null) atomicStore(req.group.failed, true);
         _requestNow.hasRequest = false;
         _requestNow.buffer = null;
         _requestNow.group = null;
+        _requestNow.stamps = null;
         if(_failPending > 0) --_failPending;
 
         immutable pushed = _requestDoneQueue.push(req);   // 空きは上で確かめた
@@ -584,6 +689,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         }
 
         _alignSize = req.alignSize;
+        this._stamp(cast(Stamp[]) req.stamps);
         atomicStore(_capturing, true);
         req.failed = !_capture.alignedCapture(cast(C[][]) req.buffer, _alignSize);
         atomicOp!"+="(_progress, 1);
@@ -599,9 +705,9 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     override
     void onPause()
     {
-        if(_isStreaming) {
-            foreach(StreamerType s; this.streamers)
-                s.stopContinuousReceive(null);
+        foreach(size_t i, StreamerType s; this.streamers) {
+            if(_isStreaming) s.stopContinuousReceive(null);
+            else if(_state[i] == RunState.unknown) this._stopOne(i, s);
         }
     }
 
@@ -609,7 +715,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     override
     void onResume()
     {
-        this._startWithQuery(null);
+        if(atomicLoad(_isStreaming)) this._startAll(null);
     }
 
 
@@ -617,6 +723,12 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     bool _started;                  // onStart を通った（onFinish が受信を止めるかの判定）
     shared bool _isStreaming;       // TCP スレッドも読む（受信が動いていないかの判定）
     ulong _completed;               // 完了キューへ積んだ数（このスレッドだけが書く）
+    shared ulong _ticks;            // onRunTick の回数（このスレッドだけが書く）
+    RunState[] _state;              // ストリーマごと．_isStreaming は全部が running のときだけ真（諦めた後は _lateGaveUp が別に持つ）
+    size_t _firstSlot;              // このスレッドの最初のストリーマの，コントローラの中の番号
+    ulong _startSeq;                // 今の受信を始めた START の cmdSeq．起動時の開始は 0
+    long[] _startTick;              // ストリーマごと：時刻つきの開始で予約した刻み．時刻なしは 0（時刻の欄は S5）
+    double[] _startRate;            // 上の刻みのレート
     shared ulong _failUpTo;         // TCP スレッドが書く．この番号までの要求は捨てられた
     shared ulong _progress;         // サンプルが届いた回数と，録音が戻った回数．TCP スレッドが「進んでいるか」を見る
     shared bool _capturing;         // 装置が録音している間
@@ -660,6 +772,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         shared(C[][]) buffer;
         bool failed;
         shared(ReqGroup)* group;
+        shared(Stamp)[] stamps;     // ストリーマごと
         // size_t remain;
         // bool hasRequest = false;
     }
@@ -673,7 +786,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         size_t remain = 0;
         bool hasRequest = false;
         shared(ReqGroup)* group;
+        Stamp[] stamps;
     }
+
+    static struct Stamp { ulong startSeq; long startTick; double tickRate; }
     ReceiveRequestNowProcessing _requestNow;
 }
 
@@ -700,6 +816,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             _totalChannels += e.numChannel;
             enforce(isSameStreamerElementType!C(e.elementType), "controller '%s': streamer '%s' (#%s) has element type %s, but this controller handles %s. Set \"type\": \"%s:%s\" on the controller.".format(name, e.name, i, e.elementType, elementTypeName!C, "CyclicRX", e.elementType));
             _streamers_tmp ~= enforce(cast(IContinuousReceiver!C) e, "The streamer#%s is not a IContinuousReceiver.".format(i));
+            _list ~= e;
 
             if(auto cap = cast(IAlignedCaptureReceiver!C) e) {
                 enforce(rxs.length == 1, "The streamer#%s records on the device, so it must be the only streamer of the controller.".format(i));
@@ -739,9 +856,10 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             this.registerThread(thread);
             thread.start();
         } else {
-            foreach(d; _streamers_tmp) {
+            foreach(i, d; _streamers_tmp) {
                 auto thread = new CyclicRXControllerThread!C(this._alignSize, this._initStreaming);
                 thread.registerStreamer(d);
+                thread._firstSlot = i;
                 thread._grid ~= cast(IGridRestartReceiver!C) d;
                 thread._capture = cast(IAlignedCaptureReceiver!C) d;
 
@@ -751,6 +869,8 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         }
 
         _streamers_tmp = null;
+        _idleSeen = new ulong[this.threadList.length];
+        _idleReady = new size_t[this.threadList.length];
         _owed = new size_t[this.threadList.length];
         _stallProgress = new ulong[this.threadList.length];
         _stallSince = new MonoTime[this.threadList.length];
@@ -784,31 +904,31 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         switch(cmd) {
         case Cmd.START:        // ループ受信の開始
             auto query = parseStartArgs(payload);
+            ulong atNs = startAtNs(payload);     // 作業の列へ移すので，immutable にしない
             if(!this.roomForCommand()) break;
+            auto entries = newResponse(_list.length, StartEntry(RunState.unknown, 3));
             foreach(size_t i, ThreadType t; this.threadList) {
-                if(!t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query){
-                    if(!atomicLoad(thread._isStreaming)) {
-                        atomicStore(thread._isStreaming, true);
-                        thread._startWithQuery(query.array);
-                    }
-                }, query.dup)) this.reportQueueFull();
+                if(!t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!ubyte query, ulong atNs, shared(StartEntry)* entries){
+                    thread._startCommand(query.array, atNs, cast(StartEntry*) entries);
+                }, query.dup, atNs, cast(shared(StartEntry)*) entries.ptr)) this.reportQueueFull();
             }
             break;
 
         case Cmd.STOP:        // ループ受信の終了
             enforce(payload.length == 0, "STOP takes no payload");
             if(!this.roomForCommand()) break;
+            auto stopped = newResponse(_list.length, StopEntry(RunState.unknown, RunState.unknown));
             foreach(size_t i, ThreadType t; this.threadList) {
-                if(!t.invoke(function(CyclicRXControllerThread!C thread){
-                    if(atomicLoad(thread._isStreaming)) {
-                        atomicStore(thread._isStreaming, false);
-                        foreach(thread.StreamerType s; thread.streamers)
-                            s.stopContinuousReceive(null);
+                if(!t.invoke(function(CyclicRXControllerThread!C thread, shared(StopEntry)* entries){
+                    atomicStore(thread._isStreaming, false);
+                    foreach(size_t si, thread.StreamerType s; thread.streamers) {
+                        auto r = thread._stopOne(si, s);
+                        if(entries !is null) (cast(StopEntry*) entries)[thread._firstSlot + si] = r;
                     }
                     // 諦めた後に受け付けた要求も，STOP の後の tick で失敗として返す（この時点で待っている分まで）
                     if(thread._lateGaveUp)
                         thread._failPending = (thread._requestNow.hasRequest ? 1 : 0) + thread._requestWaitQueue.lengthAcquire;
-                })) this.reportQueueFull();
+                }, cast(shared(StopEntry)*) stopped.ptr)) this.reportQueueFull();
             }
             break;
 
@@ -858,6 +978,35 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
     }
 
 
+    override
+    void abortStart()
+    {
+        foreach(ThreadType t; this.threadList)
+            if(!t.invoke(function(CyclicRXControllerThread!C thread){
+                auto m = currentMark();
+                atomicStore(thread._isStreaming, false);
+                foreach(size_t si, thread.StreamerType s; thread.streamers) {
+                    thread._stopOne(si, s);
+                    if(m !is null && m.response !is null)
+                        with((cast(StartEntry*) (m.response + 2 * ulong.sizeof))[thread._firstSlot + si]) { action = 3; timeUse = 0; }
+                }
+            })) this.reportQueueFull();
+    }
+
+
+    override
+    JSONValue describe()
+    {
+        return JSONValue([
+            "direction": JSONValue("rx"),
+            "sampleType": JSONValue(elementTypeName!C),
+            "alignSize": JSONValue(_alignSize),
+            "streamers": describeStreamers(_list),
+            "commands": commandList(Cmd.START, Cmd.STOP, Cmd.RX_REQUEST, Cmd.RX_FETCH, Cmd.RX_SET_ALIGN),
+        ]);
+    }
+
+
     ThreadType.ReceiveRequest makeReceiveRequest(size_t numStream, size_t numRecvSamples)
     {
         // 受信要求を作成する
@@ -875,6 +1024,10 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             auto g = cast(ThreadType.ReqGroup*) req.group;
             if(--g.refs == 0) alloc.dispose(g);
             req.group = null;
+        }
+        if(req.stamps !is null) {
+            alloc.dispose(cast(ThreadType.Stamp[]) req.stamps);
+            req.stamps = null;
         }
         if(req.buffer !is null) {
             rxPendingBytes_ -= bytesOf(req.buffer);
@@ -955,6 +1108,8 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         bool allocated = true;
         foreach(size_t i, ThreadType t; this.threadList) {
             reqs[i] = this.makeReceiveRequest(t._numTotalStream, numRecvSamples);
+            reqs[i].stamps = cast(shared) alloc.makeArray!(ThreadType.Stamp)(t.streamers.length);
+            if(reqs[i].stamps.length != t.streamers.length) allocated = false;
             auto b = cast(C[][]) reqs[i].buffer;
             if(b.length != t._numTotalStream) allocated = false;
             foreach(e; b) if(e.length != numRecvSamples) allocated = false;
@@ -973,6 +1128,8 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             return false;
         }
         (cast(ThreadType.ReqGroup*) group).refs = this.threadList.length;
+        auto mark = currentMark();
+        _requestSeqs[_accepted % $] = mark is null ? 0 : mark.cmdSeq;
         foreach(ref r; reqs) r.group = group;
 
         foreach(size_t i, ThreadType t; this.threadList)
@@ -1042,9 +1199,12 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             return num;
         }
 
-        // 永久に待たないよう，二つの場合は待つのをやめる（#16）
+        // 永久に待たないよう，次の場合は待つのをやめる（#16，v3.1 の設計 §1.6）
         size_t numResult;
-        bool notRunning, stalled, shuttingDown, threadDead;
+        bool stalled, shuttingDown, threadDead;
+        _idleSeen[] = ulong.max;
+        _idleReady[] = 0;
+        immutable began = MonoTime.currTime;
         while(1) {
             numResult = countReady();
 
@@ -1066,13 +1226,36 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                 break;
             }
 
-            // 結果の足りないスレッドが，受信が動いておらず，開始のタスクも残っていない：待っても来ない．
+            // 実行されていない作業が残る間は，止まっているとも進まないとも数えない．
             // タスクの数を先に比べ，あとで受信中かを読む（数が等しければ，それを書き換えるタスクは残っていない）
-            // 進みの数が 1 回も変わらないまま上限を超えた：装置が応答しない，late command，一時停止，スレッドの終了など
             immutable now = MonoTime.currTime;
+            bool pendingTasks, stopped;
+            foreach(size_t i, ThreadType t; this.threadList)
+                if(t.tasksDone != t.tasksPushed) pendingTasks = true;
+            if(pendingTasks) {
+                _stallSince[] = now;
+                _idleSeen[] = ulong.max;
+                if(now - began >= rxStallLimit) {
+                    reportf(ErrType.COMMAND_REJECTED, name, "RX_FETCH: a command of this controller has not finished; no result consumed");
+                    if(auto m = currentMark()) atomicStore(m.timedOut, true);
+                    writeNoResult();
+                    return;
+                }
+                Thread.yield();
+                continue;
+            }
             foreach(size_t i, ThreadType t; this.threadList) {
                 if(_owed[i] == 0 && t._requestDoneQueue.length >= minResult) continue;
-                if(t.tasksDone == t.tasksPushed && !atomicLoad(t._isStreaming)) notRunning = true;
+                if(!atomicLoad(t._isStreaming)) {
+                    // 止まったあとの tick が 1 回まるごと済むまで待つ（諦めた要求は，その tick が失敗にして完了の列へ移す）
+                    immutable ticks = atomicLoad(t._ticks);
+                    immutable ready = t._requestDoneQueue.length;
+                    if(_idleSeen[i] == ulong.max || ready != _idleReady[i]) { _idleSeen[i] = ticks; _idleReady[i] = ready; }
+                    else if(ticks >= _idleSeen[i] + 2) stopped = true;
+                    continue;
+                }
+                _idleSeen[i] = ulong.max;
+                // 進みの数が 1 回も変わらないまま上限を超えた：装置が応答しない，late command，一時停止，スレッドの終了など
                 immutable p = atomicLoad(t._progress);
                 if(p != _stallProgress[i] || atomicLoad(t._capturing)) {    // 録音中は進んでいると数える
                     _stallProgress[i] = p;
@@ -1081,13 +1264,22 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                     stalled = true;
                 }
             }
-            if(notRunning || stalled) {
-                // 判定のあいだに結果が積まれていたら（停止の直前に完成したものなど），諦めず普通に返す
+            if(stopped) {
+                // 判定のあいだに結果が積まれていたら（停止の直前に完成したものなど），普通に返す
+                numResult = countReady();
+                if(numResult >= minResult) break;
+                // 何も消費しない（要求も結果も残る）
+                reportf(ErrType.COMMAND_REJECTED, name, "RX_FETCH: the receiver is stopped (%llu request(s) waiting, %llu result(s) ready); start it and fetch again",
+                        cast(ulong) (outstanding - numResult), cast(ulong) numResult);
+                writeNoResult();
+                return;
+            }
+            if(stalled) {
                 numResult = countReady();
                 break;
             }
 
-            Thread.yield(); // まだ結果が得られない場合は、スレッドを一時停止して待機する
+            Thread.yield(); // まだ結果が得られない場合は，スレッドを一時停止して待機する
         }
 
         immutable ulong missing = numResult < minResult ? minResult - numResult : 0;
@@ -1114,6 +1306,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                 ++popped;
             }
         }
+        immutable firstIndex = _consumed;     // この応答の最初の結果の，要求の通し番号
         if(nthreads != 0) _consumed += numResult + missing;   // スレッドが無いときは結果を作れないので，消費に数えない
 
         if(missing != 0) {
@@ -1127,8 +1320,6 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             }
             else if(threadDead)
                 reportf(ErrType.COMMAND_REJECTED, name, "A device thread of this controller has finished; %llu request(s) abandoned and returned with zero length", missing);
-            else if(notRunning)
-                reportf(ErrType.COMMAND_REJECTED, name, "Receive loop is not running; %llu request(s) abandoned and returned with zero length", missing);
             else
                 reportf(ErrType.RX_ERROR, name, "No samples for %llu s while waiting for a receive result; %llu request(s) abandoned and returned with zero length",
                         cast(ulong) rxStallLimit.total!"seconds", missing);
@@ -1146,6 +1337,15 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
 
         // 結果の間で group の印が変わると本体の長さがずれるので，先に一度だけ決める
         foreach(i; 0 .. numResult) failed[i] = isFailed(reqs[i * nthreads .. (i + 1) * nthreads]);
+
+        // 失敗の結果を含む応答は ERROR にする（§1.6）．状態は最初の書き込みの前に決まるので，ここで記録する．
+        // 捨てた要求（missing）があれば，上で記録している
+        if(missing == 0) {
+            ulong nFailed;
+            foreach(f; failed) nFailed += f;
+            if(nFailed != 0)
+                reportf(ErrType.RX_ERROR, name, "RX_FETCH: the response contains %llu failed result(s)", nFailed);
+        }
 
         ulong nStreamers, nChannels;
         foreach(ThreadType t; this.threadList) {
@@ -1165,16 +1365,23 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         writer(cast(ubyte[]) head[]);
 
         // one が null の結果は，諦めて取り出せなかったもの
-        void writeOne(ThreadType.ReceiveRequest[] one, bool fail)
+        void writeOne(ThreadType.ReceiveRequest[] one, bool fail, ulong index)
         {
-            ulong[3] result = [fail ? 1 : 0, 0, nStreamers];   // status，requestCmdSeq（S2），nStreamers
+            ulong[3] result = [fail ? 1 : 0, _requestSeqs[index % $], nStreamers];   // status，requestCmdSeq，nStreamers
             writer(cast(ubyte[]) result[]);
 
             foreach(size_t j, ThreadType t; this.threadList) {
                 size_t ch;
                 foreach(si; 0 .. t.streamers.length) {
                     immutable numChannel = t.streamers[si].numChannel;
-                    ulong[9] part = 0;      // flags から nGaps までは S5 まで 0
+                    // flags（HAS_TIME など）と firstTick 以降の時刻・抜けの欄は S5 まで 0
+                    ulong[9] part = 0;
+                    if(one !is null) {
+                        auto stamp = (cast(ThreadType.Stamp[]) one[j].stamps)[si];
+                        part[1] = *cast(ulong*) &stamp.tickRate;
+                        part[2] = stamp.startSeq;
+                        part[3] = stamp.startTick;
+                    }
                     part[8] = numChannel;
                     writer(cast(ubyte[]) part[]);
                     foreach(_; 0 .. numChannel) {
@@ -1188,9 +1395,9 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         }
 
         foreach(i; 0 .. numResult)
-            writeOne(reqs[i * nthreads .. (i + 1) * nthreads], failed[i]);
-        foreach(_; 0 .. missing)
-            writeOne(null, true);
+            writeOne(reqs[i * nthreads .. (i + 1) * nthreads], failed[i], firstIndex + i);
+        foreach(i; 0 .. missing)
+            writeOne(null, true, firstIndex + numResult + i);
     }
 
 
@@ -1209,6 +1416,10 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
     size_t[] _owed;                 // スレッドごとの，完了キューからこれから取り除く捨てた要求の数
     ulong[] _stallProgress;         // 取得の待ちの間の，スレッドごとの最後に見た進みの数と，その時刻
     MonoTime[] _stallSince;
+    ulong[] _idleSeen;              // 取得の待ちの間に，止まっていると見たときの _ticks
+    size_t[] _idleReady;            // そのときの完了の列の長さ
+    ulong[4 * maxResultQueueLength] _requestSeqs;   // 要求の通し番号 → RX_REQUEST の cmdSeq（捨てた要求の結果にも入れる）
+    IStreamer[] _list;              // 設定の順のストリーマー
 
 
     // alignSize の上限の検査．limit には効いた上限（サンプル数）を返す．通常の受信では枠のバッファーも rxMemoryLimit 以下にする
@@ -1270,7 +1481,7 @@ version(unittest) private void rxMsg(Ctrl)(Ctrl ctrl, scope const(ubyte)[] msg, 
                 ulong nch;
                 ubyte[] chs;
                 foreach(__; 0 .. r.read!ulong) {
-                    foreach(___; 0 .. 8) assert(r.read!ulong == 0);
+                    foreach(w; 0 .. 8) { immutable v = r.read!ulong; assert(w >= 1 && w <= 3 || v == 0); }    // 1〜3 は tickRate，startSeq，startTick
                     foreach(____; 0 .. r.read!ulong) {
                         immutable len = r.read!ulong;
                         chs ~= u64(len) ~ cast(ubyte[]) r.readArray!(Complex!float)(cast(size_t) len);
@@ -2172,7 +2383,7 @@ unittest
         assert(rxPendingBytes_ == base);
     }
 
-    // U2 / 出口 2：受信が止まっている．すぐ長さ 0．要求は捨てられ，あとで開始しても結果はずれない
+    // U2 / 出口 2：受信が止まっている．要求は捨てずに ERROR で結果 0 件を返し，開始のあとの取得で最初の枠から録れる
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U2", devs, false);
@@ -2180,18 +2391,16 @@ unittest
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
         immutable t0 = MonoTime.currTime;
-        auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
+        assert(rxSend(ctrl, fetchCmd, [1, 1]) == zero8);
+        assert(rxSend(ctrl, fetchCmd, [1, 1]) == zero8);    // 何も消費していない
         assert(MonoTime.currTime - t0 < limit);
-        assert(r.length == 1);
-        rxCheckZero(r[0]);
-        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "T16U2", "Receive loop is not running; 1 request(s) abandoned and returned with zero length") == 1);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "T16U2", "RX_FETCH: the receiver is stopped (1 request(s) waiting, 0 result(s) ready); start it and fetch again") == 2);
         assert(errlog.testCount(ErrType.RX_ERROR, "T16U2") == 0);
-        assert(rxSend(ctrl, fetchCmd, [1, 1]) == zero8);    // 捨てた要求は数えない：もう待っている要求は無い
         rxSend(ctrl, start);
-        assert(rxSend(ctrl, req, [40]) == [cast(ubyte)'S']);
-        r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
+        auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
         assert(r.length == 1);
-        rxCheckContent(r[0], 40);
+        rxCheckContent(r[0], 30);
+        foreach(e; r[0]) assert(e[0] == RC(0, 0));      // 開始の後の最初の枠から
         assert(rxPendingBytes_ == base);
     }
 
@@ -2338,16 +2547,16 @@ unittest
         rxSettle(ctrl);
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
         immutable t1 = MonoTime.currTime;
-        r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 1);
+        assert(rxSend(ctrl, fetchCmd, [1, 1]) == zero8);
         assert(MonoTime.currTime - t1 < limit);
-        assert(r.length == 1 && r[0][0].length == 0);
-        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "T16U9", "Receive loop is not running") == 1);
-        rxWaitFor(() => ctrl.threadList[0]._requestDoneQueue.length >= 1);     // 捨てた要求は，デバイススレッドが移し，次の命令で手放される
-        assert(rxSend(ctrl, fetchCmd, [0, 0]) == zero8);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "T16U9", "RX_FETCH: the receiver is stopped") == 1);
+        rxSend(ctrl, start);
+        r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 1);
+        assert(r.length == 1 && r[0][0].length == 30);
         assert(rxPendingBytes_ == base);
     }
 
-    // U10：一時停止の中は開始のタスクが残っているので，出口 2 でなく出口 3．再開すれば通り，合計は戻る
+    // U10：一時停止の中は開始のタスクが残っている．要求を捨てずに，期限のあと TIMEOUT．再開すれば同じ要求が録れる
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
         auto ctrl = make("T16U10", devs);
@@ -2356,18 +2565,19 @@ unittest
         rxWaitFor(() => ctrl.threadList.all!(t => t.state == IControllerThread.State.PAUSE));
         errlog.resetForTest();
         assert(rxSend(ctrl, req, [30]) == [cast(ubyte)'S']);
+        auto mark = errlog.newCommandMark(9);
+        scope(exit) errlog.release(mark);
         immutable t0 = MonoTime.currTime;
-        auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
+        errlog.setMark(mark);
+        assert(rxSend(ctrl, fetchCmd, [1, 1]) == zero8);
+        errlog.setMark(null);
         assert(MonoTime.currTime - t0 >= limit);
-        assert(r.length == 1);
-        rxCheckZero(r[0]);
-        assert(errlog.testCount(ErrType.RX_ERROR, "T16U10", "No samples for ") == 1);
-        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "T16U10") == 0);
+        assert(atomicLoad(mark.timedOut));
+        assert(errlog.testCount(ErrType.RX_ERROR, "T16U10") == 0);
         ctrl.resumeDeviceThreads();
-        assert(rxSend(ctrl, req, [25]) == [cast(ubyte)'S']);
-        r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
+        auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
         assert(r.length == 1);
-        rxCheckContent(r[0], 25);
+        rxCheckContent(r[0], 30);
         assert(rxPendingBytes_ == base);
     }
 }
@@ -2444,17 +2654,17 @@ unittest
     // 諦める取得の応答の書き出しが先に失敗しても，捨てた要求は戻らない
     {
         auto devs = [new FlowReceiver(2), new FlowReceiver(1)];
-        auto ctrl = make("T16Throw", devs, false);
+        auto ctrl = make("T16Throw", devs, true);
         scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+        foreach(d; devs) atomicStore(d.flow, false);
         assert(rxSend(ctrl, req, [30]) == S);
         bool thrown;
         try {
-            ubyte[8] sub = 0;
             ulong[2] mm = [1, 1];
             ctrl.processMessage(Cmd.RX_FETCH, cast(ubyte[]) mm[], (scope const(ubyte)[] buf){ throw new Exception("send failed"); });
         } catch(Exception e) { thrown = true; }
         assert(thrown);
-        rxSend(ctrl, start);
+        foreach(d; devs) atomicStore(d.flow, true);
         assert(rxSend(ctrl, req, [40]) == S);
         auto r = rxParse(rxSend(ctrl, fetchCmd, [1, 1]), 3);
         assert(r.length == 1);
@@ -2508,7 +2718,8 @@ unittest
     {
         auto devsA = [new FlowReceiver(1)];
         auto devsB = [new FlowReceiver(1)];
-        auto a = make("T16A", devsA, false);
+        atomicStore(devsA[0].flow, false);      // 流れない受信：期限のあとに捨てる
+        auto a = make("T16A", devsA, true);
         scope(exit) { a.killDeviceThreads(); waitFor({ return a.allDeviceThreadsFinished(); }, "the device threads to finish"); }
         auto b = make("T16B", devsB, true);
         scope(exit) { b.killDeviceThreads(); waitFor({ return b.allDeviceThreadsFinished(); }, "the device threads to finish"); }
@@ -2955,6 +3166,17 @@ unittest
     assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl5c",
         "late command: could not stop the receiver cleanly to re-arm it (an exception, or the old data was not drained within 1 second or 10000 reads; see the server log); the stop failed, so reception may still be running. Stop and start the receive loop again") == 1);
     assert(dev.count(4) == 0);
+
+    // 停止が失敗した諦めは「分からない」：STOP は装置にもう一度停止を送り，成功すれば止まっている
+    immutable stops = dev.count(2);
+    auto mark = errlog.newCommandMark(100);
+    scope(exit) errlog.release(mark);
+    errlog.setMark(mark);
+    ctrl.processMessage(Cmd.STOP, null, (scope const(ubyte)[] b){});
+    errlog.setMark(null);
+    waitFor({ return ctrl.threadList[0].tasksDone == ctrl.threadList[0].tasksPushed; }, "the STOP task");
+    assert(cast(const(uint)[]) mark.response[16 .. mark.responseLen] == [2, 0]);    // wasRunning，state
+    assert(dev.count(2) == stops + 1);
 }
 
 

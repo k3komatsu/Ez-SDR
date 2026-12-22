@@ -64,6 +64,9 @@ struct CommandMark
     shared uint created;        /// 記録簿に新しく作った件数（消えていないかの判定）
     shared bool timedOut;       /// 待ちを打ち切った
     uint pushed;                /// デバイススレッドに積んだ作業の数（TCP スレッドだけが触る）
+    ubyte* response;            /// 応答の本体（先頭は u64 の長さ）．デバイススレッドが欄を埋める．無ければ null
+    size_t responseLen;
+    shared uint restartFailed;  /// 始め直しの中の停止が失敗した（締める段でコントローラの全スレッドを止める）
 }
 
 private CommandMark* mark_;     // スレッドごと．static this() は使わない（D に登録していないスレッドもある）
@@ -78,7 +81,13 @@ CommandMark* newCommandMark(ulong cmdSeq) @nogc nothrow
 }
 
 void retain(CommandMark* m) @nogc nothrow { if(m !is null) atomicOp!"+="(m.refs, 1); }
-void release(CommandMark* m) @nogc nothrow { if(m !is null && atomicOp!"-="(m.refs, 1) == 0) free(m); }
+void release(CommandMark* m) @nogc nothrow
+{
+    if(m !is null && atomicOp!"-="(m.refs, 1) == 0) {
+        free(m.response);
+        free(m);
+    }
+}
 
 CommandMark* currentMark() @nogc nothrow { return mark_; }
 
@@ -92,6 +101,21 @@ CommandMark* setMark(CommandMark* m) @nogc nothrow
 
 /// C++ の，送信の通知を読む所で印を外すため（errlog.hpp の UnmarkedReports）
 extern(C) void* ezsdrSetReportMark(void* m) @nogc nothrow { return setMark(cast(CommandMark*) m); }
+
+private uint marked_;   // このスレッドが出した，印の付く種類の記録の数
+
+/// fn の中で，このスレッドが印の付く種類の記録を出したら true．装置の開始・停止・設定が失敗したかの判定に使う．
+/// 命令の外（起動時の開始，遅刻の諦め）では，その場限りの印を付けて数える（UnmarkedReports の中の記録は数えない）
+bool reportsFailure(scope void delegate() @nogc fn) @nogc
+{
+    CommandMark local;      // cmdSeq 0：記録は命令の無いものと同じになる
+    auto cur = currentMark();
+    if(cur is null) setMark(&local);
+    scope(exit) if(cur is null) setMark(null);
+    immutable before = marked_;
+    fn();
+    return marked_ != before;
+}
 
 /// 命令の応答に載せない種類は，どのスレッドで出ても印を付けない
 bool isAsyncType(uint type) @nogc nothrow pure
@@ -156,7 +180,7 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
 
     lock_.lock();
     scope(exit) lock_.unlock();
-    if(mark !is null) atomicOp!"+="(mark.reported, 1);     // 締める側（dispatcher の statusOf）が読む
+    if(mark !is null) { atomicOp!"+="(mark.reported, 1); ++marked_; }     // 締める側（dispatcher の statusOf）が読む
     immutable t = nowUs();
 
     // scan newest to oldest over the unread, still retained records

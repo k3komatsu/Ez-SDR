@@ -912,6 +912,34 @@ bool restartOnGridImpl(RxStreamerHandler handler, uint64_t alignSize, uint64_t k
     return false;
 }
 
+static bool getTimeNowImplUnsafe(DeviceHandler handler, int64_t* tick, double* tickRate)
+{
+    Device& d = *handler.dev;
+    uint64_t origin;
+    {
+        // 原点を先に読む（刻みを先に読むと，間に原点が決まって負になりうる）
+        std::lock_guard<std::mutex> lock(d.mtx);
+        if(!d.origin.decided) return false;     // 原点（最初の時刻つきの開始）が決まるまでは読めない
+        origin = d.origin.tick;
+    }
+    *tick = static_cast<int64_t>(deviceTick(d) - origin);
+    *tickRate = d.rate;
+    return true;
+}
+
+// 原点から数えた今の時刻
+bool getTimeNow(DeviceHandler handler, int64_t* tick, double* tickRate)
+{
+    BLADERF_GUARD("DEV_TIME_GET", handler.dev->name, return getTimeNowImplUnsafe(handler, tick, tickRate));
+    return false;
+}
+
+// サンプルのレート（起動時に，装置がこの値に設定できたことを確かめている）
+double getSampleRate(DeviceHandler handler)
+{
+    return handler.dev->rate;
+}
+
 void beginBurstTransmitImpl(TxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
 {
     BLADERF_GUARD("beginBurstTransmit", handler.streamer->name, beginBurstTransmitImplUnsafe(handler, optArgs, optArgsLength));

@@ -25,6 +25,12 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     struct RxReplayStreamerHandler { void* _payload; }
 
     DeviceHandler setupDevice(const(char)* name, const(char)* json);
+    int getTimeSource(DeviceHandler handler, ulong mboard, char* buf, ulong len);
+    bool getTimeNow(DeviceHandler handler, long* tick, double* tickRate);
+    double getChannelRate(TxReplayStreamerHandler handler, ulong channel);
+    double getChannelRate(TxDefaultStreamerHandler handler, ulong channel);
+    double getChannelRate(RxDefaultStreamerHandler handler, ulong channel);
+    double getChannelRate(RxReplayStreamerHandler handler, ulong channel);
     // TxDefaultStreamerHandler getTxDefaultStreamer(const(char)* name, DeviceHandler handler, uint index);
     // RxDefaultStreamerHandler getRxDefaultStreamer(const(char)* name, DeviceHandler handler, uint index);
     
@@ -67,7 +73,7 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
 }
 
 
-class UHDRFNoC : IDevice
+class UHDRFNoC : IDevice, IClockDevice
 {
     import multithread : SpinLock;
 
@@ -85,6 +91,17 @@ class UHDRFNoC : IDevice
         this.configJSON = configJSON;
         this.handler = setupDevice(name.toStringz(), JSONValue(configJSON).toString().toStringz());
         if(this.handler._payload is null) throw lastSetupFailure("devices." ~ name);
+        // 時刻の基準は，設定の文字列ではなく，UHD が実際に使っている time source で決める（v3.1 の設計 §1.7）
+        this._timeBase = readTimeBase((size_t m, char* buf, size_t len) => .getTimeSource(this.handler, m, buf, len));
+    }
+
+
+    TimeBase timeBase() shared @nogc { return _timeBase; }
+
+
+    bool timeNow(out long tick, out double tickRate) shared @nogc
+    {
+        return .getTimeNow(cast()this.handler, &tick, &tickRate);
     }
 
 
@@ -198,12 +215,18 @@ class UHDRFNoC : IDevice
   private:
     string _name;
     DeviceHandler handler;
+    TimeBase _timeBase;
     shared(SpinLock) spinLock;
     JSONValue[string] configJSON;
 
 
-    static class TxReplayStreamerImpl(C) : IStreamer, ILoopTransmitter!C
+    static class TxReplayStreamerImpl(C) : IStreamer, ILoopTransmitter!C, IChannelRate, IZeroTimeIgnored, IKeepsSignal
     {
+        // D 側で断った設定（長さの不一致）は前の信号を残す．C++ まで届いて失敗した設定は _validLen が 0 になる
+        bool hasValidSignal() @nogc { return _validLen != 0; }
+
+        double channelRate(size_t channel) { return .getChannelRate(_handler, channel); }
+
         this(string name, shared(UHDRFNoC) dev, TxReplayStreamerHandler handler)
         {
             _name = name;
@@ -294,8 +317,10 @@ class UHDRFNoC : IDevice
     }
 
 
-    static class TxDefaultStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C
+    static class TxDefaultStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
     {
+        double channelRate(size_t channel) { return .getChannelRate(_handler, channel); }
+
         this(string name, shared(UHDRFNoC) dev, TxDefaultStreamerHandler handler)
         {
             _name = name;
@@ -368,8 +393,10 @@ class UHDRFNoC : IDevice
     }
 
 
-    static class RxDefaultStreamerImpl(C) : IStreamer, IGridRestartReceiver!C
+    static class RxDefaultStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate
     {
+        double channelRate(size_t channel) { return .getChannelRate(_handler, channel); }
+
         this(string name, shared(UHDRFNoC) dev, RxDefaultStreamerHandler handler)
         {
             _name = name;
@@ -485,8 +512,10 @@ class UHDRFNoC : IDevice
     }
 
 
-    static class RxReplayStreamerImpl(C) : IStreamer, IAlignedCaptureReceiver!C
+    static class RxReplayStreamerImpl(C) : IStreamer, IAlignedCaptureReceiver!C, IChannelRate
     {
+        double channelRate(size_t channel) { return .getChannelRate(_handler, channel); }
+
         this(string name, shared(UHDRFNoC) dev, RxReplayStreamerHandler handler)
         {
             _name = name;

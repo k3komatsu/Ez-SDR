@@ -24,6 +24,14 @@ extern(C) int hackrf_set_transceiver_mode(hackrf_device* device, int value) @nog
 // 同じく束縛に無い。値はhackrf.hのenum clkin_ctrl_signal（P1 = 0，P22 = 1）。USB API 0x0109以上
 extern(C) int hackrf_set_clkin_ctrl(hackrf_device* device, int signal) @nogc nothrow;
 
+// 一度失敗した停止を呼び直すと，libhackrfは転送が組まれていないとしてOFFを送らずにERROR_OTHERを返す（hackrf.c の cancel_transfers）．
+// そのときはOFFを直接送って，装置に届くようにする
+private int stopOrOff(Stop)(Stop stop, hackrf_device* device) @nogc
+{
+    const r = stop(device);
+    return r == hackrf_error.HACKRF_ERROR_OTHER ? hackrf_set_transceiver_mode(device, 0 /* HACKRF_TRANSCEIVER_MODE_OFF */) : r;
+}
+
 
 shared static ~this()
 {
@@ -159,6 +167,7 @@ class HackRF : IDevice
 
         // デバイスのサンプリングレートの設定
         check(hackrf_set_sample_rate(_device, configJSON["rate"].get!double), "hackrf_set_sample_rate", "rate");
+        _rate = configJSON["rate"].get!double;
         writefln("\tsample rate set: %s", configJSON["rate"].get!double);
 
         // baseband_filter_bandwidthの設定
@@ -538,6 +547,7 @@ class HackRF : IDevice
     string _name;
     HackRFMode _mode;
     size_t _bufferSize = 128*1024;
+    double _rate = 0;           // 設定のサンプルのレート（DESCRIBE）
     shared ulong _freq;         // 最後に設定した周波数（Hz）
     shared bool _warmPending;   // Pro：初期化のあと、利用者の開始がまだ一度も成功していない
     shared ulong _warmDetour;   // Pro：初期化で経由した周波数（applied_freqに残っている値）
@@ -632,8 +642,10 @@ class HackRF : IDevice
 
 
 
-    static class HackRFTxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C
+    static class HackRFTxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
     {
+        double channelRate(size_t channel) { return _dev is null ? 0 : (cast() _dev)._rate; }
+
         this(string name, shared(HackRF) dev, size_t bufferSize = 32*1024)
         {
             _name = name;
@@ -653,6 +665,12 @@ class HackRF : IDevice
 
         void beginBurstTransmit(scope const(ubyte)[] q) @nogc
         {
+            // 停止に失敗して残っていれば，先に止める（_started を消すと，次の STOP が装置に届かない）
+            if(atomicLoad(_started)) {
+                this.endBurstTransmit(null);
+                if(atomicLoad(_started)) return;    // endBurstTransmit が記録した
+            }
+
             // 時刻つきの開始には対応しない。sync()が全送信に付けるので、記録せずに無視してすぐ開始する
             _firstTransmit = true;
             atomicStore(_started, false);
@@ -671,10 +689,11 @@ class HackRF : IDevice
             // 開始前（転送が組まれていない）のhackrf_stop_txはERROR_OTHERを返すので呼ばない
             if(atomicLoad(_started)) {
                 synchronized(_dev) {
-                    auto ret  = hackrf_stop_tx((cast() _dev)._handler());
+                    auto ret  = stopOrOff(&hackrf_stop_tx, (cast() _dev)._handler());
                     if(ret != hackrf_error.HACKRF_SUCCESS) {
                         printf("hackrf_stop_tx failed\n");
                         reportHackRFCallFailure(_name, "hackrf_stop_tx", ret);
+                        return;     // _started を残して，次の STOP をもう一度装置に送る
                     }
                 }
             }
@@ -828,8 +847,10 @@ class HackRF : IDevice
     }
 
 
-    static class HackRFRxStreamerImpl(C) : IStreamer, IContinuousReceiver!C
+    static class HackRFRxStreamerImpl(C) : IStreamer, IContinuousReceiver!C, IChannelRate
     {
+        double channelRate(size_t channel) { return _dev is null ? 0 : (cast() _dev)._rate; }
+
         this(string name, shared(HackRF) dev, size_t bufferSize)
         {
             _name = name;
@@ -855,6 +876,7 @@ class HackRF : IDevice
             printf("HackRF-RX: Start continuous receive...\n");
 
             // 受信開始
+            immutable wasStarted = atomicLoad(_started);    // 停止に失敗して残っていれば，開始の失敗の後の停止を装置に送る
             atomicStore(_started, false);
             synchronized(_dev) {
                 // アンテナ給電は停止で切れるので、開始のたびに設定し直す（失敗したら開始しない）
@@ -868,6 +890,7 @@ class HackRF : IDevice
                 if(ret != hackrf_error.HACKRF_SUCCESS) {
                     printf("%s failed\n", call);
                     reportHackRFCallFailure(_name, call, ret);
+                    atomicStore(_started, wasStarted);
                 } else {
                     atomicStore(_started, true);
                     _dev.startSucceeded();
@@ -881,11 +904,12 @@ class HackRF : IDevice
             // 開始が失敗したあと（転送が組まれていない）のhackrf_stop_rxは呼ばない
             if(atomicLoad(_started)) {
                 synchronized(_dev) {
-                    auto ret = hackrf_stop_rx((cast() _dev)._handler());
+                    auto ret = stopOrOff(&hackrf_stop_rx, (cast() _dev)._handler());
                     // enforceHackRFError(ret, "hackrf_stop_rx failed.");
                     if(ret != hackrf_error.HACKRF_SUCCESS) {
                         printf("hackrf_stop_rx failed\n");
                         reportHackRFCallFailure(_name, "hackrf_stop_rx", ret);
+                        return;     // _started を残して，次の STOP をもう一度装置に送る
                     }
                 }
             }
