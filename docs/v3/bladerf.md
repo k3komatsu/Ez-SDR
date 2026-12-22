@@ -26,7 +26,7 @@ libbladeRFは2.6.0（タグ2025.10）を使います．
 * ストリーマーは`<名前>:TX:0`と`<名前>:RX:0`の2つのみです（番号は0のみ）．**同じストリーマーを2つ以上のコントローラ（または同じコントローラの二か所）が参照する設定は，起動時にエラーになります．**`rx-freq`が無いデバイスの`RX:0`，および`tx-freq`が無いデバイスの`TX:0`はエラーになります．
 * `ComplexFloat32`は，±1.0がデバイスの12 bitの±2047に対応します（受信時は2048で割ります）．`ComplexInt16`はフルスケール32767（Pythonクライアントの`complex_int16`と同じ）で，デバイスの12 bitへ4 bitシフトします（受信時は4 bit左シフト）．8 bit（`ComplexInt8`）と`ComplexFloat64`はエラーになります．
 * 範囲外の値と，レートが指定した値にならない場合は，デバイスを開いたあとにエラーになります（`[EzSDR] Invalid config: devices.BLADE0.rate: ...`，終了コード1）．
-* 受信側は，デバイスを開いている間ずっと有効のままにします（時刻カウンタを止めないため）．`rx-freq`が無い設定でも，内部で有効にしてデータを破棄します．送信側は，送信の開始から停止までの間だけ有効にします．送受信の合計転送量が増えるため，**40 MSPSを超えるレートは保証しません**（起動時に警告を出します）．
+* 受信側は，デバイスを開いている間ずっと有効のままにします（時刻カウンタを止めないため）．`rx-freq`が無い設定でも，内部で有効にしてデータを破棄します．送信側は，最初の送信の開始で有効にし，サーバーが終了するまで無効にしません（送信側を一度無効にすると，デバイスを開き直すまで送信できなくなるためです．実測）．**このため，最初の送信のあとは，サーバーが終了するまで，`tx-freq`の位置の弱いキャリア（LOの漏れ）がTXの端子から出続けます．** `stopTransmitLoop`は，信号を止めて送信の利得を下限にするだけです．送受信の合計転送量が増えるため，**40 MSPSを超えるレートは保証しません**（起動時に警告を出します）．
 * 送信（`CyclicTX`）には`startTransmitLoop`・`stopTransmitLoop`・`setTransmitSignal`・`transmit`を使い，`MultiUSRP`と同じ命令です．信号を差し替えると次の呼び出しから先頭に戻ります（`MultiUSRP`と同じ）．型は`srvfmt`の値で，送受信の両方に適用されます．送信中（開始から停止まで）も，受信は止まりません．
 
 ## デバイスを開く前に
@@ -52,11 +52,11 @@ libbladeRFは2.6.0（タグ2025.10）を使います．
 
 ## `setParam`・`getParam`
 
-キーは`tx-freq`，`rx-freq`，`tx-gain`，`rx-gain`（「実行中に周波数と利得を変える」）です．範囲はデバイスから取得し，範囲外の値はlibbladeRFを呼ぶ前に拒否します（libbladeRFは利得を暗黙に範囲内へ丸めるため）．利得は整数のみです（`'value' must be a whole number`）．受信の利得の範囲は周波数帯によって変わるため，`rx-freq`を帯をまたいで変更すると，`getParam rx-gain`の読み値が変わることがあります（利得は再設定しません）．送信の命令は，`tx-freq`を指定した設定でのみ受け付けます．
+キーは`tx-freq`，`rx-freq`，`tx-gain`，`rx-gain`（「実行中に周波数と利得を変える」）です．範囲はデバイスから取得し，範囲外の値はlibbladeRFを呼ぶ前に拒否します（libbladeRFは利得を暗黙に範囲内へ丸めるため）．利得は整数のみです（`'value' must be a whole number`）．停止中の`tx-gain`の`setParam`は値を覚えるだけで，次の送信の開始でデバイスに設定します．`getParam tx-gain`は，停止中も指定した値を返します．受信の利得の範囲は周波数帯によって変わるため，`rx-freq`を帯をまたいで変更すると，`getParam rx-gain`の読み値が変わることがあります（利得は再設定しません）．送信の命令は，`tx-freq`を指定した設定でのみ受け付けます．
 
 ## 記録（エラーの通知）
 
-`docs/v3.md`の記録の表のとおりです．`BladeRF`が記録する項目は次のとおりです：`COMMAND_REJECTED`（`setParam`・`getParam`の拒否），`DEVICE_ERROR`（`setParam`・`getParam`でのlibbladeRFの失敗，または送信の開始・停止における`bladerf_sync_config`・`bladerf_enable_module`の失敗），`RX_OVERFLOW`（`samples dropped (timestamp discontinuity)`），`RX_ERROR`（`bladerf_sync_rx failed: ...`），`RX_LATE_COMMAND`，`TX_TIME_ERROR`（上記），`TX_UNDERFLOW`（`host fell behind the device; the signal slipped in time`），`TX_SEND_FAILED`（`bladerf_sync_tx failed: ...`．その呼び出しは0サンプルを返します．どの送信失敗でも，停止して開始し直すまで送信しません）．`query`は`COMMAND_REJECTED`（`query is not supported by this device`）になります．
+`docs/v3.md`の記録の表のとおりです．`BladeRF`が記録する項目は次のとおりです：`COMMAND_REJECTED`（`setParam`・`getParam`の拒否），`DEVICE_ERROR`（`setParam`・`getParam`でのlibbladeRFの失敗，または送信の開始・停止における`bladerf_sync_config`・`bladerf_enable_module`・利得の設定の失敗），`RX_OVERFLOW`（`samples dropped (timestamp discontinuity)`），`RX_ERROR`（`bladerf_sync_rx failed: ...`），`RX_LATE_COMMAND`，`TX_TIME_ERROR`（上記），`TX_UNDERFLOW`（`host fell behind the device; the signal slipped in time`），`TX_SEND_FAILED`（`bladerf_sync_tx failed: ...`．その呼び出しは0サンプルを返します．どの送信失敗でも，停止して開始し直すまで送信しません）．`query`は`COMMAND_REJECTED`（`query is not supported by this device`）になります．
 
 ### 送信のunderrunの検出と限界
 
@@ -64,7 +64,7 @@ libbladeRFもFPGAも，送信underrunを通知しません（FPGAは検出して
 
 **送信の失敗と復帰．** `bladerf_sync_tx`が失敗（タイムアウトなど）したあと，`BladeRF`はそのバーストを再送せず（libbladeRFは部分的な成功を通知せず，再送すると波形が重複するため），`TX_SEND_FAILED`を記録して0サンプルを返し続けます．**`stopTransmitLoop`のあとに`startTransmitLoop`をやり直すと復帰します．** 失敗した呼び出しが進めえた最大の時刻は，次の開始の下限に反映されます．
 
-**underrun後の停止．** underrunを検出した送信または失敗した送信の停止時は，FPGAのTX FIFO（8192サンプル．`bladerf_p.vhd`の`TX_FIFO_LENGTH`）とFX3のDMAバッファ（22528サンプル．`rf.c`．保守的な値）に古い波形が残る可能性があります（過去の時刻のメッセージは次の開始予約より先に出力されるとソースから読み取っていますが，実機では未確認）．そのため，TXを有効にしたまま，ホストのバッファ全体とこのFIFO分の時間が経過するまで待ってから無効にします（停止が最大でバッファ全体の時間の2倍 + 約0.4秒遅れます．10 MSPSで約0.8秒）．上限までに確認できなければ，`DEVICE_ERROR`（`transmit stop: could not confirm ...`）を記録します．**検出できなかった小さなunderrunで残った波形は，この待機処理の対象外です**（既知の制限）．
+**underrun後の停止．** underrunを検出した送信または失敗した送信の停止時は，FPGAのTX FIFO（8192サンプル．`bladerf_p.vhd`の`TX_FIFO_LENGTH`）とFX3のDMAバッファ（22528サンプル．`rf.c`．保守的な値）に古い波形が残る可能性があります（過去の時刻のメッセージは次の開始予約より先に出力されるとソースから読み取っていますが，実機では未確認）．そのため，ホストのバッファ全体とこのFIFO分の時間が経過するまで待ってから利得を下限にします（停止が最大でバッファ全体の時間の2倍 + 約0.4秒遅れます．10 MSPSで約0.8秒）．上限までに確認できなければ，`DEVICE_ERROR`（`transmit stop: could not confirm ...`）を記録します．**検出できなかった小さなunderrunで残った波形は，この待機処理の対象外です**（既知の制限）．
 
 ## 制限（今の版）
 

@@ -256,16 +256,15 @@ def cmd_t7(a, c):
     show(recs)
     uf = [r for r in recs if r.type == "TX_UNDERFLOW"]
     verdict(len(uf) >= 1, f"{len(uf)} TX_UNDERFLOW records after pausing the server for 0.5 s (also check the TX LED by eye)")
-    # 受信の先頭から，信号が立ち上がった所の直後の周波数を見る．古い波形 A（+100 kHz）が先に出ていれば A
-    pw = np.convolve(np.abs(x) ** 2, np.ones(256) / 256, mode="valid")
-    on = np.flatnonzero(pw > 0.25 * np.percentile(pw, 99))
-    if len(on) == 0:
-        verdict(False, "no signal was received")
-    else:
-        seg = x[on[0] + 256: on[0] + 256 + 8192]
-        sp = np.abs(np.fft.fft(seg * np.hanning(len(seg))))
-        f = np.fft.fftfreq(len(seg), 1 / a.rate)[int(np.argmax(sp))]
-        verdict(abs(f - fb) < abs(f - fa), f"the first signal after the restart is at {f / 1e3:+.0f} kHz (new waveform {fb / 1e3:+.0f} kHz, old waveform {fa / 1e3:+.0f} kHz)")
+    # 8192 サンプルごとに A と B の周波数の強さを見て，最初にどちらかが出た区間で判定する．
+    # 全体の電力のしきい値は使わない（自己ループでは信号が弱く，開始前の雑音と DC を信号と数える）
+    m = 8192
+    f = np.fft.fftfreq(m, 1 / a.rate)
+    w = np.hanning(m)
+    lv = np.array([[np.abs(np.fft.fft(x[i:i + m] * w))[np.abs(f - v) < 3e3].max() for v in (fa, fb)] for i in range(0, len(x) - m + 1, m)])
+    on = np.flatnonzero(lv.max(axis=1) > 0.1 * lv.max())     # 最も強い区間から -20 dB まで
+    ia, ib = lv[on[0]]
+    verdict(ib > ia and lv[:, 1].max() == lv.max(), f"the first signal after the restart is the {'new' if ib > ia else 'old'} waveform (block {on[0]}; new {fb / 1e3:+.0f} kHz, old {fa / 1e3:+.0f} kHz)")
 
 
 def cmd_t8(a, c):

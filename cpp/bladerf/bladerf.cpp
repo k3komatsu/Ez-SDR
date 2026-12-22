@@ -1,5 +1,5 @@
 // bladeRF 2.0 micro（libbladeRF 2.6.0）のブリッジ．D（source/device/bladerf.d）から呼ばれる．multiusrp.cpp と同じく，D へ例外を出さない
-// 起動・setParam・getParam・受信（段階 B1）と送信（段階 B2）．受信側は開いている間ずっと有効，送信側は開始から停止までだけ有効にする
+// 起動・setParam・getParam・受信（段階 B1）と送信（段階 B2）．受信側は開いている間ずっと有効．送信側は最初の開始で有効にし，装置を閉じるまで無効にしない（停止は利得を下限にする）
 #include <libbladeRF.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -115,10 +115,12 @@ struct Device
     bool f32 = true;                    // srvfmt が ComplexFloat32（偽なら ComplexInt16）
     unsigned bufSamples = 0;
     bool rxEnabled = false;
-    std::mutex ioMtx;                   // 装置への制御の呼び出し（時刻・周波数・利得・範囲の照会と設定）を直列化する．FPGA 調停では同じ USB の要求と応答を共有するため．送信の開始・停止（sync_config，enable_module）もここ．sync_rx・sync_tx は取らない（上流が向きごとの同期のロックで排他する）
+    std::mutex ioMtx;                   // 装置への制御の呼び出し（時刻・周波数・利得・範囲の照会と設定）を直列化する．FPGA 調停では同じ USB の要求と応答を共有するため．送信の開始・停止（sync_config，enable_module，利得）もここ．sync_rx・sync_tx は取らない（上流が向きごとの同期のロックで排他する）
     std::mutex mtx;                     // 時刻の原点を守る（setParam は TCP のスレッド，開始と受信はコントローラのスレッド）
     calc::TimeOrigin origin;
-    bool txEnabled = false;
+    bool txEnabled = false;             // TX を一度でも有効にした（停止では無効にしない．送信中かどうかは TxStreamer::active）
+    bladerf_gain txGain = 0;            // 利用者が指定した tx-gain（停止中の装置の利得は下限なので，こちらが正）．ioMtx で守る
+    bool txLive = false;                // 装置の TX の利得が txGain になっている（開始の成功から停止まで）．ioMtx で守る
     std::unique_ptr<RxStreamer> rx;
     std::unique_ptr<TxStreamer> tx;
 
@@ -232,6 +234,17 @@ static void configureChannel(Device& d, bool tx, double freq, double bw, double 
     check(bladerf_set_gain(d.dev, ch, static_cast<bladerf_gain>(gain)), fn("bladerf_set_gain").c_str());
 }
 
+// 停止中の送信の利得を下限にする（呼び出し側が ioMtx を持つ）．TX を無効にすると開き直すまで送れなくなるので，代わりにこうする
+static void muteTx(Device& d)
+{
+    d.txLive = false;
+    bladerf_range const* r = nullptr;
+    check(bladerf_get_gain_range(d.dev, TX0, &r), "bladerf_get_gain_range(TX)");
+    int lo, hi;
+    calc::checkGain(0, r->min, r->max, r->scale, lo, hi);
+    check(bladerf_set_gain(d.dev, TX0, lo), "bladerf_set_gain(TX)");
+}
+
 static DeviceHandler setupDeviceImpl(char const* name, char const* configJSON)
 {
     nlohmann::json cfg = nlohmann::json::parse(configJSON);
@@ -317,8 +330,10 @@ static DeviceHandler setupDeviceImpl(char const* name, char const* configJSON)
 
     // (8) 向きごと．受信は，rx-freq が無くても常に有効にする（tx-freq，無ければ 70 MHz で，利得は最小．データは捨てる）
     double defBw = std::min<double>(d->rate, BW_MAX);
-    if(d->hasTx)
+    if(d->hasTx) {
         configureChannel(*d, true, numberOf(cfg, "tx-freq"), cfg.contains("tx-bw") ? numberOf(cfg, "tx-bw") : defBw, numberOf(cfg, "tx-gain"), false);
+        d->txGain = static_cast<bladerf_gain>(numberOf(cfg, "tx-gain"));
+    }
     if(d->hasRx)
         configureChannel(*d, false, numberOf(cfg, "rx-freq"), cfg.contains("rx-bw") ? numberOf(cfg, "rx-bw") : defBw, numberOf(cfg, "rx-gain"), false);
     else
@@ -449,7 +464,11 @@ static void setParamImpl(Device* dev, std::string_view key, std::string_view jso
 
         std::cout << "[bladerf.cpp] setParam " << key << " = " << pv.value << " for the channel #0" << std::endl;
         if(k->freq) check(bladerf_set_frequency(dev->dev, ch, static_cast<bladerf_frequency>(std::llround(pv.value))), k->tx ? "bladerf_set_frequency(TX)" : "bladerf_set_frequency(RX)");
-        else        check(bladerf_set_gain(dev->dev, ch, static_cast<bladerf_gain>(pv.value)), k->tx ? "bladerf_set_gain(TX)" : "bladerf_set_gain(RX)");
+        else {
+            // 停止中の tx-gain は覚えるだけ（次の開始で装置に書く）
+            if(!k->tx || dev->txLive) check(bladerf_set_gain(dev->dev, ch, static_cast<bladerf_gain>(pv.value)), k->tx ? "bladerf_set_gain(TX)" : "bladerf_set_gain(RX)");
+            if(k->tx) dev->txGain = static_cast<bladerf_gain>(pv.value);
+        }
     }
 }
 
@@ -480,8 +499,8 @@ static nlohmann::json getParamImpl(Device* dev, std::string_view key)
         check(bladerf_get_frequency(dev->dev, ch, &f), k->tx ? "bladerf_get_frequency(TX)" : "bladerf_get_frequency(RX)");
         value["0"] = static_cast<double>(f);
     } else {
-        bladerf_gain g = 0;
-        check(bladerf_get_gain(dev->dev, ch, &g), k->tx ? "bladerf_get_gain(TX)" : "bladerf_get_gain(RX)");
+        bladerf_gain g = dev->txGain;
+        if(!k->tx) check(bladerf_get_gain(dev->dev, ch, &g), "bladerf_get_gain(RX)");
         value["0"] = static_cast<double>(g);
     }
     return value;
@@ -679,9 +698,9 @@ bool takeFirstSampleImpl(RxStreamerHandler handler, GridStart* info)
 
 // ---- 送信 ----
 
-// 送信側を止める．書いたサンプルが装置で再生されるまで待ってから無効にする（受信側は有効のまま）．
+// 送信を止める．書いたサンプルが装置で再生されるまで待ってから利得を下限にする（TX は有効のまま）．
 // underrun を検出した，または送信が失敗した（排出を確かめられない）送信では，FPGA の FIFO に古い波形が残りうる（過去の時刻のメッセージは，
-// 次の開始の予約より先に出る）ので，TX を有効にしたまま，ホストのバッファーと FIFO の深さの分まで待つ
+// 次の開始の予約より先に出る）ので，ホストのバッファーと FIFO の深さの分まで待つ
 static void endTxStream(TxStreamer& s)
 {
     Device& d = *s.dev;
@@ -724,9 +743,7 @@ static void endTxStream(TxStreamer& s)
     s.active = false;
     if(d.txEnabled) {
         std::lock_guard<std::mutex> io(d.ioMtx);
-        int rc = bladerf_enable_module(d.dev, TX0, false);
-        if(rc == 0) d.txEnabled = false;
-        check(rc, "bladerf_enable_module(TX)");
+        muteTx(d);
     }
 }
 
@@ -752,20 +769,33 @@ static void beginBurstTransmitImplUnsafe(TxStreamerHandler handler, uint8_t cons
         requested = d.origin.decide(nowRx) + calc::nsToTicks(ns, d.rate);
     }
 
-    if(s.active || d.txEnabled) endTxStream(s);     // 停止なしの二重の開始
+    if(s.active) endTxStream(s);     // 停止なしの二重の開始
     s.broken = false;
     s.underran = false;
     s.timed = timed;
-    {
+    uint64_t now = 0;
+    try {
+        {
+            std::lock_guard<std::mutex> io(d.ioMtx);
+            // 前の送信の同期の仕組みは使い回さず，開始のたびに sync_config からやり直す（有効な TX にもう一度 enable するのは問題ない）
+            check(bladerf_sync_config(d.dev, BLADERF_TX_X1, BLADERF_FORMAT_SC16_Q11_META, NUM_BUFFERS, d.bufSamples, NUM_TRANSFERS, STREAM_TIMEOUT_MS), "bladerf_sync_config(TX)");
+            d.txEnabled = true;     // 失敗しても，閉じるときに無効にする
+            check(bladerf_enable_module(d.dev, TX0, true), "bladerf_enable_module(TX)");
+            check(bladerf_set_gain(d.dev, TX0, d.txGain), "bladerf_set_gain(TX)");
+            d.txLive = true;
+        }
+        // 準備（周波数の校正を含む）のあとの刻みで，遅れを判定する（過ぎていたら TX_TIME_ERROR で取り直す）
+        now = deviceTick(d, BLADERF_TX);
+    } catch(...) {
+        // 開始に失敗した送信は，停止を待たずに利得を下限にする（ここの失敗も記録して，元の失敗を投げ直す）
         std::lock_guard<std::mutex> io(d.ioMtx);
-        // 上流は，送信側を無効にすると同期の仕組みを壊すので，開始のたびに sync_config からやり直す．受信側は有効のまま（両方向が無効になる瞬間を作らない）
-        check(bladerf_sync_config(d.dev, BLADERF_TX_X1, BLADERF_FORMAT_SC16_Q11_META, NUM_BUFFERS, d.bufSamples, NUM_TRANSFERS, STREAM_TIMEOUT_MS), "bladerf_sync_config(TX)");
-        d.txEnabled = true;     // 失敗しても，停止で無効にし直す
-        check(bladerf_enable_module(d.dev, TX0, true), "bladerf_enable_module(TX)");
+        try { muteTx(d); }
+        catch(...) {
+            try { ezsdrReportError(ezsdr::DEVICE_ERROR, s.name.c_str(), "transmit start failed: could not lower the idle transmit gain"); } catch(...) {}
+        }
+        throw;
     }
 
-    // 準備（周波数の校正を含む）のあとの刻みで，遅れを判定する（過ぎていたら TX_TIME_ERROR で取り直す）
-    const uint64_t now = deviceTick(d, BLADERF_TX);
     auto r = calc::txStartTick(timed, requested, now, s.libTick, msTicks(d, 5), msTicks(d, 50));
     if(r.late) {
         std::cout << "[bladerf.cpp] Transmit error: the timed start is in the past; started immediately" << std::endl;
