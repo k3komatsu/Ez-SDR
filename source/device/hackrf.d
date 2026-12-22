@@ -21,6 +21,8 @@ shared bool HACKRF_IS_INITIALIZED = false;
 
 // libhackrf-d 0.0.3の束縛に無い（hackrf.hには無いが、hackrf.cで公開されている）。値はHACKRF_TRANSCEIVER_MODE_OFF = 0
 extern(C) int hackrf_set_transceiver_mode(hackrf_device* device, int value) @nogc nothrow;
+// 同じく束縛に無い。値はhackrf.hのenum clkin_ctrl_signal（P1 = 0，P22 = 1）。USB API 0x0109以上
+extern(C) int hackrf_set_clkin_ctrl(hackrf_device* device, int signal) @nogc nothrow;
 
 
 shared static ~this()
@@ -217,6 +219,13 @@ class HackRF : IDevice
                 writefln("\tTX buffer size is raised to 1024");
         } else {
             writefln("\tdefault buffer size: %s", _bufferSize);
+        }
+
+        // ProのCLKINをP1にする（#36）。ファームウェアv2026.01.3は起動時にP22（内部ヘッダ）を選ぶ（hackrf_core.c:1157。上流PR #1702で修正，未リリース）。
+        // 初期化の受信（最初のモード切り替えでactivate_best_clock_sourceが動く）より前に行う。修正後のファームウェアでは既定を設定し直すだけ
+        if(_boardId == BOARD_ID_PRALINE) {
+            check(hackrf_set_clkin_ctrl(_device, 0 /* CLKIN_SIGNAL_P1 */), "hackrf_set_clkin_ctrl");
+            writefln("\tHackRF Pro: CLKIN set to P1 (firmware v2026.01.3 boots with P22; upstream PR #1702)");
         }
 
         // Proの同調の状態の初期化（#36）。Proの設定をすべて終えたあと、最後に行う。失敗したら起動しない
