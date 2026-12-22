@@ -266,7 +266,7 @@ class HackRF : IDevice
 
         bool tx, freq;
         if(!parseParamKey(key, tx, freq)) {
-            reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam: unknown key '%.*s'", cast(int) key.length, key.ptr);
+            reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam: unknown key '%.*s'", cast(int) (key.length < 256 ? key.length : 256), key.ptr);
             return;
         }
         if(!directionMatches(key, tx, "setParam")) return;
@@ -274,10 +274,22 @@ class HackRF : IDevice
         double v;
         const(char)* why = null;
         if(!parseNumber(value, v)) why = "HackRF accepts only a finite number";
-        else if(!freq && v != floor(v)) why = "'value' must be a whole number";
         if(why) {
             reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam %.*s: invalid value: %s", cast(int) key.length, key.ptr, why);
             return;
+        }
+
+        applyParam(tx, freq, v);
+    }
+
+
+    // 検査を通った数値を設定する（"setParam"とSET_PARAMで共有）。向きは確かめてある。断る・失敗するときは記録してfalse
+    private bool applyParam(bool tx, bool freq, double v) shared @nogc
+    {
+        const(char)[] key = tx ? (freq ? "tx-freq" : "tx-gain") : (freq ? "rx-freq" : "rx-gain");
+        if(!freq && v != floor(v)) {
+            reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam %.*s: invalid value: 'value' must be a whole number", cast(int) key.length, key.ptr);
+            return false;
         }
 
         // 範囲外は、libhackrfを呼ぶ前に断る（libhackrfは周波数を検査せず、32ビットの欄に収まらない値を丸めて送り、
@@ -288,14 +300,16 @@ class HackRF : IDevice
         if(freq) freqRange(_boardId, lo, hi);
         if(!(v >= lo && v < hi + 1)) {
             reportf(ErrType.COMMAND_REJECTED, nameImpl, "setParam %.*s: %.0f is out of range [%.0f, %.0f] for channel 0", cast(int) key.length, key.ptr, v, lo, hi);
-            return;
+            return false;
         }
 
+        bool ok;
         synchronized(this) {
             auto h = (cast() this)._handler();
             if(freq) {
                 const ret = hackrf_set_freq(h, cast(ulong) v);
-                if(ret == hackrf_error.HACKRF_SUCCESS) {
+                ok = ret == hackrf_error.HACKRF_SUCCESS;
+                if(ok) {
                     atomicStore(_freq, cast(ulong) v);
                     // 初期化のあと、最初の開始の前に、周波数を経由の周波数と同じにすると、止まっているので値を覚えるだけで、
                     // 開始のときにapplied_freqと一致して同調が省かれる（受信の表のまま送信される）。新しい値で初期化をやり直す。
@@ -306,19 +320,45 @@ class HackRF : IDevice
                     // やり直しはこのスレッド（TCPの命令の処理）で動くので、その間、ほかの命令の処理は待たされる
                     if(shouldRedoWarmUp(atomicLoad(_warmPending), cast(ulong) v, atomicLoad(_warmDetour))) {
                         auto redo = assumeNoGC(&(cast() this).redoWarmUp);
-                        if(auto msg = redo(cast(ulong) v)) reportf(ErrType.DEVICE_ERROR, nameImpl, "%s", msg);
+                        if(auto msg = redo(cast(ulong) v)) {
+                            reportf(ErrType.DEVICE_ERROR, nameImpl, "%s", msg);
+                            ok = false;
+                        }
                     }
                 } else reportHackRFCallFailure(nameImpl, "hackrf_set_freq", ret);
             } else if(tx) {
                 const ret = hackrf_set_txvga_gain(h, cast(uint) v);
-                if(ret == hackrf_error.HACKRF_SUCCESS) atomicStore(_gain, cast(long) cast(uint) v);
+                ok = ret == hackrf_error.HACKRF_SUCCESS;
+                if(ok) atomicStore(_gain, cast(long) cast(uint) v);
                 else reportHackRFCallFailure(nameImpl, "hackrf_set_txvga_gain", ret);
             } else {
                 const ret = hackrf_set_lna_gain(h, cast(uint) v);
-                if(ret == hackrf_error.HACKRF_SUCCESS) atomicStore(_gain, cast(long) (cast(uint) v & ~7u));
+                ok = ret == hackrf_error.HACKRF_SUCCESS;
+                if(ok) atomicStore(_gain, cast(long) (cast(uint) v & ~7u));
                 else reportHackRFCallFailure(nameImpl, "hackrf_set_lna_gain", ret);
             }
         }
+        return ok;
+    }
+
+
+    // SET_PARAM・GET_PARAM（チャネルは0だけ）。読み返しは最後に設定した値（libhackrfには読む関数が無い）
+    bool setChannel(bool tx, bool freq, double v, out double actual) shared @nogc
+    {
+        return applyParam(tx, freq, v) && getChannel(tx, freq, actual);
+    }
+
+
+    bool getChannel(bool tx, bool freq, out double value) shared @nogc
+    {
+        if(freq) { value = atomicLoad(_freq); return true; }
+        const g = atomicLoad(_gain);
+        if(g < 0) {
+            report(ErrType.COMMAND_REJECTED, nameImpl, "getParam gain: the gain has not been set since startup");
+            return false;
+        }
+        value = g;
+        return true;
     }
 
 
@@ -329,7 +369,7 @@ class HackRF : IDevice
 
         bool tx, freq;
         if(!parseParamKey(key, tx, freq)) {
-            reportf(ErrType.COMMAND_REJECTED, nameImpl, "getParam: unknown key '%.*s'", cast(int) key.length, key.ptr);
+            reportf(ErrType.COMMAND_REJECTED, nameImpl, "getParam: unknown key '%.*s'", cast(int) (key.length < 256 ? key.length : 256), key.ptr);
             return text("null");
         }
         if(!directionMatches(key, tx, "getParam")) return text("null");
@@ -642,8 +682,12 @@ class HackRF : IDevice
 
 
 
-    static class HackRFTxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
+    static class HackRFTxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate, IParamChannel
     {
+        bool hasParams(size_t channel) { return _dev !is null && channel == 0; }
+        bool setChannelParam(size_t channel, bool freq, double value, out double actual) { return _dev.setChannel(true, freq, value, actual); }
+        bool getChannelParam(size_t channel, bool freq, out double value) { return _dev.getChannel(true, freq, value); }
+
         double channelRate(size_t channel) { return _dev is null ? 0 : (cast() _dev)._rate; }
 
         this(string name, shared(HackRF) dev, size_t bufferSize = 32*1024)
@@ -847,8 +891,12 @@ class HackRF : IDevice
     }
 
 
-    static class HackRFRxStreamerImpl(C) : IStreamer, IContinuousReceiver!C, IChannelRate
+    static class HackRFRxStreamerImpl(C) : IStreamer, IContinuousReceiver!C, IChannelRate, IParamChannel
     {
+        bool hasParams(size_t channel) { return _dev !is null && channel == 0; }
+        bool setChannelParam(size_t channel, bool freq, double value, out double actual) { return _dev.setChannel(false, freq, value, actual); }
+        bool getChannelParam(size_t channel, bool freq, out double value) { return _dev.getChannel(false, freq, value); }
+
         double channelRate(size_t channel) { return _dev is null ? 0 : (cast() _dev)._rate; }
 
         this(string name, shared(HackRF) dev, size_t bufferSize)
@@ -1513,4 +1561,22 @@ unittest // 実行中の経路では、LIBUSBの名前を固定にする
     assert(f.run(2_400_000_000UL) == "warm-up: hackrf_set_freq (detour) failed: HACKRF_ERROR_LIBUSB");
     WarmFake g; g.fixedName = true; g.readFailsAt = 0; g.script = [m0(0, 0, 0)];
     assert(g.run(2_400_000_000UL) == "warm-up (waiting for initial IDLE): hackrf_get_m0_state failed: HACKRF_ERROR_LIBUSB");
+}
+
+
+unittest // SET_PARAM・GET_PARAM：利得を設定していなければ読めない．断るものは装置を呼ばない
+{
+    import errlog;
+    errlog.resetForTest();
+    auto dev = cast(shared) new HackRF();
+    auto tx = new HackRF.HackRFTxStreamerImpl!(ComplexInt!byte)("h", dev);
+    double v;
+    assert(tx.hasParams(0) && !tx.hasParams(1));
+    assert(!tx.getChannelParam(0, false, v));
+    assert(tx.getChannelParam(0, true, v) && v == 0);
+    assert(!tx.setChannelParam(0, false, 1.5, v));
+    assert(!tx.setChannelParam(0, false, 48, v));
+    assert(!tx.setChannelParam(0, true, 1, v));
+    atomicStore(dev._gain, 20L);
+    assert(tx.getChannelParam(0, false, v) && v == 20);
 }

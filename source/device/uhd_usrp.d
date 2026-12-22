@@ -36,6 +36,10 @@ extern(C++, "uhd_usrp_multiusrp") nothrow @nogc
     void destroyDevice(ref DeviceHandler handler);
     void setParam(DeviceHandler handler, const(char)* key_, ulong keylen, const(char)* jsonvalue_, ulong jsonvaluelen, const(ubyte)* info, ulong infolen);
     String getParam(DeviceHandler handler, const(char)* key_, ulong keylen, const(ubyte)* info, ulong infolen);
+    bool hasChannelParam(TxStreamerHandler handler, ulong ch);
+    bool hasChannelParam(RxStreamerHandler handler, ulong ch);
+    bool channelParam(TxStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
+    bool channelParam(RxStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
     void beginBurstTransmitImpl(TxStreamerHandler handler, scope const(ubyte)* optArgs, ulong optArgsLength);
     void endBurstTransmitImpl(TxStreamerHandler handler);
     ulong burstTransmitImpl(TxStreamerHandler handler, const(void**) signals, ulong sample_size, ulong num_samples);
@@ -179,8 +183,10 @@ class UHDMultiUSRP : IDevice, IClockDevice
     shared(SpinLock) spinLock;
 
 
-    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
+    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate, IParamChannel
     {
+        mixin ParamByHandler;
+
         double channelRate(size_t channel) { return .getTxChannelRate(_handler, channel); }
 
         this(string name, shared(UHDMultiUSRP) dev, TxStreamerHandler handler)
@@ -255,8 +261,10 @@ class UHDMultiUSRP : IDevice, IClockDevice
     }
 
 
-    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate
+    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate, IParamChannel
     {
+        mixin ParamByHandler;
+
         double channelRate(size_t channel) { return .getRxChannelRate(_handler, channel); }
 
         this(string name, shared(UHDMultiUSRP) dev, RxStreamerHandler handler)

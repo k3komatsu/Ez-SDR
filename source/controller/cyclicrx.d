@@ -902,6 +902,10 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         }
 
         switch(cmd) {
+        case Cmd.SET_PARAM, Cmd.GET_PARAM:
+            this.paramCommand(cmd, payload, writer);
+            break;
+
         case Cmd.START:        // ループ受信の開始
             auto query = parseStartArgs(payload);
             ulong atNs = startAtNs(payload);     // 作業の列へ移すので，immutable にしない
@@ -1002,7 +1006,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             "sampleType": JSONValue(elementTypeName!C),
             "alignSize": JSONValue(_alignSize),
             "streamers": describeStreamers(_list),
-            "commands": commandList(Cmd.START, Cmd.STOP, Cmd.RX_REQUEST, Cmd.RX_FETCH, Cmd.RX_SET_ALIGN),
+            "commands": commandList(Cmd.START, Cmd.STOP, Cmd.SET_PARAM, Cmd.GET_PARAM, Cmd.RX_REQUEST, Cmd.RX_FETCH, Cmd.RX_SET_ALIGN),
         ]);
     }
 

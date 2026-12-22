@@ -637,6 +637,81 @@ static std::vector<std::pair<int, nlohmann::json const*>> pickChannels(Device co
 }
 
 
+// 範囲を調べたあとの 1 チャネルの設定．周波数は，起動時と同じく，そのチャネルの設定の "lo_offset" と "int_n" で合わせ直す
+static void applyParam(uhd::usrp::multi_usrp& u, int ch, nlohmann::json const& cfg, ezsdr::ParamKey k, double value)
+{
+    if(k.freq) {
+        uhd::tune_request_t tr(value, cfg.value("lo_offset", 0.0));
+        if(cfg.contains("int_n")) tr.args = uhd::device_addr_t("mode_n=integer");
+        if(k.tx) u.set_tx_freq(tr, ch); else u.set_rx_freq(tr, ch);
+    } else {
+        if(k.tx) u.set_tx_gain(value, ch); else u.set_rx_gain(value, ch);
+    }
+}
+
+
+static double readParam(uhd::usrp::multi_usrp& u, int ch, ezsdr::ParamKey k)
+{
+    return k.freq ? (k.tx ? u.get_tx_freq(ch) : u.get_rx_freq(ch))
+                  : (k.tx ? u.get_tx_gain(ch) : u.get_rx_gain(ch));
+}
+
+
+// SET_PARAM（value がある）と GET_PARAM（value が null）の 1 チャネル分．ch は装置のチャネル番号．actual は装置から読んだ値
+static bool channelParamImpl(Device& dev, size_t ch, ezsdr::ParamKey k, double const* value, double* actual)
+{
+    char const* verb = value ? "setParam" : "getParam";
+    try {
+        auto key = std::string(k.tx ? "tx-" : "rx-") + (k.freq ? "freq" : "gain");
+        auto all = configuredChannels(dev, k.tx);
+        auto it = ch <= INT_MAX ? all.find(static_cast<int>(ch)) : all.end();
+        if(it == all.end()) throw ezsdr::ParamReject(std::format("{} {}: channel {} is not configured for {}", verb, key, ch, k.tx ? "TX" : "RX"));
+
+        std::shared_lock<std::shared_mutex> lock(dev.timemtx);
+        auto& u = *dev.usrp;
+        if(value) {
+            auto who = "channel " + std::to_string(ch);
+            if(k.freq) ezsdr::checkParamRange(key, *value, k.tx ? u.get_tx_freq_range(ch) : u.get_rx_freq_range(ch), who);
+            else       ezsdr::checkParamRange(key, *value, k.tx ? u.get_tx_gain_range(ch) : u.get_rx_gain_range(ch), who);
+            std::cout << "[multiusrp.cpp] SET_PARAM " << key << " = " << *value << " for the channel #" << ch << std::endl;
+            applyParam(u, it->first, *it->second, k, *value);
+        }
+        *actual = readParam(u, it->first, k);
+        return true;
+    }
+    catch(ezsdr::ParamReject const& e) { reportFailure(ezsdr::COMMAND_REJECTED, dev.name, "[multiusrp.cpp] ", e.what()); }
+    catch(std::exception const& e) { std::cout << "[multiusrp.cpp] " << verb << " failed: " << e.what() << std::endl; reportException(dev.name, verb, e.what()); }
+    catch(...) { std::cout << "[multiusrp.cpp] " << verb << " failed: unknown exception" << std::endl; reportException(dev.name, verb, "unknown exception"); }
+    return false;
+}
+
+
+// このチャネル（ストリーマーの中の番号）に SET_PARAM できるか（DESCRIBE）
+static bool hasParamImpl(Device const& dev, std::vector<size_t> const& channels, uint64_t ch, bool tx)
+{
+    try { return ch < channels.size() && configuredChannels(dev, tx).count(static_cast<int>(channels[ch])) != 0; }
+    catch(...) { return false; }
+}
+
+
+bool hasChannelParam(TxStreamerHandler handler, uint64_t ch) { return hasParamImpl(*handler.streamer->dev, handler.streamer->channels, ch, true); }
+bool hasChannelParam(RxStreamerHandler handler, uint64_t ch) { return hasParamImpl(*handler.streamer->dev, handler.streamer->channels, ch, false); }
+
+
+bool channelParam(TxStreamerHandler handler, uint64_t ch, bool freq, double const* value, double* actual)
+{
+    auto& s = *handler.streamer;
+    return channelParamImpl(*s.dev, s.channels[ch], ezsdr::ParamKey{true, freq}, value, actual);
+}
+
+
+bool channelParam(RxStreamerHandler handler, uint64_t ch, bool freq, double const* value, double* actual)
+{
+    auto& s = *handler.streamer;
+    return channelParamImpl(*s.dev, s.channels[ch], ezsdr::ParamKey{false, freq}, value, actual);
+}
+
+
 void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char const* jsonvalue_, uint64_t jsonvaluelen, uint8_t const* info, uint64_t infolen)
 {
     // D側はnothrowなので，例外は必ずここで止める
@@ -687,14 +762,7 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
 
         for(auto& [ch, cfg]: targets) {
             std::cout << "[multiusrp.cpp] setParam " << key << " = " << pv.value << " for the channel #" << ch << std::endl;
-            if(k->freq) {
-                // 起動時と同じく，そのチャネルの設定の "lo_offset" と "int_n" で合わせ直す
-                uhd::tune_request_t tr(pv.value, cfg->value("lo_offset", 0.0));
-                if(cfg->contains("int_n")) tr.args = uhd::device_addr_t("mode_n=integer");
-                if(k->tx) u.set_tx_freq(tr, ch); else u.set_rx_freq(tr, ch);
-            } else {
-                if(k->tx) u.set_tx_gain(pv.value, ch); else u.set_rx_gain(pv.value, ch);
-            }
+            applyParam(u, ch, *cfg, *k, pv.value);
         }
     }
     }
@@ -726,8 +794,7 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
             auto& u = *dev->usrp;
             value = nlohmann::json::object();
             for(auto& [ch, cfg]: targets)
-                value[std::to_string(ch)] = k->freq ? (k->tx ? u.get_tx_freq(ch) : u.get_rx_freq(ch))
-                                                    : (k->tx ? u.get_tx_gain(ch) : u.get_rx_gain(ch));
+                value[std::to_string(ch)] = readParam(u, ch, *k);
         }
 
         return ezsdr::createString(value.dump());

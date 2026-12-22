@@ -13,7 +13,7 @@
 * 複数のコントローラを並行に動かすときは，命令に「待たない」の印（`flags=ezsdr.NOWAIT`）を付けます．開始・停止・送信信号の設定・`alignSize`の変更は，作業を積んだ時点で`ACCEPTED`が返ります（ほかの命令では印は無視されます）．`WAIT`（0x05）を送ると，まだ結果を返していない命令すべての完了を待って，命令ごとの状態と記録をまとめて返します（`ezsdr.parseWait`で読みます．上限60秒，未報告は1024件まで）．同じコントローラに積んだ命令は，積んだ順に実行します．接続を閉じると未報告の結果は捨てますが，積んだ命令は実行され，記録は`LOG_READ`で読めます．
 * 応答には，応答の番号`cmdSeq`と，その命令で出た記録が載ります．非同期の記録（送信のアンダーフローなど）は，`LOG_READ`（0x02）で読みます．
 * 一時停止・再開，複数宛て（`@allctrls`・`@alldevs`・正規表現），`query`，型の取得はなくなりました．
-* 周波数・利得などのデバイスの設定は，仮の命令`0x1E`（`setParam`）・`0x1F`（`getParam`）で行います（後の段で置き換えます）．時刻合わせの失敗は応答に出ないので，時刻合わせのあとに`LOG_READ`を読んでください．
+* 周波数・利得は，コントローラとチャネル番号を指定して読み書きします（`SET_PARAM`・`GET_PARAM`．下の「周波数と利得」）．時刻合わせは，仮の命令`0x1E`で行います（後の段で置き換えます）．時刻合わせの失敗は応答に出ないので，時刻合わせのあとに`LOG_READ`を読んでください．
 
 ```python
 import struct, ezsdr
@@ -23,7 +23,7 @@ def s(x):
     return struct.pack("<Q", len(x.encode())) + x.encode()
 
 with ezsdr.EzSDRClient("127.0.0.1", 8888) as client:
-    client.call(0x1E, "USRP0", s("tx-freq") + s("2.45e9"))
+    client.call(0x22, "TX0", struct.pack("<Q", 0) + s("freq") + struct.pack("<d", 2.45e9))   # チャネル0の周波数
     r = client.call(0x20, "TX0", struct.pack("<QQ", 0, 0))     # 開始（時刻指定なし）
     if r.status != ezsdr.OK:
         print(r.records)
@@ -34,6 +34,22 @@ with ezsdr.EzSDRClient("127.0.0.1", 8888) as client:
     r = client.call(0x05)                                       # WAIT
     for e in ezsdr.parseWait(r.body):
         print(e.target, e.status)
+```
+
+## 周波数と利得
+
+* `SET_PARAM`（0x22）は，本体が`u64 channel; 文字列 key; f64 value`で，設定したあとに装置から読んだ値（`f64`）を返します．`GET_PARAM`（0x23）は，`u64 channel; 文字列 key`で，値（`f64`）を返します．`key`は`freq`か`gain`です．宛て先はコントローラ名で，向き（送信か受信か）はコントローラの型で決まります．チャネル番号は，送信信号や受信結果のチャネルと同じ並びです（ストリーマーの順の通し番号）．
+* 読み返す値は，USRPはUHDの値，bladeRFはlibbladeRFの値（停止中の送信の利得は指定した値），HackRFは最後に設定した値です．HackRFの利得は，起動してから一度も設定していないと読めません（`ERROR`）．
+* 知らないキー，範囲外の値やチャネル番号，設定できないチャネル（`UHD_RFNoC`で，グラフをたどってRadioを引けないもの，起動時にその向きを設定していないもの）は`ERROR`になり，何も変えません．使えるキーは`DESCRIBE`の`params`で分かります．
+* 同じコントローラに`NOWAIT`で積んだ命令があれば，済んでから実行します．60秒で済まなければ`TIMEOUT`になり，設定は行いません．
+* 周波数を変えると，LOを共有するチャネル（B2xx，TwinRXなど）も変わることがあります．サーバーは検出しません．
+
+```python
+def u64(n): return struct.pack("<Q", n)
+
+r = client.call(0x22, "RX0", u64(1) + s("gain") + struct.pack("<d", 20))   # RX0のチャネル1
+actual, = struct.unpack("<d", r.body)
+r = client.call(0x23, "RX0", u64(1) + s("gain"))
 ```
 
 ## 開始・停止と受信の取得

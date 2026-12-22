@@ -31,6 +31,14 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     double getChannelRate(TxDefaultStreamerHandler handler, ulong channel);
     double getChannelRate(RxDefaultStreamerHandler handler, ulong channel);
     double getChannelRate(RxReplayStreamerHandler handler, ulong channel);
+    bool hasChannelParam(TxReplayStreamerHandler handler, ulong ch);
+    bool channelParam(TxReplayStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
+    bool hasChannelParam(TxDefaultStreamerHandler handler, ulong ch);
+    bool channelParam(TxDefaultStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
+    bool hasChannelParam(RxDefaultStreamerHandler handler, ulong ch);
+    bool channelParam(RxDefaultStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
+    bool hasChannelParam(RxReplayStreamerHandler handler, ulong ch);
+    bool channelParam(RxReplayStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
     // TxDefaultStreamerHandler getTxDefaultStreamer(const(char)* name, DeviceHandler handler, uint index);
     // RxDefaultStreamerHandler getRxDefaultStreamer(const(char)* name, DeviceHandler handler, uint index);
     
@@ -220,8 +228,10 @@ class UHDRFNoC : IDevice, IClockDevice
     JSONValue[string] configJSON;
 
 
-    static class TxReplayStreamerImpl(C) : IStreamer, ILoopTransmitter!C, IChannelRate, IZeroTimeIgnored, IKeepsSignal
+    static class TxReplayStreamerImpl(C) : IStreamer, ILoopTransmitter!C, IChannelRate, IZeroTimeIgnored, IKeepsSignal, IParamChannel
     {
+        mixin ParamByHandler;
+
         // D 側で断った設定（長さの不一致）は前の信号を残す．C++ まで届いて失敗した設定は _validLen が 0 になる
         bool hasValidSignal() @nogc { return _validLen != 0; }
 
@@ -317,8 +327,10 @@ class UHDRFNoC : IDevice, IClockDevice
     }
 
 
-    static class TxDefaultStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
+    static class TxDefaultStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate, IParamChannel
     {
+        mixin ParamByHandler;
+
         double channelRate(size_t channel) { return .getChannelRate(_handler, channel); }
 
         this(string name, shared(UHDRFNoC) dev, TxDefaultStreamerHandler handler)
@@ -393,8 +405,10 @@ class UHDRFNoC : IDevice, IClockDevice
     }
 
 
-    static class RxDefaultStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate
+    static class RxDefaultStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate, IParamChannel
     {
+        mixin ParamByHandler;
+
         double channelRate(size_t channel) { return .getChannelRate(_handler, channel); }
 
         this(string name, shared(UHDRFNoC) dev, RxDefaultStreamerHandler handler)
@@ -512,8 +526,10 @@ class UHDRFNoC : IDevice, IClockDevice
     }
 
 
-    static class RxReplayStreamerImpl(C) : IStreamer, IAlignedCaptureReceiver!C, IChannelRate
+    static class RxReplayStreamerImpl(C) : IStreamer, IAlignedCaptureReceiver!C, IChannelRate, IParamChannel
     {
+        mixin ParamByHandler;
+
         double channelRate(size_t channel) { return .getChannelRate(_handler, channel); }
 
         this(string name, shared(UHDRFNoC) dev, RxReplayStreamerHandler handler)

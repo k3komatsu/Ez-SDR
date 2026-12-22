@@ -174,9 +174,33 @@ class MessageDispatcher
             enforce(!c.anyDeviceThreadFinished, "A device thread of this controller has finished");
             ctrl = *c;
             c.setStopFlag(stop);
-            this.finishPendingStarts(ctrl);
+            // 次の二つの待ちは，合わせて一つの上限
+            immutable deadline = MonoTime.currTime + commandLimit;
+            this.finishPendingStarts(ctrl, deadline);
+            // SET_PARAM・GET_PARAM は作業の列を通らないので，先に積んだ作業が済んでから実行する
+            if((cmd == Cmd.SET_PARAM || cmd == Cmd.GET_PARAM) && !this.waitQueued(cmd, ctrl, deadline)) return;
             c.processMessage(cmd, payload, respond);
         }
+    }
+
+
+    /// コントローラに積んだ作業がすべて済むのを待つ．偽なら何も実行しない（時間切れと終了の合図は TIMEOUT，終わったスレッドは ERROR）
+    private bool waitQueued(uint cmd, IController ctrl, MonoTime deadline)
+    {
+        while(ctrl.syncDeviceThreads(Duration.zero)) {      // 上限 0 は，残っているかを聞くだけ
+            if(ctrl.anyDeviceThreadFinished) {
+                report(ErrType.DEVICE_EXCEPTION, ctrl.name, "a device thread finished before the command was executed");
+                return false;
+            }
+            immutable stopping = atomicLoad(*stop);
+            if(stopping || MonoTime.currTime >= deadline) {
+                atomicStore(currentMark().timedOut, true);
+                if(!stopping) writefln("[EzSDR] command 0x%02X: queued commands did not finish within %s; not executed", cmd, commandLimit);
+                return false;
+            }
+            Thread.sleep(500.usecs);
+        }
+        return true;
     }
 
 
@@ -328,9 +352,8 @@ class MessageDispatcher
     /// このコントローラへの次の命令を積む前に（次が NOWAIT でも），NOWAIT の時刻つきの START を締める．
     /// 後始末の停止が次の命令の作業より後になると，次の START で始めたものを止めてしまう．
     /// 時間切れで締められなかったものは，この後は後始末をしない
-    private void finishPendingStarts(IController ctrl)
+    private void finishPendingStarts(IController ctrl, MonoTime deadline)
     {
-        immutable deadline = MonoTime.currTime + commandLimit;
         foreach(i; 0 .. nPending_)
             if(pending_[i].followUp && pending_[i].ctrl is ctrl) {
                 pending_[i].followUp = false;

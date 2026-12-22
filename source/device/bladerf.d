@@ -40,6 +40,10 @@ extern(C++, "bladerf_dev") nothrow @nogc
     String getParam(DeviceHandler handler, const(char)* key_, ulong keylen, const(ubyte)* info, ulong infolen);
     RxStreamerHandler getRxStreamer(const(char)*, DeviceHandler, uint index);
     TxStreamerHandler getTxStreamer(const(char)*, DeviceHandler, uint index);
+    bool hasChannelParam(TxStreamerHandler handler, ulong ch);
+    bool hasChannelParam(RxStreamerHandler handler, ulong ch);
+    bool channelParam(TxStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
+    bool channelParam(RxStreamerHandler handler, ulong ch, bool freq, const(double)* value, double* actual);
     void beginBurstTransmitImpl(TxStreamerHandler, scope const(ubyte)* optArgs, ulong optArgsLength);
     void endBurstTransmitImpl(TxStreamerHandler);
     ulong burstTransmitImpl(TxStreamerHandler, const(void**) signals, ulong sample_size, ulong num_samples);
@@ -162,8 +166,10 @@ class BladeRF : IDevice, IClockDevice
     }
 
 
-    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate
+    static class TxStreamerImpl(C) : IStreamer, IBurstTransmitter!C, ILoopTransmitter!C, IChannelRate, IParamChannel
     {
+        mixin ParamByHandler;
+
         double channelRate(size_t channel) { return .getSampleRate(cast() _dev.handler); }
 
         this(string name, shared(BladeRF) dev, TxStreamerHandler handler)
@@ -224,8 +230,10 @@ class BladeRF : IDevice, IClockDevice
     }
 
 
-    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate
+    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate, IParamChannel
     {
+        mixin ParamByHandler;
+
         double channelRate(size_t channel) { return .getSampleRate(cast() _dev.handler); }
 
         this(string name, shared(BladeRF) dev, RxStreamerHandler handler)

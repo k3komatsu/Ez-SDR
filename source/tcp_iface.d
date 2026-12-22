@@ -620,7 +620,8 @@ version(unittest)
     import core.time : MonoTime;
     import std.json : JSONValue;
     import multithread : LocalRef, localRef;
-    import device : IStreamer, IDevice;
+    import device : IStreamer, IDevice, IParamChannel;
+    import std.array : replicate;
     import types : StreamerElementType;
 
     // 最後に受けた命令を覚えるコントローラ
@@ -2175,7 +2176,9 @@ unittest // S2：DESCRIBE の形と DEV_TIME_GET
     assert(t["commands"][0]["code"].integer == 32 && t["commands"][0]["name"].str == "START" && t["commands"][0]["nowait"].type == JSONType.true_);
     assert(r["direction"].str == "rx" && r["alignSize"].integer == 10);
     assert(r["streamers"][0]["channels"][0]["rate"].type == JSONType.null_);       // レートを持たないストリーマー
-    assert(r["commands"].array.length == 5 && r["commands"][3]["name"].str == "RX_FETCH" && r["commands"][3]["nowait"].type == JSONType.false_);
+    assert(r["commands"].array.length == 7 && r["commands"][5]["name"].str == "RX_FETCH" && r["commands"][5]["nowait"].type == JSONType.false_);
+    assert(t["commands"][2]["code"].integer == 0x22 && t["commands"][2]["name"].str == "SET_PARAM" && t["commands"][2]["nowait"].type == JSONType.false_);
+    assert(r["commands"][3]["code"].integer == 0x23 && r["commands"][3]["name"].str == "GET_PARAM");
 
     p = srv.call(Cmd.DEV_TIME_GET, "D");
     assert(p.status == 0 && p.body_ == bytesOf!uint(1, 1) ~ bytesOf!long(1234) ~ bytesOf!double(1e6));
@@ -2183,4 +2186,137 @@ unittest // S2：DESCRIBE の形と DEV_TIME_GET
     // 読めない時刻は，刻みもレートも 0
     p = srv.call(Cmd.DEV_TIME_GET, "N");
     assert(p.status == 0 && p.body_ == bytesOf!uint(1, 0) ~ bytesOf!ulong(0, 0));
+}
+
+
+version(unittest)
+{
+    // 呼ばれた（チャネル，キー，値）を覚える．値は整数に丸めて返す．チャネル 1 は hasMask で引けなくできる
+    private mixin template FakeParams()
+    {
+        shared size_t nSet, nGet, lastChannel = size_t.max;
+        shared bool lastFreq, unresolved, fail;
+        double[2] freqs = [100, 101], gains = [10, 11];
+        bool hasParams(size_t ch) @nogc { return ch < numChannel && !(unresolved && ch == 1); }
+        bool setChannelParam(size_t ch, bool freq, double value, out double actual) @nogc
+        {
+            atomicStore(lastChannel, ch);
+            atomicStore(lastFreq, freq);
+            if(atomicLoad(fail)) { errlog.report(ErrType.DEVICE_EXCEPTION, "fake", "setParam failed"); return false; }
+            atomicOp!"+="(nSet, 1);
+            (freq ? freqs : gains)[ch] = cast(long) value;
+            actual = (freq ? freqs : gains)[ch];
+            return true;
+        }
+        bool getChannelParam(size_t ch, bool freq, out double value) @nogc
+        {
+            atomicStore(lastChannel, ch);
+            atomicOp!"+="(nGet, 1);
+            value = (freq ? freqs : gains)[ch];
+            return true;
+        }
+    }
+
+    private class S3Tx : S2Tx, IParamChannel
+    {
+        mixin FakeParams;
+        size_t chans;
+        this(size_t n) { super(null); chans = n; }
+        override size_t numChannelImpl() shared const @nogc { return chans; }
+    }
+
+    private class S3Rx : S2Rx, IParamChannel
+    {
+        mixin FakeParams;
+    }
+}
+
+
+unittest // S3：SET_PARAM・GET_PARAM
+{
+    import controller.cyclictx;
+    import controller.cyclicrx;
+
+    auto a = new S3Tx(2), b = new S3Tx(1);
+    auto plain = new S2Tx;
+    auto rxs = new S3Rx;
+    auto tx = new CyclicTXController!S2C();
+    tx.setup("TX", [cast(IStreamer) a, b, plain], null);
+    auto rx = new CyclicRXController!S2C();
+    rx.setup("RX", [cast(IStreamer) rxs], ["alignSize": JSONValue(10)]);
+    tx.spawnDeviceThreads();
+    rx.spawnDeviceThreads();
+    scope(exit) { tx.killDeviceThreads(2.seconds); rx.killDeviceThreads(2.seconds); }
+
+    ErrTestServer srv;
+    srv.extra = ["TX": cast(IController) tx, "RX": cast(IController) rx];
+    srv.commandLimit = 500.msecs;
+    srv.start(8101);
+    scope(exit) { atomicStore(a.block, false); srv.stopAndJoin(); }
+    errlog.resetForTest();
+
+    static double f64(const(ubyte)[] b) { assert(b.length == 8); return *cast(const(double)*) b.ptr; }
+    auto set(string t, ulong ch, string key, double v) { return srv.call(Cmd.SET_PARAM, t, bytesOf!ulong(ch) ~ str(key) ~ bytesOf!double(v)); }
+    auto get(string t, ulong ch, string key) { return srv.call(Cmd.GET_PARAM, t, bytesOf!ulong(ch) ~ str(key)); }
+
+    // 通しのチャネル番号は（ストリーマー，中の番号）になる．応答は装置から読んだ値
+    auto p = set("TX", 1, "freq", 2.5);
+    assert(p.status == 0 && f64(p.body_) == 2 && a.lastChannel == 1 && a.lastFreq && b.nSet == 0);
+    p = set("TX", 2, "gain", 7);
+    assert(p.status == 0 && f64(p.body_) == 7 && b.lastChannel == 0 && !b.lastFreq && a.nSet == 1);
+    p = get("TX", 2, "gain");
+    assert(p.status == 0 && f64(p.body_) == 7);
+    p = get("TX", 0, "freq");
+    assert(p.status == 0 && f64(p.body_) == 100 && a.lastChannel == 0);
+    p = set("RX", 0, "freq", 5);
+    assert(p.status == 0 && f64(p.body_) == 5 && rxs.nSet == 1);
+
+    // 断るものは ERROR で本体が無く，何も呼ばない
+    bool rejected(T)(T r, string message) { return r.status == 1 && r.body_.length == 0 && r.has(message); }
+    immutable calls = a.nSet + b.nSet + a.nGet + b.nGet;
+    assert(rejected(set("TX", 4, "freq", 1), "SET_PARAM: channel 4 is out of range"));
+    assert(rejected(get("TX", ulong.max, "freq"), "GET_PARAM: channel 18446744073709551615 is out of range"));
+    assert(rejected(set("TX", 0, "tx-freq", 1), `SET_PARAM: unknown key 'tx-freq' ("freq" or "gain")`));
+    assert(rejected(set("TX", 0, "freq", double.nan), "SET_PARAM: the value must be a finite number"));
+    assert(rejected(set("TX", 3, "freq", 1), "SET_PARAM: channel 3 has no settable parameters"));
+    atomicStore(a.unresolved, true);
+    assert(rejected(get("TX", 1, "gain"), "GET_PARAM: channel 1 has no settable parameters"));
+    auto params = describeStreamers([cast(IStreamer) a, plain]);
+    assert(params[0]["channels"][0]["params"].array.length == 2 && params[0]["channels"][1]["params"].array.length == 0);
+    assert(params[1]["channels"][0]["params"].array.length == 0);
+    atomicStore(a.unresolved, false);
+    foreach(bad; [null, bytesOf!ulong(0), bytesOf!ulong(0) ~ str("freq"), bytesOf!ulong(0) ~ str("freq") ~ new ubyte[9]])
+        assert(srv.call(Cmd.SET_PARAM, "TX", bad).status == 1);
+    assert(srv.call(Cmd.GET_PARAM, "TX", bytesOf!ulong(0) ~ str("freq") ~ new ubyte[8]).status == 1);
+    assert(a.nSet + b.nSet + a.nGet + b.nGet == calls);
+
+    // 装置の失敗は記録つきの ERROR
+    atomicStore(a.fail, true);
+    assert(rejected(set("TX", 0, "freq", 1), "setParam failed"));
+    atomicStore(a.fail, false);
+
+    // 積んだ作業が済むまで待つ．待ち切れなければ TIMEOUT で，あとでも実行しない
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TX", bytesOf!ulong(4) ~ (bytesOf!ulong(1) ~ bytesOf!S2C(S2C(1, 1))).replicate(4)).status == 0);
+    atomicStore(a.block, true);
+    srv.send(Cmd.START, "TX", bytesOf!ulong(0, 0), flagNoWait);
+    assert(srv.recv().status == 3);
+    immutable before = a.nSet;
+    p = set("TX", 0, "freq", 9);
+    assert(p.status == 2 && p.body_.length == 0 && a.nSet == before);
+    atomicStore(a.block, false);
+    p = set("TX", 0, "freq", 9);
+    assert(p.status == 0 && a.nSet == before + 1);
+
+    // 塞がった時刻つきの NOWAIT の START があっても，待ちは上限 1 回分
+    atomicStore(a.block, true);
+    srv.send(Cmd.START, "TX", bytesOf!ulong(1, 5), flagNoWait);
+    assert(srv.recv().status == 3);
+    immutable t0 = MonoTime.currTime;
+    assert(set("TX", 0, "freq", 9).status == 2);
+    assert(MonoTime.currTime - t0 < 900.msecs);
+
+    // 長いキーは，記録には先頭だけを入れて断る
+    atomicStore(a.block, false);
+    p = set("TX", 0, "x".replicate(1000), 1);
+    assert(p.status == 1 && p.records.length == 1);
 }

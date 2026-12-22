@@ -187,6 +187,10 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
 
 
         switch(cmd) {
+        case Cmd.SET_PARAM, Cmd.GET_PARAM:
+            this.paramCommand(cmd, payload, writer);
+            break;
+
         case Cmd.TX_SET_SIGNAL:        // 送信信号の設定
             size_t totStream = 0;
             foreach(e; _streamers) totStream += e.numChannel();
@@ -314,7 +318,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
             "direction": JSONValue("tx"),
             "sampleType": JSONValue(elementTypeName!C),
             "streamers": describeStreamers(list),
-            "commands": commandList(Cmd.START, Cmd.STOP, Cmd.TX_SET_SIGNAL),
+            "commands": commandList(Cmd.START, Cmd.STOP, Cmd.SET_PARAM, Cmd.GET_PARAM, Cmd.TX_SET_SIGNAL),
         ]);
     }
 

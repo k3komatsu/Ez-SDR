@@ -12,14 +12,15 @@ import std.socket;
 import std.json;
 import std.typecons;
 import std.traits;
-import std.algorithm : canFind;
+import std.algorithm : canFind, min;
+import std.math : isFinite;
 
 import device;
 import utils;
 import multithread;
 import types;
 import stopflag : stop_signal_called;
-import errlog : CommandMark, currentMark, setMark, retain, release, reportsFailure, report, ErrType;
+import errlog : CommandMark, currentMark, setMark, retain, release, reportsFailure, report, reportf, ErrType;
 
 
 /++
@@ -194,7 +195,7 @@ bool noWaitApplies(uint cmd) @nogc nothrow pure
 }
 
 
-/// DESCRIBE のストリーマの一覧．params（setParam で使えるキー）は，SET_PARAM が入るまで空
+/// DESCRIBE のストリーマの一覧．params は SET_PARAM で使えるキー
 JSONValue describeStreamers(IStreamer[] streamers)
 {
     JSONValue[] r;
@@ -203,7 +204,10 @@ JSONValue describeStreamers(IStreamer[] streamers)
         JSONValue[] channels;
         foreach(ch; 0 .. s.numChannel) {
             immutable v = rate is null ? 0 : rate.channelRate(ch);
-            channels ~= JSONValue(["rate": v > 0 ? JSONValue(v) : JSONValue(null), "params": JSONValue(cast(JSONValue[]) [])]);
+            auto p = cast(IParamChannel) s;
+            JSONValue[] params;
+            if(p !is null && p.hasParams(ch)) params = [JSONValue("freq"), JSONValue("gain")];
+            channels ~= JSONValue(["rate": v > 0 ? JSONValue(v) : JSONValue(null), "params": JSONValue(params)]);
         }
         r ~= JSONValue(["name": JSONValue(s.name), "channels": JSONValue(channels)]);
     }
@@ -222,6 +226,8 @@ enum Cmd : uint
     DEV_GET_PARAM = 0x1F,
     START = 0x20,
     STOP = 0x21,
+    SET_PARAM = 0x22,
+    GET_PARAM = 0x23,
     TX_SET_SIGNAL = 0x30,
     RX_REQUEST = 0x40,
     RX_FETCH = 0x41,
@@ -605,9 +611,52 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
     this() {}
 
 
-    void setup(string name, IStreamer[], JSONValue[string])
+    void setup(string name, IStreamer[] streamers, JSONValue[string])
     {
         _name = name;
+        _paramStreamers = streamers.dup;
+    }
+
+
+    /// SET_PARAM（u64 channel, 文字列 key, f64 value → f64 actual）と GET_PARAM（u64 channel, 文字列 key → f64 value）（§1.3）．
+    /// 作業の列は通さず，このスレッドから呼ぶ（積んだ作業は呼び出し側が先に待つ）．channel はストリーマーの順の通し番号
+    protected void paramCommand(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) writer)
+    {
+        immutable set = cmd == Cmd.SET_PARAM;
+        auto reader = BinaryReader(payload);
+        immutable channel = reader.tryDeserialize!ulong;
+        auto key = reader.tryDeserializeArray!char;
+        enforce(!channel.isNull && !key.isNull && reader.length == (set ? double.sizeof : 0), "Malformed payload");
+        immutable value = set ? reader.read!double : 0;
+        const(char)* verb = set ? "SET_PARAM" : "GET_PARAM";
+
+        immutable freq = key.get == "freq";
+        if(!freq && key.get != "gain") {
+            reportf(ErrType.COMMAND_REJECTED, _name, "%s: unknown key '%.*s' (\"freq\" or \"gain\")", verb, cast(int) min(key.get.length, 256), key.get.ptr);
+            return;
+        }
+        if(!isFinite(value)) {
+            reportf(ErrType.COMMAND_REJECTED, _name, "SET_PARAM: the value must be a finite number");
+            return;
+        }
+
+        size_t local = channel.get;
+        foreach(s; _paramStreamers) {
+            if(local >= s.numChannel) { local -= s.numChannel; continue; }
+
+            auto p = cast(IParamChannel) s;
+            if(p is null || !p.hasParams(local)) {
+                reportf(ErrType.COMMAND_REJECTED, _name, "%s: channel %llu has no settable parameters", verb, cast(ulong) channel.get);
+                return;
+            }
+            double actual;
+            if(set ? p.setChannelParam(local, freq, value, actual) : p.getChannelParam(local, freq, actual)) {
+                ulong[2] r = [double.sizeof, *cast(ulong*) &actual];
+                writer(cast(ubyte[]) r[]);
+            }
+            return;
+        }
+        reportf(ErrType.COMMAND_REJECTED, _name, "%s: channel %llu is out of range", verb, cast(ulong) channel.get);
     }
 
 
@@ -783,6 +832,7 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
 
   private:
     string _name;
+    IStreamer[] _paramStreamers;
     shared(CtrlThread)[] _threads;
 }
 

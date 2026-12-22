@@ -193,6 +193,37 @@ interface IKeepsSignal
 }
 
 
+/// チャネルの周波数と利得を読み書きできるストリーマー（SET_PARAM・GET_PARAM）．channel はストリーマーの中の番号で，向きはストリーマーの向き．
+/// 断る・失敗するときは，理由を記録して false
+interface IParamChannel
+{
+    /// DESCRIBE の params と，SET_PARAM・GET_PARAM を受けるか
+    bool hasParams(size_t channel) @nogc;
+
+    /// freq が偽なら利得．actual は設定したあとに装置から読んだ値
+    bool setChannelParam(size_t channel, bool freq, double value, out double actual) @nogc;
+
+    bool getChannelParam(size_t channel, bool freq, out double value) @nogc;
+}
+
+
+/// C++ の hasChannelParam・channelParam（_handler）で IParamChannel を実装する
+mixin template ParamByHandler()
+{
+    bool hasParams(size_t channel) @nogc { return .hasChannelParam(_handler, channel); }
+
+    bool setChannelParam(size_t channel, bool freq, double value, out double actual) @nogc
+    {
+        return .channelParam(_handler, channel, freq, &value, &actual);
+    }
+
+    bool getChannelParam(size_t channel, bool freq, out double value) @nogc
+    {
+        return .channelParam(_handler, channel, freq, null, &value);
+    }
+}
+
+
 /// チャネルのサンプルのレートが分かるストリーマー（DESCRIBE）
 interface IChannelRate
 {

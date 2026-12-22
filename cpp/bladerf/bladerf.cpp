@@ -425,6 +425,51 @@ static void pickChannel0(Device const& dev, ezsdr::ParamKey k, ezsdr::ParamValue
             if(c != 0) throw ezsdr::ParamReject(std::format("{} {}: channel {} is not configured for {}", verb, key, c, dir));
 }
 
+// チャネル 0 の設定と読み出し．呼び出し側が ioMtx を持つ
+static void writeChannel(Device& d, ezsdr::ParamKey k, double value, std::string_view key)
+{
+    bladerf_channel ch = k.tx ? TX0 : RX0;
+    std::string who = "channel 0";
+
+    // 装置を呼ぶ前に範囲を調べる（libbladeRF は利得を黙って範囲に丸める）
+    bladerf_range const* r = nullptr;
+    if(k.freq) {
+        check(bladerf_get_frequency_range(d.dev, ch, &r), "bladerf_get_frequency_range");
+        if(!(value >= r->min && value <= r->max))
+            throw ezsdr::ParamReject(std::format("setParam {}: {} is out of range [{}, {}] for {}", key, value, r->min, r->max, who));
+    } else {
+        check(bladerf_get_gain_range(d.dev, ch, &r), "bladerf_get_gain_range");
+        int lo, hi;
+        switch(calc::checkGain(value, r->min, r->max, r->scale, lo, hi)) {
+        case calc::GainCheck::ok: break;
+        case calc::GainCheck::notWhole: throw ezsdr::ParamReject(std::format("setParam {}: invalid value: 'value' must be a whole number", key));
+        case calc::GainCheck::outOfRange: throw ezsdr::ParamReject(std::format("setParam {}: {} is out of range [{}, {}] for {}", key, value, lo, hi, who));
+        }
+    }
+
+    std::cout << "[bladerf.cpp] setParam " << key << " = " << value << " for the channel #0" << std::endl;
+    if(k.freq) check(bladerf_set_frequency(d.dev, ch, static_cast<bladerf_frequency>(std::llround(value))), k.tx ? "bladerf_set_frequency(TX)" : "bladerf_set_frequency(RX)");
+    else {
+        // 停止中の tx-gain は覚えるだけ（次の開始で装置に書く）
+        if(!k.tx || d.txLive) check(bladerf_set_gain(d.dev, ch, static_cast<bladerf_gain>(value)), k.tx ? "bladerf_set_gain(TX)" : "bladerf_set_gain(RX)");
+        if(k.tx) d.txGain = static_cast<bladerf_gain>(value);
+    }
+}
+
+// 停止中の装置の TX の利得は下限なので，tx-gain は指定した値を返す．ほかは装置から読む
+static double readChannel(Device& d, ezsdr::ParamKey k)
+{
+    bladerf_channel ch = k.tx ? TX0 : RX0;
+    if(k.freq) {
+        bladerf_frequency f = 0;
+        check(bladerf_get_frequency(d.dev, ch, &f), k.tx ? "bladerf_get_frequency(TX)" : "bladerf_get_frequency(RX)");
+        return static_cast<double>(f);
+    }
+    bladerf_gain g = d.txGain;
+    if(!k.tx || d.txLive) check(bladerf_get_gain(d.dev, ch, &g), k.tx ? "bladerf_get_gain(TX)" : "bladerf_get_gain(RX)");
+    return static_cast<double>(g);
+}
+
 static void setParamImpl(Device* dev, std::string_view key, std::string_view jsonstr)
 {
     if(key == "set_time_unknown_pps_to_zero") {
@@ -443,32 +488,7 @@ static void setParamImpl(Device* dev, std::string_view key, std::string_view jso
         auto pv = ezsdr::parseParamValue(key, jsonstr, "for-channels");
         pickChannel0(*dev, *k, &pv, key, "setParam");
         std::lock_guard<std::mutex> io(dev->ioMtx);     // 範囲の照会から設定まで，受信スレッドの時刻の取得と直列にする
-        bladerf_channel ch = k->tx ? TX0 : RX0;
-        std::string who = "channel 0";
-
-        // 装置を呼ぶ前に範囲を調べる（libbladeRF は利得を黙って範囲に丸める）
-        bladerf_range const* r = nullptr;
-        if(k->freq) {
-            check(bladerf_get_frequency_range(dev->dev, ch, &r), "bladerf_get_frequency_range");
-            if(!(pv.value >= r->min && pv.value <= r->max))
-                throw ezsdr::ParamReject(std::format("setParam {}: {} is out of range [{}, {}] for {}", key, pv.value, r->min, r->max, who));
-        } else {
-            check(bladerf_get_gain_range(dev->dev, ch, &r), "bladerf_get_gain_range");
-            int lo, hi;
-            switch(calc::checkGain(pv.value, r->min, r->max, r->scale, lo, hi)) {
-            case calc::GainCheck::ok: break;
-            case calc::GainCheck::notWhole: throw ezsdr::ParamReject(std::format("setParam {}: invalid value: 'value' must be a whole number", key));
-            case calc::GainCheck::outOfRange: throw ezsdr::ParamReject(std::format("setParam {}: {} is out of range [{}, {}] for {}", key, pv.value, lo, hi, who));
-            }
-        }
-
-        std::cout << "[bladerf.cpp] setParam " << key << " = " << pv.value << " for the channel #0" << std::endl;
-        if(k->freq) check(bladerf_set_frequency(dev->dev, ch, static_cast<bladerf_frequency>(std::llround(pv.value))), k->tx ? "bladerf_set_frequency(TX)" : "bladerf_set_frequency(RX)");
-        else {
-            // 停止中の tx-gain は覚えるだけ（次の開始で装置に書く）
-            if(!k->tx || dev->txLive) check(bladerf_set_gain(dev->dev, ch, static_cast<bladerf_gain>(pv.value)), k->tx ? "bladerf_set_gain(TX)" : "bladerf_set_gain(RX)");
-            if(k->tx) dev->txGain = static_cast<bladerf_gain>(pv.value);
-        }
+        writeChannel(*dev, *k, pv.value, key);
     }
 }
 
@@ -492,17 +512,8 @@ static nlohmann::json getParamImpl(Device* dev, std::string_view key)
     if(!k) throw ezsdr::ParamReject(std::format("getParam: unknown key '{}'", key));
     pickChannel0(*dev, *k, nullptr, key, "getParam");
     std::lock_guard<std::mutex> io(dev->ioMtx);
-    bladerf_channel ch = k->tx ? TX0 : RX0;
     value = nlohmann::json::object();
-    if(k->freq) {
-        bladerf_frequency f = 0;
-        check(bladerf_get_frequency(dev->dev, ch, &f), k->tx ? "bladerf_get_frequency(TX)" : "bladerf_get_frequency(RX)");
-        value["0"] = static_cast<double>(f);
-    } else {
-        bladerf_gain g = dev->txGain;
-        if(!k->tx) check(bladerf_get_gain(dev->dev, ch, &g), "bladerf_get_gain(RX)");
-        value["0"] = static_cast<double>(g);
-    }
+    value["0"] = readChannel(*dev, *k);
     return value;
 }
 
@@ -520,6 +531,39 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
 
 
 // ---- 受信 ----
+
+// SET_PARAM（value がある）と GET_PARAM（value が null）．ストリーマーのチャネルは装置のチャネル 0 だけ
+static bool channelParamImpl(Device& d, ezsdr::ParamKey k, double const* value, double* actual)
+{
+    char const* verb = value ? "setParam" : "getParam";
+    try {
+        auto key = std::string(k.tx ? "tx-" : "rx-") + (k.freq ? "freq" : "gain");
+        pickChannel0(d, k, nullptr, key, verb);
+        std::lock_guard<std::mutex> io(d.ioMtx);
+        if(value) writeChannel(d, k, *value, key);
+        *actual = readChannel(d, k);
+        return true;
+    }
+    catch(ezsdr::ParamReject const& e) { reportFailure(ezsdr::COMMAND_REJECTED, d.name, "[bladerf.cpp] ", e.what()); }
+    catch(DeviceCallError const& e) { reportFailure(ezsdr::DEVICE_ERROR, d.name, "[bladerf.cpp] ", e.what()); }
+    catch(std::exception const& e) { std::cout << "[bladerf.cpp] " << verb << " failed: " << e.what() << std::endl; reportException(d.name, verb, e.what()); }
+    catch(...) { std::cout << "[bladerf.cpp] " << verb << " failed: unknown exception" << std::endl; reportException(d.name, verb, "unknown exception"); }
+    return false;
+}
+
+bool hasChannelParam(TxStreamerHandler handler, uint64_t ch) { return ch == 0 && handler.streamer->dev->hasTx; }
+bool hasChannelParam(RxStreamerHandler handler, uint64_t ch) { return ch == 0 && handler.streamer->dev->hasRx; }
+
+bool channelParam(TxStreamerHandler handler, uint64_t, bool freq, double const* value, double* actual)
+{
+    return channelParamImpl(*handler.streamer->dev, ezsdr::ParamKey{true, freq}, value, actual);
+}
+
+bool channelParam(RxStreamerHandler handler, uint64_t, bool freq, double const* value, double* actual)
+{
+    return channelParamImpl(*handler.streamer->dev, ezsdr::ParamKey{false, freq}, value, actual);
+}
+
 
 static void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* optArgs, uint64_t optArgsLength)
 {

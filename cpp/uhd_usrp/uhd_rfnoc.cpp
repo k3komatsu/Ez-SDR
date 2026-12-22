@@ -191,12 +191,14 @@ UpstreamRadio findUpstreamRadio(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPor
 }
 
 
-// startから下流をたどり，チャネルのサンプルのレートを返す（DUC の入力，無ければ Radio）．たどれなければ 0
-double downstreamRate(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPort cur)
+// startから下流をたどり，Radio のポートを返す．分岐がある（出力が複数のブロック）か，8 段を超えるか，つながっていなければ無し．
+// duc には途中の最初の DUC のポートを入れる
+std::optional<BlockAndPort> findDownstreamRadio(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPort cur, std::optional<BlockAndPort>* duc = nullptr)
 {
     for(size_t hop = 0; hop <= 8; ++hop) {
-        if(cur.id.match("DUC")) return graph->get_block<uhd::rfnoc::duc_block_control>(cur.id)->get_input_rate(cur.port);
-        if(cur.id.match("Radio")) return graph->get_block<uhd::rfnoc::radio_control>(cur.id)->get_rate();
+        if(cur.id.match("Radio")) return cur;
+        if(cur.id.match("SplitStream")) break;
+        if(cur.id.match("DUC") && duc && !*duc) *duc = cur;
 
         auto edges = graph->enumerate_active_connections();
         auto it = std::find_if(edges.begin(), edges.end(), [&](auto const& e){
@@ -205,12 +207,36 @@ double downstreamRate(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPort cur)
         if(it == edges.end()) break;
         cur = BlockAndPort{uhd::rfnoc::block_id_t(it->dst_blockid), static_cast<uint32_t>(it->dst_port)};
     }
-    return 0;
+    return std::nullopt;
 }
+
+
+// チャネルのサンプルのレート（DUC の入力，無ければ Radio）．たどれなければ 0
+double downstreamRate(uhd::rfnoc::rfnoc_graph::sptr graph, BlockAndPort cur)
+{
+    std::optional<BlockAndPort> duc;
+    auto radio = findDownstreamRadio(graph, cur, &duc);
+    if(duc) return graph->get_block<uhd::rfnoc::duc_block_control>(duc->id)->get_input_rate(duc->port);
+    return radio ? graph->get_block<uhd::rfnoc::radio_control>(radio->id)->get_rate() : 0;
+}
+
+
+// setParam・getParam の対象の Radio のポート．label は設定の "for" に書かれた文字列（getParam のキー）
+struct RadioTarget
+{
+    std::string label;
+    BlockAndPort bap;
+};
+
+
+struct Device;
 
 
 struct Streamer
 {
+    Device* dev = nullptr;
+    // チャネルごとの SET_PARAM の対象．Radio をたどれないか，起動時にその向きに設定していないポートは無し
+    std::vector<std::optional<RadioTarget>> radios;
     uhd::rfnoc::rfnoc_graph::sptr rateGraph;    // レートをたどるグラフと，チャネルごとの出発点（ストリーマーがつないだブロック）
     std::vector<BlockAndPort> ends;
     std::string name;   // "{Device}:{TX|RX}:{Index}"。エラー記録の出どころ
@@ -908,14 +934,6 @@ struct RxReplayStreamer : Streamer
 };
 
 
-// setParam・getParam の対象の Radio のポート．label は設定の "for" に書かれた文字列（getParam のキー）
-struct RadioTarget
-{
-    std::string label;
-    BlockAndPort bap;
-};
-
-
 struct Device
 {
     std::string name;
@@ -1534,6 +1552,84 @@ double getChannelRate(RxDefaultStreamerHandler handler, uint64_t ch) { return rx
 double getChannelRate(RxReplayStreamerHandler handler, uint64_t ch) { return rxChannelRate(*handler.streamer, ch); }
 
 
+// 周波数は起動時と同じく Radio の周波数だけを合わせる（DDC・DUC は触らない）
+static void applyParam(uhd::rfnoc::radio_control& radio, uint32_t port, ezsdr::ParamKey k, double value)
+{
+    if(k.freq) { if(k.tx) radio.set_tx_frequency(value, port); else radio.set_rx_frequency(value, port); }
+    else       { if(k.tx) radio.set_tx_gain(value, port);      else radio.set_rx_gain(value, port); }
+}
+
+
+static double readParam(uhd::rfnoc::radio_control& radio, uint32_t port, ezsdr::ParamKey k)
+{
+    return k.freq ? (k.tx ? radio.get_tx_frequency(port) : radio.get_rx_frequency(port))
+                  : (k.tx ? radio.get_tx_gain(port) : radio.get_rx_gain(port));
+}
+
+
+// チャネルごとの SET_PARAM の対象を，送信は下流へ，受信は上流へグラフをたどって引く．引けなくても起動は止めない
+static void resolveRadios(Device& dev, Streamer& s, bool tx)
+{
+    s.dev = &dev;
+    s.radios.assign(s.ends.size(), std::nullopt);
+    auto const& configured = tx ? dev.txRadios : dev.rxRadios;
+    for(size_t i = 0; i < s.ends.size(); ++i) {
+        try {
+            std::optional<BlockAndPort> bap;
+            if(tx) bap = findDownstreamRadio(s.rateGraph, s.ends[i]);
+            else {
+                auto up = findUpstreamRadio(s.rateGraph, s.ends[i]);
+                bap = BlockAndPort{up.radio->get_block_id(), static_cast<uint32_t>(up.radio_chan)};
+            }
+            if(!bap) continue;
+            auto it = configured.find({bap->id.to_string(), bap->port});
+            if(it != configured.end()) s.radios[i] = it->second;
+        }
+        catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] channel " << i << " has no settable Radio: " << e.what() << std::endl; }
+    }
+}
+
+
+// SET_PARAM（value がある）と GET_PARAM（value が null）の 1 チャネル分．actual は Radio から読んだ値
+static bool channelParamImpl(Streamer const& s, uint64_t ch, ezsdr::ParamKey k, double const* value, double* actual)
+{
+    Device& dev = *s.dev;
+    char const* verb = value ? "setParam" : "getParam";
+    try {
+        auto const& t = s.radios.at(ch).value();     // hasChannelParam を確かめてから呼ばれる
+        auto key = std::string(k.tx ? "tx-" : "rx-") + (k.freq ? "freq" : "gain");
+
+        std::shared_lock<std::shared_mutex> lock(dev.timemtx);
+        auto radio = dev.graph->get_block<uhd::rfnoc::radio_control>(t.bap.id);
+        auto port = t.bap.port;
+        if(value) {
+            if(k.freq) ezsdr::checkParamRange(key, *value, k.tx ? radio->get_tx_frequency_range(port) : radio->get_rx_frequency_range(port), t.label);
+            else       ezsdr::checkParamRange(key, *value, k.tx ? radio->get_tx_gain_range(port) : radio->get_rx_gain_range(port), t.label);
+            std::cout << "[uhd_rfnoc.cpp] SET_PARAM " << key << " = " << *value << " for " << t.label << std::endl;
+            applyParam(*radio, port, k, *value);
+        }
+        *actual = readParam(*radio, port, k);
+        return true;
+    }
+    catch(ezsdr::ParamReject const& e) { reportFailure(ezsdr::COMMAND_REJECTED, dev.name, "[uhd_rfnoc.cpp] ", e.what()); }
+    catch(std::exception const& e) { std::cout << "[uhd_rfnoc.cpp] " << verb << " failed: " << e.what() << std::endl; reportException(dev.name, verb, e.what()); }
+    catch(...) { std::cout << "[uhd_rfnoc.cpp] " << verb << " failed: unknown exception" << std::endl; reportException(dev.name, verb, "unknown exception"); }
+    return false;
+}
+
+
+static bool hasParam(Streamer const& s, uint64_t ch) { return ch < s.radios.size() && s.radios[ch].has_value(); }
+
+bool hasChannelParam(TxReplayStreamerHandler handler, uint64_t ch) { return hasParam(*handler.streamer, ch); }
+bool channelParam(TxReplayStreamerHandler handler, uint64_t ch, bool freq, double const* value, double* actual) { return channelParamImpl(*handler.streamer, ch, ezsdr::ParamKey{true, freq}, value, actual); }
+bool hasChannelParam(TxDefaultStreamerHandler handler, uint64_t ch) { return hasParam(*handler.streamer, ch); }
+bool channelParam(TxDefaultStreamerHandler handler, uint64_t ch, bool freq, double const* value, double* actual) { return channelParamImpl(*handler.streamer, ch, ezsdr::ParamKey{true, freq}, value, actual); }
+bool hasChannelParam(RxDefaultStreamerHandler handler, uint64_t ch) { return hasParam(*handler.streamer, ch); }
+bool channelParam(RxDefaultStreamerHandler handler, uint64_t ch, bool freq, double const* value, double* actual) { return channelParamImpl(*handler.streamer, ch, ezsdr::ParamKey{false, freq}, value, actual); }
+bool hasChannelParam(RxReplayStreamerHandler handler, uint64_t ch) { return hasParam(*handler.streamer, ch); }
+bool channelParam(RxReplayStreamerHandler handler, uint64_t ch, bool freq, double const* value, double* actual) { return channelParamImpl(*handler.streamer, ch, ezsdr::ParamKey{false, freq}, value, actual); }
+
+
 // streamers[index] を T として返す．範囲外と種類の違いは例外にする（getXxxStreamer が止める）
 template<class T, class V>
 static T* pickStreamer(V& v, uint32_t index, char const* name, char const* kind)
@@ -1555,6 +1651,7 @@ TxReplayStreamerHandler getTxReplayStreamer(char const* name, DeviceHandler hand
     try {
         TxReplayStreamerHandler h;
         h.streamer = pickStreamer<TxReplayStreamer>(handler.dev->tx_streamer_objects, index, name, "tx");
+        resolveRadios(*handler.dev, *h.streamer, true);
         return h;
     }
     catch(...) { ezsdr::setSetupErrorFromCurrent(); }
@@ -1568,6 +1665,7 @@ TxDefaultStreamerHandler getTxDefaultStreamer(char const* name, DeviceHandler ha
     try {
         TxDefaultStreamerHandler h;
         h.streamer = pickStreamer<TxDefaultStreamer>(handler.dev->tx_streamer_objects, index, name, "tx");
+        resolveRadios(*handler.dev, *h.streamer, true);
         return h;
     }
     catch(...) { ezsdr::setSetupErrorFromCurrent(); }
@@ -1581,6 +1679,7 @@ RxDefaultStreamerHandler getRxDefaultStreamer(char const* name, DeviceHandler ha
     try {
         RxDefaultStreamerHandler h;
         h.streamer = pickStreamer<RxDefaultStreamer>(handler.dev->rx_streamer_objects, index, name, "rx");
+        resolveRadios(*handler.dev, *h.streamer, false);
         return h;
     }
     catch(...) { ezsdr::setSetupErrorFromCurrent(); }
@@ -1594,6 +1693,7 @@ RxReplayStreamerHandler getRxReplayStreamer(char const* name, DeviceHandler hand
     try {
         RxReplayStreamerHandler h;
         h.streamer = pickStreamer<RxReplayStreamer>(handler.dev->rx_streamer_objects, index, name, "rx");
+        resolveRadios(*handler.dev, *h.streamer, false);
         return h;
     }
     catch(...) { ezsdr::setSetupErrorFromCurrent(); }
@@ -1752,9 +1852,7 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
                 auto& radio = radios[i];
                 auto port = targets[i].bap.port;
                 std::cout << "[uhd_rfnoc.cpp] setParam " << key << " = " << pv.value << " for " << targets[i].label << std::endl;
-                // 周波数は起動時と同じく Radio の周波数だけを合わせる（DDC・DUC は触らない）
-                if(k->freq) { if(k->tx) radio->set_tx_frequency(pv.value, port); else radio->set_rx_frequency(pv.value, port); }
-                else        { if(k->tx) radio->set_tx_gain(pv.value, port);      else radio->set_rx_gain(pv.value, port); }
+                applyParam(*radio, port, *k, pv.value);
             }
         }
     }
@@ -1786,8 +1884,7 @@ ezsdr::String getParam(DeviceHandler handler, char const* key_, ulong keylen, ui
             value = nlohmann::json::object();
             for(auto& t: targets) {
                 auto radio = dev->graph->get_block<uhd::rfnoc::radio_control>(t.bap.id);
-                value[t.label] = k->freq ? (k->tx ? radio->get_tx_frequency(t.bap.port) : radio->get_rx_frequency(t.bap.port))
-                                         : (k->tx ? radio->get_tx_gain(t.bap.port) : radio->get_rx_gain(t.bap.port));
+                value[t.label] = readParam(*radio, t.bap.port, *k);
             }
         }
 
