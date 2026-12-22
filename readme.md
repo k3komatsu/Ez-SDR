@@ -1,5 +1,8 @@
 # Ez-SDR(v3)
 
+> **このブランチ（`master`）は v3.1 の開発中です。** v3.1 は，v3.0 とのプロトコルの互換がありません．v3.0 を使う方は，[`v3.0` ブランチ](https://github.com/k3komatsu/Ez-SDR/tree/v3.0)か，[リリースした v3.0.x](https://github.com/k3komatsu/Ez-SDR/releases)のイメージ（`ghcr.io/k3komatsu/ezsdr`）を使ってください．
+> 開発の途中では，Python の API が入るまで，`master` の `client/examples/` は動かなくなります．
+
 ## まずは試してみる
 
 Ez-SDRではビルド済みDockerイメージを配布していますので，Dockerがインストール済みの環境で簡単に試すことができます．
