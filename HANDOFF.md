@@ -19,7 +19,7 @@
 
 ## 2. 次の作業の候補（どれから行うかはオーナーが決める）
 
-v3.0.29 のあと master に入れたもの（未リリース。`changelog/unreleased.md`）：#44（197f7bb）、#42 と #30 の時刻合わせの競合（81bf492）、#41（6de30fe）、`syncUSRPLoopTXRX()` が全デバイスを待つ（46efd37）、HackRF・bladeRF の直し（下）。どれもレビューを通し、UHD 4.7〜4.11 で `dub test` が通っている。
+**v3.0.30 としてリリースした**（2026-12-22、変更の説明は `changelog/v3.0.30.md`）。#44、#42 と #30 の時刻合わせの競合、#41、`tryReceive()`、`batch()`、#43、HackRF・bladeRF の直しが入っている。これからの変更は `changelog/unreleased.md` に書く。
 
 | 内容 | 状態 |
 |---|---|
