@@ -1,0 +1,40 @@
+{
+    "version": 3,
+    "devices": {
+        "HackRF_0": {
+            "type": "HackRF",
+            "mode": "TX",
+            "serial": "<送信する HackRF のシリアル番号>",
+            "rate": 20000000.0,
+            "freq": 2400000000.0,
+            "useRFAmp": false,
+            "useANTPwr": false,
+            "gain": 0
+        },
+        "HackRF_1": {
+            "type": "HackRF",
+            "mode": "RX",
+            "serial": "<受信する HackRF のシリアル番号>",
+            "rate": 20000000.0,
+            "freq": 2400000000.0,
+            "useRFAmp": false,
+            "useANTPwr": false,
+            "gain": 16
+        }
+    },
+    "controllers": {
+        "TX0": {
+            "type": "CyclicTX:ComplexInt8",
+            "streamers": [
+                "HackRF_0"
+            ]
+        },
+        "RX0": {
+            "type": "CyclicRX:ComplexInt8",
+            "streamers": [
+                "HackRF_1"
+            ]
+        }
+    },
+    "port": 8888
+}

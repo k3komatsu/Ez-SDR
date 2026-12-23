@@ -1,0 +1,68 @@
+{
+    "version": 3,
+    "devices": {
+        "USRP_TX0": {
+            "type": "USRP_TX_LoopDRAM",
+            "args": "addr0=192.168.40.36",
+            "timeref": [
+                "internal"
+            ],
+            "clockref": [
+                "internal"
+            ],
+            "tx-streamers": [
+                {
+                    "tx_args": [
+                        "",
+                        ""
+                    ],
+                    "radio_id": [
+                        0,
+                        1
+                    ],
+                    "radio_ch": [
+                        0,
+                        0
+                    ],
+                    "replay_id": [
+                        0,
+                        0
+                    ],
+                    "replay_ch": [
+                        0,
+                        1
+                    ],
+                    "rate": [
+                        200000000.0,
+                        200000000.0
+                    ],
+                    "freq": [
+                        2400000000.0,
+                        2400000000.0
+                    ],
+                    "gain": [
+                        0,
+                        0
+                    ],
+                    "ant": [
+                        "",
+                        ""
+                    ],
+                    "bw": [
+                        200000000.0,
+                        200000000.0
+                    ]
+                }
+            ]
+        }
+    },
+    "controllers": {
+        "TX0": {
+            "type": "CyclicTX",
+            "streamers": [
+                "USRP_TX0:0"
+            ]
+        }
+    },
+    "port": 8888
+}

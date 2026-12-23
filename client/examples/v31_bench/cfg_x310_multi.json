@@ -1,0 +1,78 @@
+{
+    "version": 3,
+    "devices": {
+        "USRP0": {
+            "type": "MultiUSRP",
+            "mode": "TRX",
+            "args": "addr0=192.168.40.36",
+            "timeref": [
+                "internal"
+            ],
+            "clockref": [
+                "internal"
+            ],
+            "tx-subdev": [
+                "A:0 B:0"
+            ],
+            "rx-subdev": [
+                "A:0 B:0"
+            ],
+            "tx-channels": [
+                {
+                    "for-channels": [
+                        0,
+                        1
+                    ],
+                    "rate": 10000000.0,
+                    "freq": 2400000000.0,
+                    "gain": 0,
+                    "ant": "TX/RX"
+                }
+            ],
+            "rx-channels": [
+                {
+                    "for-channels": [
+                        0,
+                        1
+                    ],
+                    "rate": 10000000.0,
+                    "freq": 2400000000.0,
+                    "gain": 0,
+                    "ant": "RX2"
+                }
+            ],
+            "tx-streamers": [
+                {
+                    "channels": [
+                        0,
+                        1
+                    ]
+                }
+            ],
+            "rx-streamers": [
+                {
+                    "channels": [
+                        0,
+                        1
+                    ]
+                }
+            ]
+        }
+    },
+    "controllers": {
+        "TX0": {
+            "type": "CyclicTX",
+            "streamers": [
+                "USRP0:TX:0"
+            ]
+        },
+        "RX0": {
+            "type": "CyclicRX",
+            "streamers": [
+                "USRP0:RX:0"
+            ],
+            "alignSize": 4096
+        }
+    },
+    "port": 8888
+}

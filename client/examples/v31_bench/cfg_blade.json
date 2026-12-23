@@ -1,0 +1,33 @@
+{
+    "version": 3,
+    "devices": {
+        "BLADE0": {
+            "type": "BladeRF",
+            "serial": "<bladeRFのシリアル番号（bladeRF-cli -p で読む）>",
+            "rate": 10000000.0,
+            "tx-freq": 2450000000.0,
+            "tx-gain": 20,
+            "tx-bw": 10000000.0,
+            "rx-freq": 2450000000.0,
+            "rx-gain": 30,
+            "rx-bw": 10000000.0,
+            "srvfmt": "ComplexFloat32"
+        }
+    },
+    "controllers": {
+        "TX0": {
+            "type": "CyclicTX",
+            "streamers": [
+                "BLADE0:TX:0"
+            ]
+        },
+        "RX0": {
+            "type": "CyclicRX",
+            "streamers": [
+                "BLADE0:RX:0"
+            ],
+            "alignSize": 4096
+        }
+    },
+    "port": 8888
+}
