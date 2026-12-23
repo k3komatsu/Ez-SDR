@@ -245,8 +245,8 @@ class Bench:
                 r.append((x["name"], i, ch["rate"], ch["params"]))
         return r
 
-    def start(self, ctrl, at=None):
-        r = self.call(START, ctrl, struct.pack("<QQ", at is not None, int(round((at or 0) * 1e9))))
+    def start(self, ctrl, at=None, want=ezsdr.OK):
+        r = self.call(START, ctrl, struct.pack("<QQ", at is not None, int(round((at or 0) * 1e9))), want=want)
         return r.cmdSeq, parse_entries(r.body, 4)    # wasRunning, action, timeUse, 予備
 
     def stop(self, ctrl):
@@ -292,11 +292,27 @@ class Bench:
             raise RuntimeError("RX_FETCH returned no usable result")
         return res[0]["parts"]
 
+    def fetch_for(self, ctrl, req):
+        """要求 req の結果を取る．前の要求の残りの結果は捨てる"""
+        for _ in range(64):
+            _, res = self.fetch(ctrl)
+            if not res or res[0]["req"] == req:
+                return res
+            print(f"  dropped a stale result of request {res[0]['req']}")
+        return []
+
+    def multi(self, ctrl):
+        """UHD の 2 チャネル以上の受信ストリーマは時刻なしで開始できない（起動時は止まっていて，時刻なしの START は失敗する）"""
+        return bool(self.types & set(USRP)) and any(len(x["channels"]) > 1 for x in ctrl["streamers"])
+
+    def drain(self, ctrl):
+        """残っている受信要求と結果を出し切る（受信を開始し，印の要求の結果まで取る）"""
+        self.start(ctrl["name"], self.now() + 1.0 if self.multi(ctrl) else None)
+        self.capture(ctrl, 16)
+
     def capture(self, ctrl, n):
         """(Part の一覧, 全チャネル)"""
-        self.request(ctrl, n)
-        _, res = self.fetch(ctrl)
-        parts = self.parts(res)
+        parts = self.parts(self.fetch_for(ctrl, self.request(ctrl, n)))
         return parts, [x for p in parts for x in p["channels"]]
 
     def time(self, dev):
@@ -319,10 +335,10 @@ class Bench:
 # ---- 送信しない手順 ----
 
 def check_start(b, ctrl, at, action, what):
-    seq, e = b.start(ctrl["name"], at)
+    seq, e = b.start(ctrl["name"], at, ezsdr.ERROR if action == 3 else ezsdr.OK)
     n = len(ctrl["streamers"])
     use = 0 if at is None else (b.base or 3)
-    was = int(action in (0, 2))
+    was = int(action in (0, 2))     # 3（失敗）は，止まっている所からだけ使う
     verdict(len(e) == n and all(x[0] == was and x[1] == action and x[2] == (use if action in (1, 2) else 0) for x in e),
             f"{what} {ctrl['name']}: entries {e} (expected {n} x wasRunning {was}, action {action}, timeUse {use if action else 0})")
     return seq
@@ -390,15 +406,19 @@ def cmd_notx(a, b):
     # S2：START・STOP の本体（受信だけ）と，止まっている受信への RX_FETCH
     for x in b.rx:
         name, n = x["name"], len(x["streamers"])
+        multi = b.multi(x)
         st = b.stop(name)
-        verdict(len(st) == n and all(e == (1, 0) for e in st), f"STOP running {name}: {st} (expected {n} x (wasRunning 1, stopped))")
+        boot = (int(not multi), 0)      # 起動直後の受信
+        verdict(len(st) == n and all(e == boot for e in st), f"STOP {name} after boot: {st} (expected {n} x {boot})")
         st = b.stop(name)
         verdict(len(st) == n and all(e == (0, 0) for e in st), f"STOP stopped {name}: {st}")
         req = b.request(x, 8192)
         r, res = b.fetch(x, want=ezsdr.ERROR)
         verdict(res == [] and [y.type for y in r.records] == ["COMMAND_REJECTED"], f"RX_FETCH while stopped on {name}: ERROR, no result")
-        seq = check_start(b, x, None, 1, "START stopped")
-        _, res = b.fetch(x)
+        if multi:
+            check_start(b, x, None, 3, "untimed START of a multi-channel streamer")
+        seq = check_start(b, x, b.now() + 1.0 if multi else None, 1, "START stopped")
+        res = b.fetch_for(x, req)
         verdict(bool(res) and res[0]["status"] == 0 and res[0]["req"] == req and all(p["startSeq"] == seq for p in res[0]["parts"]),
                 f"{name}: the kept request is recorded after START (request {req}, result {[(r['req'], [p['startSeq'] for p in r['parts']]) for r in res]})")
         check_start(b, x, None, 0, "untimed START running")
@@ -561,6 +581,7 @@ def cmd_tx(a, b):
                     restore(b, name, ch, {"freq": cfg[True, "freq"]})
 
     if b.base:  # 時刻のある装置：受信の d サンプル後に送信が始まる
+        b.drain(rx)     # 残った要求があると，立ち上がりの位置がずれる
         b.stop_all(b.rx)
         b.sync_time()
         print("-- stopped -> RX_REQUEST -> timed START (RX at T, TX at T + 2 ms)")
@@ -569,7 +590,7 @@ def cmd_tx(a, b):
         check_start(b, rx, at, 1, "timed START")
         for t in b.tx:
             check_start(b, t, at + D_SEC, 1, "timed START")
-        _, res = b.fetch(rx)
+        res = b.fetch_for(rx, req)
         parts = b.parts(res)
         verdict(res[0]["req"] == req, "the request issued before START is the one recorded")
         onset_check(b, [x for p in parts for x in p["channels"]], d)

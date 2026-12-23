@@ -50,6 +50,7 @@ sed '0,/"internal"/s//"external"/' cfg_x310_replay.json > cfg_tr_ext.json  # --t
 | S1b | `NOWAIT` が `ACCEPTED`，`WAIT` の Entry が `cmdSeq` 順に `OK`．2 本の書き込み（各 `--n` サンプル）が，順に送る場合の 0.8 倍より短い |
 | `DESCRIBE` | 全チャネルのレートが null でなく `--rate` に等しい．`timeBase` が `--timebase` のとおり（bladeRF は local，HackRF は none） |
 | `START`・`STOP` | 応答の欄がストリーマの数だけある．`wasRunning`・`action`・`timeUse` が表（§1.5）のとおり |
+| 2 チャネルの受信ストリーマ（USRP） | 時刻なしでは開始できない（UHD の制約）．起動直後は止まっていて，時刻なしの `START` は `ERROR`（`action` 3）．下の受信の試験は時刻つきの `START` で行う（ログの `DEVICE_EXCEPTION ... fail to time align` は期待どおり） |
 | `RX_FETCH` | 止まっている受信では `ERROR` で結果 0 件．`START` のあと，残った要求が録れて，`startSeq` がその `START` の `cmdSeq` |
 | `DEV_TIME_GET` | 時刻合わせのあと 0〜3 秒で，1 秒で 1 秒ぶん（±50 ms）進む．bladeRF は時刻つきの開始の前は無効．HackRF は基準 0 で無効 |
 | 時刻つきの受信の開始 | 止まった受信（`action` 1）と動いている受信（`action` 2）で，遅刻の記録が無い．USRP は `startTick ÷ tickRate` が頼んだ時刻（±1 µs） |
