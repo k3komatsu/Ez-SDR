@@ -779,6 +779,9 @@ version(unittest)
 
         void startServer(ushort port)
         {
+            // 本体と同じく GC を止める．GC の合図で receive が EINTR になると，サーバは接続を切る
+            import core.memory : GC;
+            GC.disable();
             ctrl = new ErrTestController();
             work = new WorkController();
             work.setup("WORK", null, null);
@@ -862,6 +865,8 @@ version(unittest)
             th.join();
             work.killDeviceThreads(2.seconds);
             work2.killDeviceThreads(2.seconds);
+            import core.memory : GC;
+            GC.enable();
         }
 
         void send(uint cmd, string target, const(ubyte)[] payload = null, uint flags = 0)
