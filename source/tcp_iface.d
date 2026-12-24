@@ -1520,7 +1520,7 @@ unittest // 少しずつでも読んでいれば，合計が時間切れより�
 version(unittest)
 {
     import device : ILoopTransmitter, IGridRestartReceiver, IAlignedCaptureReceiver, IClockDevice, IZeroTimeIgnored,
-                    IChannelRate, IKeepsSignal, TimeBase, GridStart;
+                    IChannelRate, IKeepsSignal, TimeBase, GridStart, CaptureTime, IRxTiming;
 
     private alias S2C = Complex!float;
 
@@ -1582,7 +1582,7 @@ version(unittest)
     }
 
     // サンプルの値は (開始からの番号, 何回目の開始か)
-    private class S2Rx : IGridRestartReceiver!S2C
+    private class S2Rx : IGridRestartReceiver!S2C, IRxTiming
     {
         shared size_t nStart, nStop;
         shared bool flow = true, failStart, failStop;
@@ -1590,6 +1590,7 @@ version(unittest)
         ulong idx, startNo;
         long timedAt;
         bool firstPending;
+        ulong readAt;       // 直前の読みの先頭の番号（1 サンプル = 1 刻み）
         string nameImpl() shared const @nogc { return "S2Rx"; }
         StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
         shared(IDevice) device() shared @nogc { return null; }
@@ -1601,7 +1602,7 @@ version(unittest)
             idx = 0;
             ++startNo;
             firstPending = q.length == 20;
-            if(firstPending) timedAt = *cast(const(long)*) (q.ptr + 12);
+            timedAt = firstPending ? *cast(const(long)*) (q.ptr + 12) : 0;
         }
         void stopContinuousReceive(scope const(ubyte)[]) @nogc
         {
@@ -1615,9 +1616,11 @@ version(unittest)
             size_t n = !atomicLoad(flow) || idx >= lim ? 0 : (bufs[0].length < 4 ? bufs[0].length : 4);
             if(n > lim - idx) n = cast(size_t) (lim - idx);
             foreach(j; 0 .. n) bufs[0][j] = S2C(idx + j, startNo);
+            readAt = idx;
             idx += n;
             rx[] = n;
         }
+        bool lastRxTick(double, out long tick) @nogc { tick = timedAt + cast(long) readAt; return true; }
         bool takeLate() @nogc { return false; }
         bool stopForRegrid() @nogc { return true; }
         bool gridPeriod(size_t alignSize, out double tickRate, out long stepTicks) @nogc { tickRate = 1e6; stepTicks = alignSize; return true; }
@@ -1645,7 +1648,7 @@ version(unittest)
         void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
         void singleReceive(scope S2C[][], scope const(ubyte)[], scope size_t[]) @nogc { assert(0); }
         size_t maxCaptureSamples() @nogc { return 100; }
-        bool alignedCapture(scope S2C[][] buffers, size_t) @nogc
+        bool alignedCapture(scope S2C[][] buffers, size_t, out CaptureTime) @nogc
         {
             if(++n % 2 == 0) { errlog.report(ErrType.RX_ERROR, "S2Capture", "capture failed"); return false; }
             buffers[0][] = S2C(7, 7);
@@ -1665,10 +1668,12 @@ version(unittest)
             res.status = r.read!ulong;
             res.requestCmdSeq = r.read!ulong;
             foreach(__; 0 .. r.read!ulong) {
-                ulong[9] w;
+                ulong[8] w;     // flags と tps，tickRate，startSeq，startTick，firstTick，originTick，droppedTotal，nGaps
                 foreach(ref e; w) e = r.read!ulong;
                 S2Part part = S2Part(w[1], w[2], w[3]);
-                foreach(___; 0 .. w[8]) {
+                foreach(___; 0 .. w[7] * 3) r.read!ulong;
+                immutable nch = r.read!ulong;
+                foreach(___; 0 .. nch) {
                     immutable n = cast(size_t) r.read!ulong;
                     part.samples ~= r.readArray!S2C(n);
                 }

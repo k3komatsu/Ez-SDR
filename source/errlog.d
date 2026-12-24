@@ -167,7 +167,7 @@ public:
 /// (except for a 64-bit FNV-1a collision with the same type, length and stored prefix, accepted as negligible).
 /// High-rate events must use fixed messages, so that they still coalesce.
 /// Times are wall clock (CLOCK_REALTIME), taken under the lock.
-void report(uint type, const(char)[] source, const(char)[] message) @nogc nothrow
+void report(uint type, const(char)[] source, const(char)[] message, long devNs = long.min) @nogc nothrow
 {
     immutable srcHash = fnv1a(source);
     immutable srcFullLen = source.length;
@@ -193,6 +193,10 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
            && r.messageHash == msgHash && r.messageFullLen == msgFullLen && r.message == message) {
             if(r.count != uint.max) ++r.count;
             r.lastTimeUs = t;
+            if(devNs != long.min) {
+                if(r.devFirstNs == long.min) r.devFirstNs = devNs;
+                r.devLastNs = devNs;
+            }
             return;
         }
     }
@@ -203,8 +207,8 @@ void report(uint type, const(char)[] source, const(char)[] message) @nogc nothro
     r.lastTimeUs = t;
     r.type = type;
     r.cmdSeq = cmdSeq;
-    r.devFirstNs = long.min;
-    r.devLastNs = long.min;
+    r.devFirstNs = devNs;
+    r.devLastNs = devNs;
     r.count = 1;
     if(mark !is null) atomicOp!"+="(mark.created, 1);
     r.sourceFullLen = srcFullLen;
@@ -289,6 +293,12 @@ size_t readByCommands(scope CommandMark*[] marks, ErrRecord[] buf, out ulong lat
 /// For C++ (libusb/UHD/std::async threads). Null pointers are treated as empty strings.
 extern(C) void ezsdrReportError(uint type, const(char)* source, const(char)* msg) @nogc nothrow
 {
+    ezsdrReportErrorAt(type, source, msg, long.min);
+}
+
+/// 装置の時刻 [ns] を付ける（送信の通知）．long.min なら時刻なし
+extern(C) void ezsdrReportErrorAt(uint type, const(char)* source, const(char)* msg, long devNs) @nogc nothrow
+{
     static const(char)[] cstr(const(char)* p) @nogc nothrow
     {
         size_t n = 0;
@@ -296,7 +306,7 @@ extern(C) void ezsdrReportError(uint type, const(char)* source, const(char)* msg
         while(p[n] != '\0') ++n;
         return p[0 .. n];
     }
-    report(type, cstr(source), cstr(msg));
+    report(type, cstr(source), cstr(msg), devNs);
 }
 
 version(unittest)
@@ -466,6 +476,20 @@ unittest // 命令の印：cmdSeq が付き，非同期の種類には付かず�
     bool[1] gone;
     assert(readByCommands(marks[], tbuf_[], latest, gone[]) == 1 && tbuf_[0].seq == 2);
     assert(latest == 4 && !gone[0]);
+}
+
+unittest // 装置の時刻：まとめるときは最初と最後を持つ．時刻なしの記録は消さない
+{
+    resetForTest();
+    ezsdrReportError(ErrType.TX_UNDERFLOW, "d", "u");
+    ezsdrReportErrorAt(ErrType.TX_UNDERFLOW, "d", "u", 5);
+    ezsdrReportErrorAt(ErrType.TX_UNDERFLOW, "d", "u", 9);
+    ezsdrReportError(ErrType.TX_UNDERFLOW, "d", "u");
+    ezsdrReportErrorAt(ErrType.TX_TIME_ERROR, "d", "t", 7);
+    ulong latest; bool lost;
+    assert(readSince(0, tbuf_[], latest, lost) == 2);
+    assert(tbuf_[0].count == 4 && tbuf_[0].devFirstNs == 5 && tbuf_[0].devLastNs == 9);
+    assert(tbuf_[1].devFirstNs == 7 && tbuf_[1].devLastNs == 7);
 }
 
 unittest // reportf formats on the stack

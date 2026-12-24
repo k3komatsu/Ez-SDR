@@ -1101,6 +1101,15 @@ bool gridPeriodImpl(RxStreamerHandler handler, uint64_t alignSize, double* tickR
     return false;
 }
 
+// 直前の continuousReceiveImpl で受け取った先頭のサンプルの刻み．時刻が無ければ false（サンプルを受け取った読みの直後に呼ぶ）
+bool lastRxTickImpl(RxStreamerHandler handler, double tickRate, int64_t* tick)
+{
+    auto const& md = handler.streamer->md;
+    if(!md.has_time_spec) return false;
+    *tick = md.time_spec.to_ticks(tickRate);
+    return true;
+}
+
 bool takeFirstSampleImpl(RxStreamerHandler handler, GridStart* info)
 {
     return handler.streamer->grid.takeFirst(*info);

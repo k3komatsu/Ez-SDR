@@ -27,6 +27,12 @@ inline uint32_t classifyTxAsyncEvent(int ev, char const*& msg) noexcept
     msg = "unexpected asynchronous transmit event"; return DEVICE_ERROR;
 }
 
+// 通知の装置の時刻 [ns]．無ければ INT64_MIN
+inline int64_t asyncDevNs(uhd::async_metadata_t const& md)
+{
+    return md.has_time_spec ? md.time_spec.to_ticks(1e9) : INT64_MIN;
+}
+
 // 通知を読む間隔の管理．ストリーマーごとに 1 つ持つ
 struct TxAsyncPoller {
     std::chrono::steady_clock::time_point last{};
@@ -63,9 +69,9 @@ inline void drainTxAsync(uhd::tx_streamer& s, char const* source, TxAsyncPoller&
             if(perDevice) {
                 char buf[128];
                 formatTxAsyncMessage(buf, sizeof buf, msg, md.channel);
-                ezsdrReportError(type, source, buf);
+                ezsdrReportErrorAt(type, source, buf, asyncDevNs(md));
             } else {
-                ezsdrReportError(type, source, msg);
+                ezsdrReportErrorAt(type, source, msg, asyncDevNs(md));
             }
         }
     } catch(std::exception const& e) {

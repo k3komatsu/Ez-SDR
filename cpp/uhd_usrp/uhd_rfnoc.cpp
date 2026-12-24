@@ -473,15 +473,16 @@ struct TxReplayStreamer : Streamer
                 // UHDは1通知に1つの値を入れ，値は互いに異なる2の冪なので，ビット検査は等値比較と同じ結果になる
                 using E = uhd::async_metadata_t;
                 const int ev = static_cast<int>(async_md.event_code);
+                const int64_t devNs = ezsdr::asyncDevNs(async_md);
                 if(ev & (E::EVENT_CODE_UNDERFLOW | E::EVENT_CODE_UNDERFLOW_IN_PACKET))
-                    ezsdrReportError(ezsdr::TX_UNDERFLOW, this->name.c_str(), "underflow (an internal send buffer has emptied)");
+                    ezsdrReportErrorAt(ezsdr::TX_UNDERFLOW, this->name.c_str(), "underflow (an internal send buffer has emptied)", devNs);
                 if(ev & (E::EVENT_CODE_SEQ_ERROR | E::EVENT_CODE_SEQ_ERROR_IN_BURST))
-                    ezsdrReportError(ezsdr::TX_SEQ_ERROR, this->name.c_str(), "sequence error (packet loss between host and device)");
+                    ezsdrReportErrorAt(ezsdr::TX_SEQ_ERROR, this->name.c_str(), "sequence error (packet loss between host and device)", devNs);
                 if(ev & E::EVENT_CODE_TIME_ERROR)
-                    ezsdrReportError(ezsdr::TX_TIME_ERROR, this->name.c_str(), "time error (a packet had a time that was late)");
+                    ezsdrReportErrorAt(ezsdr::TX_TIME_ERROR, this->name.c_str(), "time error (a packet had a time that was late)", devNs);
                 if(!(ev & (E::EVENT_CODE_UNDERFLOW | E::EVENT_CODE_UNDERFLOW_IN_PACKET | E::EVENT_CODE_SEQ_ERROR
                            | E::EVENT_CODE_SEQ_ERROR_IN_BURST | E::EVENT_CODE_TIME_ERROR)))
-                    ezsdrReportError(ezsdr::DEVICE_ERROR, this->name.c_str(), "unexpected asynchronous transmit event");
+                    ezsdrReportErrorAt(ezsdr::DEVICE_ERROR, this->name.c_str(), "unexpected asynchronous transmit event", devNs);
                 // << async_md.to_pp_string()
                 // << std::endl;
 
@@ -851,7 +852,7 @@ struct RxReplayStreamer : Streamer
     }
 
 
-    bool capture(void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize)
+    bool capture(void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize, CaptureTime* time)
     {
         if(numSamples == 0 || alignSize == 0 || numSamples > this->maxSamples()) {
             reportFailure(ezsdr::CAPTURE_FAILED, this->name, "[uhd_rfnoc.cpp] ",
@@ -890,6 +891,10 @@ struct RxReplayStreamer : Streamer
         const int64_t org = this->origin.to_ticks(radio_rate);
         const int64_t k = earliest + preTicks <= org ? 0 : (earliest + preTicks - org + step - 1) / step;
         const uhd::time_spec_t start = uhd::time_spec_t::from_ticks(org + k * step - preTicks, radio_rate);
+        // 結果の時刻は，前置き（pre-roll）を除いた格子の時刻．比が整数でなければ時刻は使えない（tps = 0）
+        int64_t tps = 0;
+        ezsdr::RxGrid::period(radio_rate, out_rate, 1, tps);
+        *time = CaptureTime{radio_rate, org, org + k * step, static_cast<uint32_t>(tps)};
 
         uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
         cmd.num_samps = recSamples * ratio;
@@ -2117,6 +2122,16 @@ bool gridPeriod(RxDefaultStreamerHandler handler, uint64_t alignSize, double* ti
 }
 
 
+// 直前の continuousReceive で受け取った先頭のサンプルの刻み．時刻が無ければ false（サンプルを受け取った読みの直後に呼ぶ）
+bool lastRxTick(RxDefaultStreamerHandler handler, double tickRate, int64_t* tick)
+{
+    auto const& md = handler.streamer->md;
+    if(!md.has_time_spec) return false;
+    *tick = md.time_spec.to_ticks(tickRate);
+    return true;
+}
+
+
 bool takeFirstSample(RxDefaultStreamerHandler handler, GridStart* info)
 {
     return handler.streamer->grid.takeFirst(*info);
@@ -2169,11 +2184,11 @@ void setCaptureOrigin(RxReplayStreamerHandler handler, uint8_t const* optArgs, u
 }
 
 
-uint64_t alignedCapture(RxReplayStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize)
+uint64_t alignedCapture(RxReplayStreamerHandler handler, void** buffptr, uint64_t sizeofElement, uint64_t numSamples, uint64_t alignSize, CaptureTime* time)
 {
     // D側はnothrowなので，例外は必ずここで止める
     try {
-        return handler.streamer->capture(buffptr, sizeofElement, numSamples, alignSize) ? numSamples : 0;
+        return handler.streamer->capture(buffptr, sizeofElement, numSamples, alignSize, time) ? numSamples : 0;
     }
     catch(std::exception const& e) {
         std::cout << "[uhd_rfnoc.cpp] Replay capture failed: " << e.what() << std::endl;

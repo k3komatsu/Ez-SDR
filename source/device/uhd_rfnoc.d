@@ -68,6 +68,7 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     bool stopContinuousReceive(RxDefaultStreamerHandler handler, bool bounded);
     bool gridPeriod(RxDefaultStreamerHandler handler, ulong alignSize, double* tickRate, long* stepTicks);
     bool takeFirstSample(RxDefaultStreamerHandler handler, GridStart* info);
+    bool lastRxTick(RxDefaultStreamerHandler handler, double tickRate, long* tick);
     ulong continuousReceive(RxDefaultStreamerHandler handler, void** signals, ulong sample_size, ulong num_samples);
     ulong nextGridIndex(RxDefaultStreamerHandler handler, ulong alignSize, double marginSec);
     bool restartOnGrid(RxDefaultStreamerHandler handler, ulong alignSize, ulong k);
@@ -76,7 +77,7 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
 
     RxReplayStreamerHandler getRxReplayStreamer(const(char)* name, DeviceHandler handler, uint index);
     void setCaptureOrigin(RxReplayStreamerHandler handler, const(ubyte)* optArgs, ulong optArgsLength);
-    ulong alignedCapture(RxReplayStreamerHandler handler, void** signals, ulong sample_size, ulong num_samples, ulong align_size);
+    ulong alignedCapture(RxReplayStreamerHandler handler, void** signals, ulong sample_size, ulong num_samples, ulong align_size, CaptureTime* time);
     ulong getMaxCaptureSamples(RxReplayStreamerHandler handler);
     uint getNumChannels(RxReplayStreamerHandler handler);
 }
@@ -411,7 +412,7 @@ class UHDRFNoC : IDevice, IClockDevice
     }
 
 
-    static class RxDefaultStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate, IParamChannel
+    static class RxDefaultStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IRxTiming, IChannelRate, IParamChannel
     {
         mixin ParamByHandler;
 
@@ -473,6 +474,11 @@ class UHDRFNoC : IDevice, IClockDevice
         bool takeFirstSample(out GridStart info) @nogc
         {
             return .takeFirstSample(_handler, &info);
+        }
+
+        bool lastRxTick(double tickRate, out long tick) @nogc
+        {
+            return .lastRxTick(_handler, tickRate, &tick);
         }
 
         bool takeLate() @nogc
@@ -584,7 +590,7 @@ class UHDRFNoC : IDevice, IClockDevice
             return .getMaxCaptureSamples(_handler);
         }
 
-        bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc
+        bool alignedCapture(scope C[][] buffers, size_t alignSize, out CaptureTime time) @nogc
         in(buffers.length == _numCh && buffers.length <= 128)
         do {
             void*[128] _tmp;
@@ -593,7 +599,7 @@ class UHDRFNoC : IDevice, IClockDevice
                 _tmp[i] = e.ptr;
             }
 
-            return .alignedCapture(_handler, _tmp.ptr, C.sizeof, buffers[0].length, alignSize) == buffers[0].length;
+            return .alignedCapture(_handler, _tmp.ptr, C.sizeof, buffers[0].length, alignSize, &time) == buffers[0].length;
         }
 
       private:

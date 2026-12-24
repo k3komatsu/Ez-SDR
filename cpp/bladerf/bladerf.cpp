@@ -103,6 +103,9 @@ struct RxStreamer
     bool latePending = false;       // 時刻つきの開始が，命令を処理した時点の装置の時刻より過去だった（最初の読みで late にする）
     bool haveLast = false;          // 前の読みの刻みと数が分かっている
     uint64_t lastTs = 0, lastCount = 0;
+    bool hasTime = false;           // 開始の時点で原点が決まっていた（受信結果に時刻が付く）
+    uint64_t originTick = 0;
+    int64_t readTick = 0;           // 直前の読みの先頭の刻み（原点から）
 };
 
 struct Device
@@ -598,6 +601,11 @@ static void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t 
         s.target = now + msTicks(d, 10);
     }
     s.reserved = s.t0;
+    {   // 受信の途中で送信が原点を決めても，始め直すまでは時刻なしのまま
+        std::lock_guard<std::mutex> lock(d.mtx);
+        s.hasTime = d.origin.decided;
+        s.originTick = d.origin.tick;
+    }
     s.phase = Phase::first;
 }
 
@@ -649,7 +657,7 @@ static uint64_t continuousReceiveImplUnsafe(RxStreamerHandler handler, void** bu
         return 0;
     }
     if(rc != 0) {
-        s.haveLast = false;
+        // 前の読みの刻みは残す（欠落は次の読みとの差で分かる）
         try { ezsdrReportError(ezsdr::RX_ERROR, s.name.c_str(), callError("bladerf_sync_rx", rc).c_str()); } catch(...) {}
         sleepMs(100);
         return 0;
@@ -671,6 +679,7 @@ static uint64_t continuousReceiveImplUnsafe(RxStreamerHandler handler, void** bu
     const uint64_t count = std::min<uint64_t>(meta.actual_count, n);
     s.lastTs = ts;
     s.lastCount = count;
+    s.readTick = static_cast<int64_t>(ts - s.originTick);
     s.haveLast = true;
     // 次の読みは欠落の後から始まるので，OVERRUN で報告した欠落を次回の刻みの差でもう一度数えない
     if(meta.status & BLADERF_META_STATUS_OVERRUN) s.haveLast = false;
@@ -723,6 +732,15 @@ static bool restartOnGridImplUnsafe(RxStreamerHandler handler, uint64_t alignSiz
     return true;
 }
 
+// 直前の continuousReceiveImpl で受け取った先頭のサンプルの刻み．原点が無いまま始めた受信は false
+bool lastRxTickImpl(RxStreamerHandler handler, double, int64_t* tick)
+{
+    RxStreamer const& s = *handler.streamer;
+    if(!s.hasTime) return false;
+    *tick = s.readTick;
+    return true;
+}
+
 bool takeFirstSampleImpl(RxStreamerHandler handler, GridStart* info)
 {
     RxStreamer& s = *handler.streamer;
@@ -741,6 +759,14 @@ bool takeFirstSampleImpl(RxStreamerHandler handler, GridStart* info)
 
 
 // ---- 送信 ----
+
+// 装置の刻み（TX のカウンタ）の原点からの時刻 [ns]．原点が無ければ INT64_MIN．通知の記録に付ける（検出した時点の時刻）
+static int64_t devNsAt(Device& d, uint64_t tick)
+{
+    std::lock_guard<std::mutex> lock(d.mtx);
+    if(!d.origin.decided) return INT64_MIN;
+    return std::llround(static_cast<double>(static_cast<int64_t>(tick - d.origin.tick)) * 1e9 / d.rate);
+}
 
 // 送信を止める．書いたサンプルが装置で再生されるまで待ってから利得を下限にする（TX は有効のまま）．
 // underrun を検出した，または送信が失敗した（排出を確かめられない）送信では，FPGA の FIFO に古い波形が残りうる（過去の時刻のメッセージは，
@@ -843,7 +869,7 @@ static void beginBurstTransmitImplUnsafe(TxStreamerHandler handler, uint8_t cons
     auto r = calc::txStartTick(timed, requested, now, s.libTick, msTicks(d, 5), msTicks(d, 50));
     if(r.late) {
         std::cout << "[bladerf.cpp] Transmit error: the timed start is in the past; started immediately" << std::endl;
-        try { ezsdrReportError(ezsdr::TX_TIME_ERROR, s.name.c_str(), "timed start is in the past; started immediately"); } catch(...) {}
+        try { ezsdrReportErrorAt(ezsdr::TX_TIME_ERROR, s.name.c_str(), "timed start is in the past; started immediately", devNsAt(d, now)); } catch(...) {}
         s.timed = false;        // 最初の送信で同じ記録を重ねない
     }
     s.startTick = s.swTick = r.tick;
@@ -872,7 +898,7 @@ static uint64_t burstTransmitImplUnsafe(TxStreamerHandler handler, void const* c
         // 開始の刻みが過ぎかけている（開始の命令から最初の送信までに時間がかかった）なら，時刻は合わないので，今から始める
         if(s.startTick < hw + msTicks(d, 5)) {
             s.startTick = s.swTick = std::max(hw + msTicks(d, 50), s.libTick);
-            if(s.timed) try { ezsdrReportError(ezsdr::TX_TIME_ERROR, s.name.c_str(), "timed start is in the past; started immediately"); } catch(...) {}
+            if(s.timed) try { ezsdrReportErrorAt(ezsdr::TX_TIME_ERROR, s.name.c_str(), "timed start is in the past; started immediately", devNsAt(d, hw)); } catch(...) {}
         }
         meta.flags = BLADERF_META_FLAG_TX_BURST_START;
         meta.timestamp = s.startTick;
@@ -904,7 +930,7 @@ static uint64_t burstTransmitImplUnsafe(TxStreamerHandler handler, void const* c
         if(tryTick(d, BLADERF_TX, hw) && s.underrun.check(hw, s.swTick))
         {
             s.underran = true;
-            ezsdrReportError(ezsdr::TX_UNDERFLOW, s.name.c_str(), "host fell behind the device; the signal slipped in time");
+            ezsdrReportErrorAt(ezsdr::TX_UNDERFLOW, s.name.c_str(), "host fell behind the device; the signal slipped in time", devNsAt(d, hw));
         }
     }
     return n;

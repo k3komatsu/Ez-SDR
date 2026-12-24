@@ -891,7 +891,7 @@ class HackRF : IDevice
     }
 
 
-    static class HackRFRxStreamerImpl(C) : IStreamer, IContinuousReceiver!C, IChannelRate, IParamChannel
+    static class HackRFRxStreamerImpl(C) : IStreamer, IContinuousReceiver!C, IRxDropCounter, IChannelRate, IParamChannel
     {
         bool hasParams(size_t channel) { return _dev !is null && channel == 0; }
         bool setChannelParam(size_t channel, bool freq, double value, out double actual) { return _dev.setChannel(false, freq, value, actual); }
@@ -904,6 +904,7 @@ class HackRF : IDevice
             _name = name;
             _dev = dev;
             _queue = new LockFreeSPSCQueue!C(bufferSize);
+            _drops = new LockFreeSPSCQueue!Drop(1024);
         }
 
 
@@ -920,6 +921,7 @@ class HackRF : IDevice
             // バッファに溜まっているすべてのデータを消す
             // まだ受信していない状態なので，cast()で型を変換してunsharedな関数を呼び出しても良い
             (cast() _queue).clear();
+            this._resetDrops();
 
             printf("HackRF-RX: Start continuous receive...\n");
 
@@ -969,7 +971,33 @@ class HackRF : IDevice
         in(buffers.length == 1, "buffers must be a single channel buffer")
         in(rxsamples.length == 1, "rxsamples must be a single element array")
         {
-            rxsamples[] = _queue.pop(buffers[0]);
+            import std.algorithm : min;
+
+            // 見える長さを先に読み，あとで捨てた位置の控えを読む（この長さに入る，捨てた後のサンプルの控えは，必ず見える）
+            size_t n = _queue.lengthAcquire;
+            for(;;) {
+                if(!_haveDrop) _haveDrop = _drops.pop(_drop);
+                if(!_haveDrop || _drop.at > _popped) break;
+                _dropped += _drop.count;
+                _lost |= _drop.lost;
+                _haveDrop = false;
+            }
+            if(_haveDrop) n = min(n, _drop.at - _popped);   // 次の捨てた位置の手前まで
+            rxsamples[] = _queue.pop(buffers[0][0 .. min(n, buffers[0].length)]);
+            _popped += rxsamples[0];
+        }
+
+
+        double dropRate() @nogc { return _dev is null ? 0 : (cast() _dev)._rate; }
+
+
+        ulong takeDropped(out bool unknown) @nogc
+        {
+            unknown = _lost;
+            _lost = false;
+            immutable r = _dropped;
+            _dropped = 0;
+            return r;
         }
 
 
@@ -979,6 +1007,26 @@ class HackRF : IDevice
         shared(LockFreeSPSCQueue!C) _queue;
         shared bool _started = false;   // hackrf_start_rxが成功して戻った後（停止でhackrf_stop_rxを呼ぶ判断にだけ使う）
 
+        // 捨てた位置の控え：待ち行列に積んだ累計が at の所で count サンプル捨てた．lost は控えの待ち行列が溢れた所（結果に GAPS_UNKNOWN）
+        static struct Drop { size_t at, count; bool lost; }
+        shared(LockFreeSPSCQueue!Drop) _drops;
+        size_t _pushed;             // 積んだ累計（コールバックだけが触る．次も同じ）
+        size_t _heldDrop;           // 控えが満杯で積めていない，_pushed の位置で捨てた数．積めるまで後のサンプルも捨てて数に足す（位置がずれない）
+        size_t _popped;             // 取り出した累計（受信のスレッドだけが触る．以下4つも同じ）
+        Drop _drop;
+        bool _haveDrop;
+        ulong _dropped;
+        bool _lost;
+
+        // 開始の前（コールバックが動いていない）に呼ぶ
+        void _resetDrops() @nogc
+        {
+            (cast() _drops).clear();
+            _pushed = _popped = _heldDrop = 0;
+            _haveDrop = _lost = false;
+            _dropped = 0;
+        }
+
         extern(C) static int continuousReceiveCallback(hackrf_transfer* transfer)
         {
             shared(HackRFRxStreamerImpl) self = cast(shared(HackRFRxStreamerImpl)) transfer.rx_ctx;
@@ -986,9 +1034,13 @@ class HackRF : IDevice
             C[] samplebuffer;
             samplebuffer = cast(C[]) transfer.buffer[0 .. transfer.valid_length];
             
+            auto pushed = cast(size_t*) &self._pushed;
+            auto held = cast(size_t*) &self._heldDrop;
+            if(*held != 0 && self._drops.push(Drop(*pushed, *held, true))) *held = 0;
+
             size_t numRx = 0;
             size_t tryCount = 0;
-            while(samplebuffer.length && tryCount < 1000) {
+            while(*held == 0 && samplebuffer.length && tryCount < 1000) {
                 size_t num = self._queue.push(samplebuffer);
                 samplebuffer = samplebuffer[num .. $];
                 numRx += num;
@@ -1000,7 +1052,9 @@ class HackRF : IDevice
                 }
             }
 
+            *pushed += numRx;
             if(samplebuffer.length != 0) {
+                if(*held != 0 || !self._drops.push(Drop(*pushed, samplebuffer.length))) *held += samplebuffer.length;
                 printf("HackRF-RX: Received %d samples, but only %d samples are stored in the queue.\n", 
                     cast(int) (transfer.valid_length / C.sizeof), cast(int) numRx);
                 reportHackRFRxOverflow(cast(const(char)[]) self._name);
@@ -1050,6 +1104,67 @@ unittest // RX: 待ち行列が満杯のとき RX_OVERFLOW が固定の文面で
     assert(Rx.continuousReceiveCallback(&t) == 0);
     assert(Rx.continuousReceiveCallback(&t) == 0);
     assert(testCount(ErrType.RX_OVERFLOW, "hrf", "RX queue full; samples dropped") == 2);
+}
+
+unittest // RX: 捨てた位置をまたぐ読みは分け，捨てた数はその後の読みで答える（1 回の読みに抜けが 2 つ入る長さでも）
+{
+    import errlog : resetForTest;
+    alias C = ComplexInt!byte;
+    alias Rx = HackRF.HackRFRxStreamerImpl!C;
+
+    resetForTest();
+    auto rx = cast(shared) new Rx("hrf", null, 8);    // キューは8サンプル
+    ubyte[32] raw;
+    hackrf_transfer t;
+    t.buffer = raw.ptr;
+    t.buffer_length = 32;
+    t.rx_ctx = cast(void*) rx;
+    void put(size_t n) { t.valid_length = cast(int)(n * C.sizeof); assert(Rx.continuousReceiveCallback(&t) == 0); }
+    C[32] buf;
+    size_t[1] got;
+    bool lost;
+    size_t take(size_t len) { C[][1] b = [buf[0 .. len]]; (cast() rx).singleReceive(b[], null, got[]); return got[0]; }
+
+    put(8);
+    put(2);                                             // 満杯：8 の位置で 2 捨てる
+    assert(take(4) == 4 && (cast() rx).takeDropped(lost) == 0);
+    put(6);                                             // 4 入り，12 の位置で 2 捨てる
+    assert(take(32) == 4 && (cast() rx).takeDropped(lost) == 0);     // 捨てた位置の手前まで
+    assert(take(32) == 4 && (cast() rx).takeDropped(lost) == 2);
+    assert(take(32) == 0);
+    put(2);
+    assert(take(32) == 2 && (cast() rx).takeDropped(lost) == 2 && !lost);
+}
+
+unittest // RX: 控えの待ち行列が溢れても数は合い，溢れた位置に unknown が付く
+{
+    import errlog : resetForTest;
+    alias C = ComplexInt!byte;
+    alias Rx = HackRF.HackRFRxStreamerImpl!C;
+
+    resetForTest();
+    auto rx = new Rx("hrf", null, 8);
+    ubyte[32] raw;
+    hackrf_transfer t;
+    t.buffer = raw.ptr;
+    t.buffer_length = 32;
+    t.rx_ctx = cast(void*) rx;
+    void put(size_t n) { t.valid_length = cast(int)(n * C.sizeof); assert(Rx.continuousReceiveCallback(&t) == 0); }
+    C[32] buf;
+    size_t[1] got;
+    bool lost;
+    size_t take() { C[][1] b = [buf[]]; rx.singleReceive(b[], null, got[]); return got[0]; }
+
+    put(8);
+    size_t dropped;
+    while(atomicLoad(rx._heldDrop) == 0) { put(1); ++dropped; }     // 待ち行列は満杯のまま．控えが満杯になるまで捨てる
+    put(1); ++dropped;
+    assert(take() == 8 && rx.takeDropped(lost) == 0 && !lost);
+    assert(take() == 0);
+    put(2);     // 抱えていた控えを先に積んでから，サンプルを積む
+    assert(take() == 2 && rx.takeDropped(lost) == dropped && lost);
+    put(2);
+    assert(take() == 2 && rx.takeDropped(lost) == 0 && !lost);
 }
 
 unittest // TX: 送るサンプルが無いとき TX_UNDERFLOW が記録され、バッファはゼロで埋まる

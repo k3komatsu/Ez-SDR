@@ -53,6 +53,7 @@ extern(C++, "bladerf_dev") nothrow @nogc
     double getSampleRate(DeviceHandler handler);
     bool gridPeriodImpl(RxStreamerHandler, ulong alignSize, double* tickRate, long* stepTicks);
     bool takeFirstSampleImpl(RxStreamerHandler, GridStart* info);
+    bool lastRxTickImpl(RxStreamerHandler, double tickRate, long* tick);
     ulong continuousReceiveImpl(RxStreamerHandler, void** buffptr, ulong sizeofElement, ulong numSamples);
     ulong nextGridIndexImpl(RxStreamerHandler, ulong alignSize, double marginSec);
     bool restartOnGridImpl(RxStreamerHandler, ulong alignSize, ulong k);
@@ -239,7 +240,7 @@ class BladeRF : IDevice, IClockDevice
     }
 
 
-    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IChannelRate, IParamChannel
+    static class RxStreamerImpl(C) : IStreamer, IGridRestartReceiver!C, IRxTiming, IChannelRate, IParamChannel
     {
         mixin ParamByHandler;
 
@@ -295,6 +296,11 @@ class BladeRF : IDevice, IClockDevice
         bool takeFirstSample(out GridStart info) @nogc
         {
             return .takeFirstSampleImpl(_handler, &info);
+        }
+
+        bool lastRxTick(double tickRate, out long tick) @nogc
+        {
+            return .lastRxTickImpl(_handler, tickRate, &tick);
         }
 
         bool takeLate() @nogc

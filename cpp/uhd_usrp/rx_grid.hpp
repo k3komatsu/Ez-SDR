@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -24,6 +25,40 @@ struct GridStart
     uint32_t attempt;
     bool hasActual;
 };
+
+// D側の device.CaptureTime と同じ配置．装置に録った結果の時刻（刻み）．tps（1サンプルあたりの刻み）が0なら時刻は使えない
+struct CaptureTime
+{
+    double tickRate;
+    int64_t originTick;
+    int64_t firstTick;
+    uint32_t tps;
+};
+
+// 名目の位置との差 d（刻み）を抜けのサンプル数にする．±半サンプル以内は0（間引き後の格子に乗らない再開の分）．負は時刻が後ろへ飛んだ．tps は1以上
+extern "C" int64_t ezsdrGapSamples(int64_t d, int64_t tps) noexcept
+{
+    // 符号なしで計算する（d が INT64_MIN や INT64_MAX でも溢れない）
+    const uint64_t a = d < 0 ? 0 - static_cast<uint64_t>(d) : static_cast<uint64_t>(d), t = static_cast<uint64_t>(tps);
+    const uint64_t n = a / t + (a % t > t / 2);
+    return static_cast<int64_t>(d < 0 ? 0 - n : n);
+}
+
+// ezsdrGapSamples の自己試験（D の unittest が呼ぶ）．成功なら1
+extern "C" int ezsdrTestGapSamples() noexcept
+{
+    for(int64_t tps = 1; tps <= 21; ++tps) {
+        for(int64_t d = -5 * tps; d <= 5 * tps; ++d) {
+            const int64_t n = ezsdrGapSamples(d, tps);
+            if(2 * std::llabs(d - n * tps) > tps) return 0;            // 残りは半サンプル以内
+            if(2 * std::llabs(d) <= tps && n != 0) return 0;           // 半サンプル以内の差は抜けにしない
+            if(n != -ezsdrGapSamples(-d, tps)) return 0;
+        }
+    }
+    if(ezsdrGapSamples(INT64_MAX, 20) != INT64_MAX / 20) return 0;
+    if(ezsdrGapSamples(INT64_MIN, 1) != INT64_MIN) return 0;
+    return ezsdrGapSamples(20'000'000'000LL, 20) == 1'000'000'000LL;
+}
 
 namespace ezsdr
 {

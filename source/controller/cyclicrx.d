@@ -2,6 +2,7 @@ module controller.cyclicrx;
 
 import core.atomic;
 import core.sync.event;
+import core.stdc.stdlib : free, realloc;
 import core.lifetime;
 import core.time : Duration, MonoTime, msecs, seconds;
 
@@ -36,17 +37,20 @@ enum size_t maxReceiveChunk = 1 << 20;
 // 受け付けて，まだ取り出されていない受信要求のバッファーの合計（プロセス全体）の上限．設定 JSON の "maxReceiveBytes" で変える
 __gshared size_t rxMemoryLimit;
 
+// 受信結果の Part の flags（v3.1 の設計 §2.5）
+enum PartFlag : uint { hasTime = 1, lateStart = 2, gapsTruncated = 4, timeBroken = 8, gapsUnknown = 16 }
+
+// 抜けの一覧の上限（結果一つ・ストリーマ一つにつき）
+enum size_t maxGaps = 256;
+
+// 0 で埋める抜けの上限 [s]．超える抜けは埋めずに TIME_BROKEN
+enum double maxFillSec = 10;
+
 // 受信結果の取得が，結果の足りないデバイススレッドにサンプルが 1 つも届かないまま待つ上限（#16）．固定の 60 秒で，unittest だけが縮める
 __gshared Duration rxStallLimit = 60.seconds;
 
 // 上の合計．TCP スレッドだけが触る
 private __gshared size_t rxPendingBytes_;
-
-// buf[0 .. len] の先頭 n 個を捨てて詰める（#43）
-private void dropFront(T)(T[] buf, size_t len, size_t n) @nogc
-{
-    foreach(j; 0 .. len - n) buf[j] = buf[j + n];
-}
 
 // 捨てた要求の手放し（dropOwed）を，型によらず呼ぶための口（#16）
 private interface IRxDropper
@@ -127,11 +131,9 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _receiveDoneSamples[] = 0;
         _firstOk = alloc.makeArray!bool(this.streamers.length);
         _firstInfo = alloc.makeArray!GridStart(this.streamers.length);
-        _skipLeft = alloc.makeArray!size_t(this.streamers.length);
-        _skipLeft[] = 0;
+        _track = alloc.makeArray!Track(this.streamers.length);
+        _stash = alloc.makeArray!(C[])((cast(shared) this)._numTotalStream);
         _state = alloc.makeArray!RunState(this.streamers.length);
-        _startTick = alloc.makeArray!long(this.streamers.length);
-        _startRate = alloc.makeArray!double(this.streamers.length);
         _own = alloc.makeArray!ReceiveRequest(2 * maxResultQueueLength + 1);
     }
 
@@ -153,16 +155,16 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _receiveDoneSamples = null;
         alloc.dispose(_firstOk);
         alloc.dispose(_firstInfo);
-        alloc.dispose(_skipLeft);
-        _skipLeft = null;
+        foreach(ref t; _track) free(t.spans);
+        alloc.dispose(_track);
+        _track = null;
+        foreach(e; _stash) alloc.dispose(e);
+        alloc.dispose(_stash);
+        _stash = null;
         _firstOk = null;
         _firstInfo = null;
         alloc.dispose(_state);
         _state = null;
-        alloc.dispose(_startTick);
-        _startTick = null;
-        alloc.dispose(_startRate);
-        _startRate = null;
         alloc.dispose(_own);
         _own = null;
         _nOwn = _nDone = _nBefore = 0;
@@ -265,9 +267,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _lateGaveUp = false;
         _lateRecorded = false;
         _firstOk[] = false;
-        _skipLeft[] = 0;
-        _startTick[] = 0;
-        _startRate[] = 0;
+        this._resetTracks();
         // 録りかけは頭から録り直す（§1.5 の 4）．録り終えて完了キューの空きを待つものは録り直さない
         if(_requestNow.hasRequest && _requestNow.remain > 0) _requestNow.remain = _requestNow.buffer[0].length;
     }
@@ -337,6 +337,9 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                 if(a != _alignSize) this._switchAlign(a);
             }
 
+            // 録る要求が無ければ，残りの 0 だけの枠は書かずに進める（長い抜けを書く間，装置を読まないため）
+            if(!_filler && this._unrecorded() == 0) this._skipZeros();
+
             size_t idx;
             size_t si;
             bool late = false;
@@ -344,6 +347,9 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                 C[][32] _tmpbuffers;
                 size_t[32] dones;
                 assert(s.numChannel <= dones.length, "Too many channels in a single streamer.");
+                // 抜けの0と置き場のサンプルが残る間は，装置から読まない
+                immutable filling = _track[si].zeros != 0 || _track[si].held != 0;
+                if(filling) this._fill(si, idx, s.numChannel);
                 // 枠が埋まったストリーマーには読みに行かない（空のバッファーは受信器が受け付けない）．他のストリーマーを待つ間，枠を保つ
                 bool full = false;
                 foreach(i; 0 .. s.numChannel) {
@@ -352,23 +358,11 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                     if(_tmpbuffers[i].length == 0) full = true;
                 }
 
-                if(!full) {
+                if(!filling && !full) {
                     s.singleReceive(_tmpbuffers[0 .. s.numChannel], null, dones[0 .. s.numChannel]);
 
-                    // 進捗と late の印の判定は，捨てる前の受信数で行う（読み捨てが続く間も，サンプルは来ている．#43）
                     immutable got = dones[0];
                     foreach(d; dones[0 .. s.numChannel]) if(d != 0) { atomicOp!"+="(_progress, 1); break; }
-
-                    // 次のグリッドの点まで読み捨てている間．読んだ分の先頭から捨てて詰める（#43）
-                    if(_skipLeft[si] > 0 && dones[0] > 0) {
-                        immutable n = min(_skipLeft[si], dones[0]);
-                        foreach(i; 0 .. s.numChannel) {
-                            dropFront(_tmpbuffers[i], dones[i], n);
-                            dones[i] -= n;
-                        }
-                        _skipLeft[si] -= n;
-                    }
-                    _receiveDoneSamples[idx .. idx + s.numChannel] += dones[0 .. s.numChannel];
 
                     // サンプルが来ている間は late の印を読まない
                     if(got == 0 && _grid[si] !is null && _grid[si].takeLate()) {
@@ -378,15 +372,11 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 
                     // 時刻つきの開始（予約し直しを含む）の後の最初のサンプル．予約した刻みは結果の startTick にする．
                     // 予約し直した後は，全ストリーマーで揃うまで情報を保っておく
-                    if(dones[0] > 0 && !_lateRecorded && _grid[si] !is null && !_firstOk[si]) {
+                    if(got > 0 && !_lateRecorded && _grid[si] !is null && !_firstOk[si])
                         _firstOk[si] = _grid[si].takeFirstSample(_firstInfo[si]);
-                        double rate;
-                        long step;
-                        if(_firstOk[si] && _grid[si].gridPeriod(_alignSize, rate, step)) {
-                            _startTick[si] = _firstInfo[si].reservedTick;
-                            _startRate[si] = rate;
-                        }
-                    }
+
+                    if(got == 0 || !this._accept(si, idx, s.numChannel, got))
+                        _receiveDoneSamples[idx .. idx + s.numChannel] += dones[0 .. s.numChannel];
                 }
 
                 // 次のスレッドへ
@@ -434,11 +424,12 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                 size_t num = min(_requestNow.remain, _alignSize);
                 // dbg.writefln("remain=%s, alignSize=%s, num=%s", _requestNow.remain, _alignSize, num);
 
+                if(num != 0) this._stampFrame(_requestNow.stamps, _requestNow.buffer[0].length - _requestNow.remain, num);
+
                 foreach(i, e; _receiveBuffers)
                     _requestNow.buffer[i][$ - _requestNow.remain .. $ - _requestNow.remain + num] = e[0 .. num];
                 
                 _requestNow.remain -= num;
-                if(num != 0 && _requestNow.remain == 0) this._stamp(_requestNow.stamps);     // 後の開始で書き換わらないよう，録り終えた時に書く
 
                 // リクエストが完了したら，完了キューに追加
                 if(_requestNow.remain == 0 && this._pushDone() && _failPending > 0) --_failPending;    // 保持中に録れた，失敗にする予定だった要求
@@ -508,10 +499,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     private void _regrid() @nogc
     {
         _firstOk[] = false;
-        _skipLeft[] = 0;
         _lateRecorded = false;
-        _startTick[] = 0;       // 予約し直した開始の値は，最初のサンプルで入れ直す
-        _startRate[] = 0;
+        this._resetTracks();    // 予約し直した開始の値は，最初のサンプルで入れ直す
 
         if(_lateRestarts >= maxLateRestarts) {
             this._giveUp("gave up after 5 restarts", this._stopAll());
@@ -584,7 +573,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 
 
     // 予約し直した試行で，全ストリーマーの最初のサンプルが揃ったら，記録を1件入れる（結果を積む前に呼ぶ）．
-    // 最初のサンプルが予約の刻みからずれていたら，次のグリッドの点まで読み捨てる（#43）
+    // 最初のサンプルが予約の刻みより遅いときは，その分を抜けとして0で埋める（_accept）
     private void _recordLateStart() @nogc
     {
         foreach(i, g; _grid)
@@ -600,63 +589,211 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
             reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
                 "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u)",
                 f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt);
-            return;
-        }
-
-        long skipTick;
-        bool skipped;
-        immutable m = this._planSkip(skipTick, skipped);
-        if(!skipped) {
+        } else {
             reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
                 "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u); the first sample was at tick %lld, not the reserved tick %lld",
                 f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt, _firstInfo[bad].actualTick, _firstInfo[bad].reservedTick);
-        } else {
-            reportf(ErrType.RX_LATE_COMMAND, this.sourceName,
-                "late command: could not start at t0=%.9f s; started at t1=%.9f s (t0 + %llu x %llu samples, attempt %u); the first sample was at tick %lld, not the reserved tick %lld; moved to tick %lld (+%llu samples)",
-                f.t0, f.t1, f.k, cast(ulong) _alignSize, f.attempt, _firstInfo[bad].actualTick, _firstInfo[bad].reservedTick, skipTick, cast(ulong) m);
         }
     }
 
 
-    // 全ストリーマーの共通の新しい開始 M（alignSize の倍数，予約からのサンプル数）を求め，ストリーマーごとの捨てる数を決めて，
-    // 受信バッファーにすでにある分から捨てる．_blockPos を M 進める．捨てないときは 0 を返す（割り切れない，負のとき）
-    private size_t _planSkip(out long skipTick, out bool skipped) @nogc
+    private void _resetTracks() @nogc
     {
-        _skipLeft[] = 0;
+        foreach(ref t; _track) {
+            auto spans = t.spans;
+            immutable cap = t.capSpans;
+            t = Track.init;
+            t.spans = spans;
+            t.capSpans = cap;
+        }
+    }
+
+
+    // この開始の最初のサンプルで，時刻の基準を決める．pos はその受信の位置．時刻が分からなければ tps は0のまま
+    private void _beginTrack(size_t si, ulong pos) @nogc
+    {
+        auto t = &_track[si];
+        t.seen = true;
         double rate;
-        long step;
-        if(!_grid[0].gridPeriod(_alignSize, rate, step) || step <= 0 || step % _alignSize != 0) return 0;
-        immutable long tps = step / cast(long) _alignSize;     // 1サンプルあたりの刻み
+        long step, tick;
+        if(_timing[si] is null || _grid[si] is null || !_grid[si].gridPeriod(_alignSize, rate, step) || step <= 0 || step % _alignSize != 0) return;
+        immutable long tps = step / cast(long) _alignSize;
+        if(_firstOk[si]) t.startTick = _firstInfo[si].reservedTick;       // 時刻つきの開始（予約し直しを含む）
+        else if(_timing[si].lastRxTick(rate, tick)) t.startTick = tick;   // 時刻なしの開始
+        else return;
+        t.tps = cast(uint) tps;
+        t.tickRate = rate;
+        t.anchor = t.originTick = t.startTick - cast(long) pos * tps;
+    }
 
-        // _skipLeft に遅れ L_i（サンプル）を入れておく
-        size_t lmax;
-        foreach(i, ref f; _firstInfo) {
-            immutable d = f.hasActual ? f.actualTick - f.reservedTick : 0;
-            if(d < 0 || d % tps != 0) { _skipLeft[] = 0; return 0; }
-            _skipLeft[i] = cast(size_t)(d / tps);
-            lmax = max(lmax, _skipLeft[i]);
-        }
-        immutable m = (lmax + _alignSize - 1) / _alignSize * _alignSize;
-        foreach(i; 0 .. _skipLeft.length) {
-            _skipLeft[i] = m - _skipLeft[i];
-            skipped |= _skipLeft[i] > 0;    // 全員 0（遅れがちょうど枠の倍数）のときは，捨てるものが無い
-        }
 
-        size_t idx;
-        size_t si;
-        foreach(StreamerType s; this.streamers) {
-            immutable n = min(_skipLeft[si], _receiveDoneSamples[idx]);
-            foreach(i; 0 .. s.numChannel) {
-                dropFront(_receiveBuffers[idx + i], _receiveDoneSamples[idx + i], n);
-                _receiveDoneSamples[idx + i] -= n;
+    // 枠の done の位置に読んだ n サンプルの前の抜けを調べる．抜けがあれば，サンプルを置き場に移して先に0を書き，true を返す
+    private bool _accept(size_t si, size_t idx, size_t nch, size_t n) @nogc
+    {
+        auto t = &_track[si];
+        immutable done = _receiveDoneSamples[idx];
+        immutable ulong pos = _blockPos + done;
+        if(!t.seen) this._beginTrack(si, pos);
+
+        long gap;
+        if(t.tps != 0) {
+            long tick;
+            if(_timing[si].lastRxTick(t.tickRate, tick)) {
+                // 埋める数は名目の位置から求める（再開の時刻が格子に乗らない分の誤差を積まない）
+                immutable d = tick - (t.anchor + cast(long) pos * t.tps);
+                if(d != 0) gap = ezsdrGapSamples(d, t.tps);
+                t.resume = tick;
+                if(gap < 0) {
+                    reportf(ErrType.RX_ERROR, this.sourceName, "the device time went backwards by %lld samples; the times of this result are not reliable", -gap);
+                    this._mark(t.brokenAt, pos);
+                    t.anchor = tick - cast(long) pos * t.tps;
+                    gap = 0;
+                }
+            } else {
+                this._mark(t.unknownAt, pos);
+                t.lost = true;      // 数えられなかった抜けは，次の時刻のある読みで 0 になる
+                return false;
             }
-            _skipLeft[si] -= n;
-            idx += s.numChannel;
-            ++si;
+        } else if(_drops[si] !is null) {
+            bool lost;
+            gap = _drops[si].takeDropped(lost);
+            if(lost) { this._mark(t.unknownAt, pos); t.lost = true; }
         }
-        _blockPos += m;
-        skipTick = _firstInfo[0].reservedTick + cast(long)(m) * tps;
-        return m;
+        if(gap > 0) {
+            immutable rate = t.tps != 0 ? t.tickRate / t.tps : _drops[si].dropRate();
+            if(rate > 0 && gap > rate * maxFillSec) {       // 後ろへの飛びと同じ扱い：今の時刻から数え直す
+                reportf(ErrType.RX_ERROR, this.sourceName, "a gap of %lld samples (%.3f s, longer than %.0f s) was not zero-filled; the times of this result are not reliable", gap, gap / rate, maxFillSec);
+                this._mark(t.brokenAt, pos);
+                if(t.tps != 0) t.anchor = t.resume - cast(long) pos * t.tps;
+                gap = 0;
+            }
+        }
+        if(gap <= 0) { t.lost = false; return false; }
+
+        foreach(i; idx .. idx + nch) {
+            if(_stash[i].length < n) {
+                alloc.dispose(_stash[i]);
+                _stash[i] = alloc.makeArray!C(n);      // 抜けのときだけ．大きくするときにだけ確保し直す
+                if(_stash[i].length != n) { this._mark(t.unknownAt, pos); t.lost = true; return false; }
+            }
+            _stash[i][0 .. n] = _receiveBuffers[i][done .. done + n];
+        }
+        t.zeros = gap;
+        t.zerosLost = t.lost;
+        t.lost = false;
+        t.held = n;
+        t.heldAt = 0;
+        this._fill(si, idx, nch);
+        return true;
+    }
+
+
+    // このスレッドの全ストリーマが 1 枠以上の 0 を残し，枠が空のとき，丸ごと 0 の枠を O(1) で飛ばす（位置は書いたときと同じ）．
+    // 読んでいるストリーマが一つでもあれば飛ばさない（singleThread で複数本のとき）
+    private void _skipZeros() @nogc
+    {
+        ulong n = ulong.max;
+        foreach(ref t; _track) n = min(n, t.zeros / _alignSize);
+        if(n == 0 || n == ulong.max) return;
+        foreach(d; _receiveDoneSamples) if(d != 0) return;
+        n *= _alignSize;
+        foreach(ref t; _track) t.zeros -= n;
+        _blockPos += n;
+        atomicOp!"+="(_progress, 1);
+    }
+
+
+    // 抜けの0と，置き場に移したサンプルを，枠に書けるだけ書く
+    private void _fill(size_t si, size_t idx, size_t nch) @nogc
+    {
+        auto t = &_track[si];
+        size_t done = _receiveDoneSamples[idx];
+        immutable len = _receiveBuffers[idx].length;
+        immutable before = done;
+        if(t.zeros != 0 && done < len) {
+            immutable n = cast(size_t) min(t.zeros, len - done);
+            foreach(i; idx .. idx + nch) _receiveBuffers[i][done .. done + n] = C(0, 0);
+            this._addSpan(t, _blockPos + done, n);
+            t.zeros -= n;
+            done += n;
+        }
+        if(t.zeros == 0 && t.held != 0 && done < len) {
+            immutable n = min(t.held, len - done);
+            foreach(i; idx .. idx + nch) _receiveBuffers[i][done .. done + n] = _stash[i][t.heldAt .. t.heldAt + n];
+            t.held -= n;
+            t.heldAt += n;
+            done += n;
+        }
+        if(done == before) return;
+        _receiveDoneSamples[idx .. idx + nch] = done;
+        atomicOp!"+="(_progress, 1);
+    }
+
+
+    private void _addSpan(Track* t, ulong pos, ulong count) @nogc
+    {
+        // 前の枠より前に終わったものは要らない
+        if(t.nSpans != 0 && t.spans[t.nSpans - 1].pos + t.spans[t.nSpans - 1].count <= _blockPos) t.nSpans = 0;
+        if(t.nSpans == t.capSpans) {
+            immutable cap = t.capSpans != 0 ? t.capSpans * 2 : 16;
+            auto p = cast(Span*) realloc(t.spans, cap * Span.sizeof);
+            if(p is null) { this._mark(t.unknownAt, pos); return; }
+            t.spans = p;
+            t.capSpans = cap;
+        }
+        t.spans[t.nSpans++] = Span(pos, count, t.resume, t.zerosLost);
+    }
+
+
+    // 今の枠で最初の位置を残す（要求が枠の途中で終わるとき，後の位置では付け損なう）
+    private void _mark(ref ulong at, ulong pos) @nogc
+    {
+        if(at == ulong.max || at < _blockPos) at = pos;
+    }
+
+
+    // Part の開始の欄を書き，抜けの欄を空にする．pos は結果の先頭の受信の位置
+    private void _stampStart(ref Stamp e, size_t si, ulong pos) @nogc
+    {
+        auto t = &_track[si];
+        immutable timed = t.tps != 0;
+        e.flags = (timed ? PartFlag.hasTime : 0) | (_lateRestarts > 0 ? PartFlag.lateStart : 0);
+        e.ticksPerSample = t.tps;
+        e.tickRate = timed ? t.tickRate : 0;
+        e.startSeq = _startSeq;
+        e.startTick = timed ? t.startTick : 0;
+        e.firstTick = timed ? t.anchor + cast(long) pos * t.tps : 0;
+        e.originTick = timed ? t.originTick : 0;
+        e.droppedTotal = 0;
+        e.nGaps = 0;
+    }
+
+
+    // 今の枠の先頭 num サンプルを結果の at の位置に写すときに，時刻と抜けを書く．
+    // 結果の先頭で開始の欄を書くので，録り直し（開始）で書き換わる
+    private void _stampFrame(Stamp[] stamps, size_t at, size_t num) @nogc
+    {
+        immutable ulong begin = _blockPos - _alignSize;
+        foreach(si, ref e; stamps) {
+            auto t = &_track[si];
+            if(at == 0) this._stampStart(e, si, begin);
+            foreach(ref s; t.spans[0 .. t.nSpans]) {
+                immutable lo = max(s.pos, begin), hi = min(s.pos + s.count, begin + num);
+                if(lo >= hi) continue;
+                immutable ulong offset = at + (lo - begin);
+                e.droppedTotal += hi - lo;
+                if(s.lost) e.flags |= PartFlag.gapsUnknown;
+                auto last = e.nGaps != 0 ? &e.gaps[e.nGaps - 1] : null;
+                if(last !is null && last.offset + last.count == offset && last.resumeTick == s.resume)
+                    last.count += hi - lo;      // 枠をまたいだ抜け
+                else if(e.nGaps < maxGaps)
+                    e.gaps[e.nGaps++] = Gap(offset, hi - lo, s.resume);
+                else
+                    e.flags |= PartFlag.gapsTruncated;
+            }
+            if(t.brokenAt >= begin && t.brokenAt < begin + num) e.flags |= PartFlag.timeBroken;
+            if(t.unknownAt >= begin && t.unknownAt < begin + num) e.flags |= PartFlag.gapsUnknown;
+        }
     }
 
 
@@ -692,13 +829,6 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
-    // 要求を録った開始（Part の startSeq・startTick）を書く
-    private void _stamp(Stamp[] stamps) @nogc
-    {
-        foreach(i, ref e; stamps) e = Stamp(_startSeq, _startTick[i], _startRate[i]);
-    }
-
-
     private bool _groupFailed() @nogc
     {
         return _requestNow.group !is null && atomicLoad(_requestNow.group.failed);
@@ -724,7 +854,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         req.alignSize = _requestNow.alignSize;
         req.buffer = cast(shared) _requestNow.buffer;
         req.group = _requestNow.group;
-        this._stamp(_requestNow.stamps);
+        foreach(si, ref e; _requestNow.stamps) {
+            this._stampStart(e, si, 0);
+            e.firstTick = 0;
+        }
         req.stamps = cast(shared) _requestNow.stamps;
         req.failed = true;
         if(req.group !is null) atomicStore(req.group.failed, true);
@@ -754,9 +887,18 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         }
 
         _alignSize = req.alignSize;
-        this._stamp(cast(Stamp[]) req.stamps);
         atomicStore(_capturing, true);
-        req.failed = !_capture.alignedCapture(cast(C[][]) req.buffer, _alignSize);
+        CaptureTime time;
+        req.failed = !_capture.alignedCapture(cast(C[][]) req.buffer, _alignSize, time);
+        foreach(ref e; cast(Stamp[]) req.stamps) {     // 装置に録る受信器のストリーマは一つ．抜けは無い（録音の失敗は結果の失敗）
+            e.startSeq = _startSeq;
+            if(req.failed || time.tps == 0) continue;
+            e.flags = PartFlag.hasTime;
+            e.ticksPerSample = time.tps;
+            e.tickRate = time.tickRate;
+            e.startTick = e.originTick = time.originTick;
+            e.firstTick = time.firstTick;
+        }
         atomicOp!"+="(_progress, 1);
         atomicStore(_capturing, false);
         // 失敗の記録は，理由を知っているデバイスが alignedCapture の中で行う（ここでは重ねて記録しない）．
@@ -797,8 +939,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     RunState[] _state;              // ストリーマごと．_isStreaming は全部が running のときだけ真（諦めた後は _lateGaveUp が別に持つ）
     size_t _firstSlot;              // このスレッドの最初のストリーマの，コントローラの中の番号
     ulong _startSeq;                // 今の受信を始めた START の cmdSeq．起動時の開始は 0
-    long[] _startTick;              // ストリーマごと：時刻つきの開始で予約した刻み．時刻なしは 0（時刻の欄は S5）
-    double[] _startRate;            // 上の刻みのレート
+    Track[] _track;                 // ストリーマごとの時刻と抜け
+    C[][] _stash;                   // チャネルごと：抜けの後ろのサンプルの置き場
+    IRxTiming[] _timing;            // streamers と同じ並び．時刻を答えない受信器は null
+    IRxDropCounter[] _drops;        // 同じく，捨てた数を答えない受信器は null
     shared ulong _failUpTo;         // TCP スレッドが書く．この番号までの要求は捨てられた
     shared ulong _progress;         // サンプルが届いた回数と，録音が戻った回数．TCP スレッドが「進んでいるか」を見る
     shared bool _capturing;         // 装置が録音している間
@@ -816,7 +960,6 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     bool _lateRecorded;                     // 今の試行の成功を記録した
     bool[] _firstOk;                        // 今の試行で最初のサンプルが届いた（_grid と同じ並び）
     GridStart[] _firstInfo;
-    size_t[] _skipLeft;                     // ストリーマーごとに，次のグリッドの点まであと何サンプル捨てるか（#43）
     enum maxLateRestarts = 5;
     C[][] _receiveBuffers;
     size_t[] _receiveDoneSamples;
@@ -859,7 +1002,36 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         Stamp[] stamps;
     }
 
-    static struct Stamp { ulong startSeq; long startTick; double tickRate; }
+    static struct Gap { ulong offset, count; long resumeTick; }
+
+    // 先頭の 64 バイトは，ワイヤの Part の nGaps までと同じ並び（v3.1 の設計 §2.5）
+    static struct Stamp {
+        uint flags, ticksPerSample;
+        double tickRate = 0;
+        ulong startSeq;
+        long startTick, firstTick, originTick;
+        ulong droppedTotal, nGaps;
+        Gap[maxGaps] gaps;
+    }
+    enum stampHead = Stamp.gaps.offsetof;
+    static assert(stampHead == 8 * ulong.sizeof && Gap.sizeof == 3 * ulong.sizeof);
+
+    static struct Span { ulong pos, count; long resume; bool lost; }       // 0 で埋めた所（pos は受信の位置）．lost は数えられなかった抜けを含む
+
+    static struct Track {
+        bool seen;              // この開始の最初のサンプルを見た
+        uint tps;               // 1 サンプルあたりの刻み．0 なら時刻なし
+        double tickRate = 0;
+        long anchor;            // 受信の位置 0 の名目の刻み
+        long startTick, originTick;
+        ulong zeros;            // これから書く 0 の数
+        long resume;            // 抜けのあとの最初のサンプルの刻み
+        size_t held, heldAt;    // 置き場に残る数と，その先頭
+        ulong brokenAt = ulong.max, unknownAt = ulong.max;      // 時刻が後ろへ飛んだ位置と，抜けを数えられなかった位置
+        bool lost, zerosLost;   // まだ 0 にしていない数えられなかった抜けがある．今書いている 0 がそれを含む
+        Span* spans;            // 今の枠に掛かる 0（malloc）
+        size_t nSpans, capSpans;
+    }
     ReceiveRequestNowProcessing _requestNow;
 }
 
@@ -920,6 +1092,8 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             foreach(ref d; _streamers_tmp) {
                 thread.registerStreamer(d);
                 thread._grid ~= cast(IGridRestartReceiver!C) d;
+                thread._timing ~= cast(IRxTiming) d;
+                thread._drops ~= cast(IRxDropCounter) d;
             }
             if(_streamers_tmp.length == 1) thread._capture = cast(IAlignedCaptureReceiver!C) _streamers_tmp[0];
 
@@ -931,6 +1105,8 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                 thread.registerStreamer(d);
                 thread._firstSlot = i;
                 thread._grid ~= cast(IGridRestartReceiver!C) d;
+                thread._timing ~= cast(IRxTiming) d;
+                thread._drops ~= cast(IRxDropCounter) d;
                 thread._capture = cast(IAlignedCaptureReceiver!C) d;
 
                 this.registerThread(thread);
@@ -1281,7 +1457,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
     }
 
 
-    /// 本体は，先頭に本体の長さ（u64）を付けて書く（v3.1 の設計 §2.5．時刻と抜けの欄は S5 までは 0）
+    /// 本体は，先頭に本体の長さ（u64）を付けて書く（v3.1 の設計 §2.5）
     void popReceiveResult(size_t maxResult, size_t minResult, scope void delegate(scope const(ubyte)[]) writer)
     {
         void writeNoResult()
@@ -1479,12 +1655,14 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
             nChannels += t._numTotalStream;
         }
 
-        // Result = 見出し（u64 3 個）+ Part（u64 9 個）x nStreamers + チャネルごとの (u64 長さ + サンプル)
+        // Result = 見出し（u64 3 個）+ Part（u64 9 個 + 抜け 1 件につき u64 3 個）x nStreamers + チャネルごとの (u64 長さ + サンプル)
         ulong bodyLen = ulong.sizeof + (numResult + missing) * (3 * ulong.sizeof + nStreamers * 9 * ulong.sizeof + nChannels * ulong.sizeof);
         foreach(i; 0 .. numResult) {
             if(failed[i]) continue;
-            foreach(ref req; reqs[i * nthreads .. (i + 1) * nthreads])
+            foreach(ref req; reqs[i * nthreads .. (i + 1) * nthreads]) {
                 foreach(C[] e; cast(C[][]) req.buffer) bodyLen += e.length * C.sizeof;
+                foreach(ref e; cast(ThreadType.Stamp[]) req.stamps) bodyLen += e.nGaps * ThreadType.Gap.sizeof;
+            }
         }
 
         ulong[2] head = [bodyLen, numResult + missing];
@@ -1500,16 +1678,21 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                 size_t ch;
                 foreach(si; 0 .. t.streamers.length) {
                     immutable numChannel = t.streamers[si].numChannel;
-                    // flags（HAS_TIME など）と firstTick 以降の時刻・抜けの欄は S5 まで 0
-                    ulong[9] part = 0;
+                    ulong[8] head = 0;
+                    const(ThreadType.Gap)[] gaps;
                     if(one !is null) {
-                        auto stamp = (cast(ThreadType.Stamp[]) one[j].stamps)[si];
-                        part[1] = *cast(ulong*) &stamp.tickRate;
-                        part[2] = stamp.startSeq;
-                        part[3] = stamp.startTick;
+                        auto stamp = &(cast(ThreadType.Stamp[]) one[j].stamps)[si];
+                        head[] = (cast(ulong*) stamp)[0 .. head.length];
+                        if(fail) {      // 長さ 0 の結果には，サンプルに付く欄（firstTick，抜け，その印）を書かない
+                            head[0] &= ~cast(ulong) (PartFlag.gapsTruncated | PartFlag.timeBroken | PartFlag.gapsUnknown);
+                            head[4] = 0;
+                            head[6 .. 8] = 0;
+                        }
+                        else gaps = stamp.gaps[0 .. cast(size_t) stamp.nGaps];
                     }
-                    part[8] = numChannel;
-                    writer(cast(ubyte[]) part[]);
+                    writer(cast(ubyte[]) head[]);
+                    writer(cast(const(ubyte)[]) gaps);
+                    rawWriteValue!ulong(writer, numChannel);
                     foreach(_; 0 .. numChannel) {
                         C[] e = fail ? null : (cast(C[][]) one[j].buffer)[ch];
                         rawWriteValue!ulong(writer, e.length);
@@ -1607,7 +1790,7 @@ version(unittest) private void rxMsg(Ctrl)(Ctrl ctrl, scope const(ubyte)[] msg, 
                 ulong nch;
                 ubyte[] chs;
                 foreach(__; 0 .. r.read!ulong) {
-                    foreach(w; 0 .. 8) { immutable v = r.read!ulong; assert(w >= 1 && w <= 3 || v == 0); }    // 1〜3 は tickRate，startSeq，startTick
+                    foreach(w; 0 .. 8) { immutable v = r.read!ulong; assert(w >= 1 && w <= 3 || v == 0 || (w == 0 && v == PartFlag.lateStart)); }    // 1〜3 は tickRate，startSeq，startTick
                     foreach(____; 0 .. r.read!ulong) {
                         immutable len = r.read!ulong;
                         chs ~= u64(len) ~ cast(ubyte[]) r.readArray!(Complex!float)(cast(size_t) len);
@@ -1955,7 +2138,7 @@ unittest
         void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
         size_t maxCaptureSamples() @nogc { return 100; }
 
-        bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc {
+        bool alignedCapture(scope C[][] buffers, size_t alignSize, out CaptureTime) @nogc {
             lastAlignSize = alignSize;
             if(buffers[0].length == 50) {   // 50サンプルの要求は失敗させる．実際のデバイスと同じく，理由を自分で記録する
                 import errlog : report, ErrType;
@@ -2303,7 +2486,7 @@ unittest
         void startContinuousReceive(scope const(ubyte)[]) @nogc {}
         void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
         size_t maxCaptureSamples() @nogc { return 100; }
-        bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc { return true; }
+        bool alignedCapture(scope C[][] buffers, size_t alignSize, out CaptureTime) @nogc { return true; }
     }
 
     immutable oldLimit = rxMemoryLimit;
@@ -2390,7 +2573,7 @@ version(unittest)
         void startContinuousReceive(scope const(ubyte)[]) @nogc {}
         void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
         size_t maxCaptureSamples() @nogc { return 100; }
-        bool alignedCapture(scope RC[][] buffers, size_t alignSize) @nogc {
+        bool alignedCapture(scope RC[][] buffers, size_t alignSize, out CaptureTime) @nogc {
             import core.thread : Thread;
             import core.time : msecs;
             Thread.sleep(captureMs.msecs);
@@ -3537,105 +3720,6 @@ unittest
 }
 
 
-// L11b: 予約し直した最初のサンプルが 1 パケット遅れたら，次のグリッドの点まで読み捨てる（#43）．2 チャネルで，捨てる数が 1 回の読みより多い場合も
-unittest
-{
-    foreach(chunk; [size_t.max, 5]) {
-        errlog.resetForTest();
-        auto dev = new GridFake;
-        dev.nch = 2;
-        dev.chunk = chunk;
-        dev.lateRemain = 1;
-        dev.startLag = 20;          // 16 サンプルの枠の 1.25 個ぶん遅れる．次の点は 32 サンプル後で，12 サンプル捨てる
-        dev.tickOffset = 20 * 20;   // 刻み／サンプル = 320 / 16 = 20
-        atomicStore(dev.gate, false);
-        auto ctrl = gridCtrl("GridCtrl11b", [cast(IStreamer) dev]);
-        ctrl.spawnDeviceThreads();
-        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
-
-        assert(gridPush(ctrl, 30));
-        atomicStore(dev.gate, true);
-        auto res = gridFetch(ctrl);
-        assert(res.length == 2 && res[0].length == 30 && res[1].length == 30);
-        assert(gridIs(res[0], 7 * 16 + 32));
-        assert(gridIs(res[1], 7 * 16 + 32));
-        assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11b") == 1);
-        assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11b", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 512, not the reserved tick 112; moved to tick 752 (+32 samples)") == 1);
-    }
-}
-
-
-// L11c: singleThread で 2 本．片方だけ遅れても，両方が同じグリッドの点から始まる（#43）．遅れていない方の枠は先に埋まっている
-unittest
-{
-    errlog.resetForTest();
-    auto a = new GridFake, b = new GridFake;
-    a.lateRemain = 1;
-    a.startLag = 20;
-    a.tickOffset = 400;
-    atomicStore(a.gate, false);
-    auto ctrl = gridCtrl("GridCtrl11c", [cast(IStreamer) b, a], true);
-    ctrl.spawnDeviceThreads();
-    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
-
-    assert(gridPush(ctrl, 30));
-    atomicStore(a.gate, true);
-    auto res = gridFetch(ctrl);
-    assert(res.length == 2 && res[0].length == 30 && res[1].length == 30);
-    assert(gridIs(res[0], 7 * 16 + 32));    // B（遅れていない）は 32 サンプル捨てる
-    assert(gridIs(res[1], 7 * 16 + 32));    // A は 12 サンプル捨てる
-    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11c") == 1);
-    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11c", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 512, not the reserved tick 112; moved to tick 752 (+32 samples)") == 1);
-}
-
-
-// L11d: 遅れがちょうど 1 枠（16 サンプル）のとき，捨てるものは無く，結果は正しいグリッドの点から始まる．記録に skipped は付かない（#43）
-unittest
-{
-    errlog.resetForTest();
-    auto dev = new GridFake;
-    dev.lateRemain = 1;
-    dev.startLag = 16;
-    dev.tickOffset = 16 * 20;
-    atomicStore(dev.gate, false);
-    auto ctrl = gridCtrl("GridCtrl11d", [cast(IStreamer) dev]);
-    ctrl.spawnDeviceThreads();
-    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
-
-    assert(gridPush(ctrl, 30));
-    atomicStore(dev.gate, true);
-    auto res = gridFetch(ctrl);
-    assert(res.length == 1 && gridIs(res[0], 7 * 16 + 16));
-    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11d") == 1);
-    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11d", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick 432, not the reserved tick 112") == 1);
-    assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "GridCtrl11d", "skipped") == 0);
-}
-
-
-// L11e: 読み捨てている間，読んだ分がすべて捨てられる回も，進捗が進む（TCP 側が「サンプルが来ていない」と判定しない．#43）
-unittest
-{
-    errlog.resetForTest();
-    auto dev = new GridFake;
-    dev.lateRemain = 1;
-    dev.chunk = 1;                  // 1 回に 1 サンプル．12 回の読みが丸ごと捨てられる（遅れ 20，次の点まで 32 サンプル）
-    dev.startLag = 20;
-    dev.tickOffset = 400;
-    atomicStore(dev.gate, false);
-    auto ctrl = gridCtrl("GridCtrl11e", [cast(IStreamer) dev]);
-    ctrl.spawnDeviceThreads();
-    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
-
-    assert(gridPush(ctrl, 16));
-    atomicStore(dev.gate, true);
-    auto res = gridFetch(ctrl);
-    assert(res.length == 1 && gridIs(res[0], 7 * 16 + 32));
-    // 捨てる 12 回＋枠 2 つを埋める 32 回の読みがすべて進捗に数えられる．数えないと，最大でも 32 で止まる
-    foreach(size_t i, ctrl.ThreadType t; ctrl.threadList)
-        waitFor({ return atomicLoad(t._progress) >= 44; }, "the progress to count the skipped reads");
-}
-
-
 // L12: 共通の t1 にできないとき（刻みの間隔が違う，間隔が求められない，始め直せない受信器が同じスレッドにある）は，予約し直さず諦める
 unittest
 {
@@ -3666,6 +3750,498 @@ unittest
     }
 }
 
+
+
+// ---- 受信の付属情報（時刻と抜け．S5） ----
+
+version(unittest)
+{
+    // 装置のサンプル番号を値にする偽の受信器．jumps の順に，番号が at になる所で by だけ飛び（抜け），時刻はさらに off 刻みずれる
+    private final class GapRx : IGridRestartReceiver!(Complex!float), IRxTiming
+    {
+        alias C = Complex!float;
+        static struct Jump { ulong at; long by; long off; }
+        enum ulong first = 1000;        // 最初のサンプルの番号（0 で埋めた所と区別するため0にしない）
+        Jump[] jumps;
+        long tps = 20;                  // 0 なら刻みとサンプルの比が整数でない
+        double rate = 200e6;            // 刻みのレート．サンプルのレートは rate / tps
+        ulong chunk = 5;
+        ulong noTimeAt = ulong.max;     // この番号から始まる読みは時刻が無い
+        ulong n, readAt;
+        long off, readOff;
+        size_t nextJump;
+
+        string nameImpl() shared const @nogc { return "GapRx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void startContinuousReceive(scope const(ubyte)[]) @nogc { n = first; off = 0; nextJump = 0; }
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void singleReceive(scope C[][] bufs, scope const(ubyte)[], scope size_t[] rx) @nogc
+        {
+            while(nextJump < jumps.length && jumps[nextJump].at <= n) {
+                n += jumps[nextJump].by;
+                off += jumps[nextJump].off;
+                ++nextJump;
+            }
+            ulong len = bufs[0].length < chunk ? bufs[0].length : chunk;
+            if(nextJump < jumps.length && jumps[nextJump].at - n < len) len = jumps[nextJump].at - n;
+            foreach(i; 0 .. cast(size_t) len) bufs[0][i] = C(n + i, 0);
+            readAt = n;
+            readOff = off;
+            n += len;
+            rx[] = cast(size_t) len;
+        }
+        bool lastRxTick(double, out long tick) @nogc
+        {
+            if(readAt == noTimeAt) return false;
+            tick = cast(long) readAt * (tps ? tps : 1) + readOff;
+            return true;
+        }
+        bool takeLate() @nogc { return false; }
+        bool stopForRegrid() @nogc { return true; }
+        bool gridPeriod(size_t alignSize, out double tickRate, out long stepTicks) @nogc
+        {
+            tickRate = rate;
+            stepTicks = tps * cast(long) alignSize;
+            return tps != 0;
+        }
+        bool takeFirstSample(out GridStart) @nogc { return false; }
+        ulong nextGridIndex(size_t, double) @nogc { return 0; }
+        bool restartOnGrid(size_t, ulong) @nogc { return true; }
+    }
+
+    // 時刻は持たず，捨てた数を答える受信器（HackRF の形）
+    private final class DropRx : IContinuousReceiver!(Complex!float), IRxDropCounter
+    {
+        alias C = Complex!float;
+        ulong n = 1, reads;
+        ulong dropped;
+        double rate = 0;
+        double dropRate() @nogc { return rate; }
+        string nameImpl() shared const @nogc { return "DropRx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void startContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void stopContinuousReceive(scope const(ubyte)[]) @nogc {}
+        void singleReceive(scope C[][] bufs, scope const(ubyte)[], scope size_t[] rx) @nogc
+        {
+            if(++reads == 3) { n += 7; dropped = 7; }
+            immutable len = bufs[0].length < 4 ? bufs[0].length : 4;
+            foreach(i; 0 .. len) bufs[0][i] = C(n + i, 0);
+            n += len;
+            rx[] = len;
+        }
+        ulong takeDropped(out bool unknown) @nogc { immutable r = dropped; dropped = 0; return r; }
+    }
+
+    // タイミングを答える GridFake．刻み／サンプル = 320 / 16 = 20
+    private final class TimedGridFake : GridFake, IRxTiming
+    {
+        ulong readStart;
+        override void singleReceive(scope C[][] bufs, scope const(ubyte)[] q, scope size_t[] rx) @nogc
+        {
+            readStart = atomicLoad(idx);
+            super.singleReceive(bufs, q, rx);
+        }
+        bool lastRxTick(double, out long tick) @nogc { tick = cast(long) readStart * 20; return true; }
+        override bool takeFirstSample(out GridStart info) @nogc
+        {
+            if(!super.takeFirstSample(info)) return false;
+            info.reservedTick = cast(long)(lastK * 16) * 20;
+            info.actualTick = info.reservedTick + tickOffset;
+            return true;
+        }
+    }
+
+    private struct S5Part
+    {
+        uint flags, tps;
+        ulong startSeq, dropped;
+        long startTick, firstTick, originTick;
+        ulong[3][] gaps;        // offset, count, resumeTick
+        Complex!float[][] chs;
+    }
+
+    // 結果を 1 つ取り出し，ストリーマーごとの Part を返す
+    private S5Part[] s5Fetch(CyclicRXController!(Complex!float) ctrl)
+    {
+        ulong[2] mm = [0, 1];
+        ubyte[] resp;
+        waitFor({
+            resp = null;
+            ctrl.processMessage(Cmd.RX_FETCH, cast(ubyte[]) mm[], (scope const(ubyte)[] b){ resp ~= b; });
+            return (cast(ulong[]) resp[0 .. 16])[1] == 1;
+        }, "a receive result");
+        auto r = BinaryReader(resp);
+        assert(r.read!ulong == r.length);
+        r.read!ulong; r.read!ulong; r.read!ulong;       // 件数，status，requestCmdSeq
+        S5Part[] dst;
+        foreach(_; 0 .. r.read!ulong) {
+            S5Part p;
+            immutable w0 = r.read!ulong;
+            p.flags = cast(uint) w0;
+            p.tps = cast(uint) (w0 >> 32);
+            r.read!ulong;       // tickRate
+            p.startSeq = r.read!ulong;
+            p.startTick = r.read!long;
+            p.firstTick = r.read!long;
+            p.originTick = r.read!long;
+            p.dropped = r.read!ulong;
+            foreach(__; 0 .. r.read!ulong) {
+                ulong[3] g = [r.read!ulong, r.read!ulong, r.read!ulong];
+                p.gaps ~= g;
+            }
+            foreach(__; 0 .. r.read!ulong) {
+                immutable len = cast(size_t) r.read!ulong;
+                p.chs ~= r.readArray!(Complex!float)(len).dup;
+            }
+            dst ~= p;
+        }
+        assert(r.length == 0);
+        return dst;
+    }
+
+    // 0 の位置と抜けの一覧と firstTick を突き合わせる：抜けの中は 0，外はその時刻の番号のサンプル．
+    // 抜けの直後のサンプルは，名目の位置から半サンプル以内
+    private void s5Check(in S5Part p, size_t len, long maxOff = 0)
+    {
+        import std.math : abs;
+        assert(p.flags == PartFlag.hasTime && p.tps == 20);
+        assert(p.chs.length == 1 && p.chs[0].length == len);
+        ulong total;
+        auto inGap = new bool[len];
+        foreach(g; p.gaps) {
+            inGap[cast(size_t) g[0] .. cast(size_t)(g[0] + g[1])] = true;
+            total += g[1];
+            // 一覧の resumeTick は，名目の位置（抜けの終わり）から半サンプル以内
+            if(g[0] + g[1] < len) assert(abs(cast(long) g[2] - (p.firstTick + cast(long)(g[0] + g[1]) * p.tps)) <= p.tps / 2);
+        }
+        assert(total == p.dropped);
+        foreach(i, e; p.chs[0]) {
+            if(inGap[i]) assert(e == Complex!float(0, 0));
+            else {
+                immutable long t = p.firstTick + cast(long) i * p.tps;
+                assert(abs(cast(long) e.re * p.tps - t) <= maxOff + p.tps / 2);
+            }
+        }
+    }
+
+    // 止まった状態で要求を積んでから始める（どの要求も続けて録れ，抜けが要求の外へ落ちない）
+    private void s5Run(string name, IStreamer[] devs, ulong[] lens, void delegate(size_t, S5Part[]) check, bool single = false)
+    {
+        import std.json;
+        errlog.resetForTest();
+        JSONValue[string] cfg = ["alignSize": JSONValue(16), "initStreaming": JSONValue(false), "singleThread": JSONValue(single)];
+        auto ctrl = new CyclicRXController!(Complex!float)();
+        ctrl.setup(name, devs, cfg);
+        ctrl.spawnDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+        foreach(n; lens) assert(gridPush(ctrl, n));
+        gridSend(ctrl, 0b00010001);
+        foreach(i; 0 .. lens.length) check(i, s5Fetch(ctrl));
+    }
+}
+
+
+// 枠の中の抜け，枠をまたぐ抜け，要求より長い抜け（alignSize 16）
+unittest
+{
+    auto a = new GapRx;
+    a.jumps = [GapRx.Jump(1004, 3), GapRx.Jump(1013, 10), GapRx.Jump(1040, 200)];
+    ulong got;
+    s5Run("S5a", [cast(IStreamer) a], [48, 96, 160], (i, p) {
+        assert(p.length == 1);
+        s5Check(p[0], [48, 96, 160][i]);
+        assert(p[0].originTick == 1000 * 20 && p[0].startTick == 1000 * 20);
+        if(i == 0) {
+            // 4..7（枠の中），13..23（枠をまたぐ），40 から 200（要求より長い）
+            assert(p[0].gaps == [[4UL, 3, 1007 * 20], [13UL, 10, 1023 * 20], [40UL, 8, 1240 * 20]]);
+            assert(p[0].firstTick == 1000 * 20);
+        }
+        got += p[0].dropped;
+    });
+    assert(got == 213);     // 要求は枠の倍数なので捨て枠は無く，抜けはすべてどれかの結果に入る
+}
+
+
+// 負の飛びは TIME_BROKEN．そこから数え直す
+unittest
+{
+    auto a = new GapRx;
+    a.jumps = [GapRx.Jump(1004, -3), GapRx.Jump(1020, 4)];
+    s5Run("S5b", [cast(IStreamer) a], [16, 32], (i, p) {
+        if(i == 0) assert(p[0].flags == (PartFlag.hasTime | PartFlag.timeBroken) && p[0].dropped == 0);
+    });
+    assert(errlog.testCount(ErrType.RX_ERROR, "S5b", "the device time went backwards by 3 samples") == 1);
+}
+
+
+// 257 件目からは一覧に入らない（印が付き，合計は正しい）
+unittest
+{
+    auto a = new GapRx;
+    a.chunk = 2;
+    foreach(k; 0 .. 300) a.jumps ~= GapRx.Jump(1002 + 3 * k, 1);
+    s5Run("S5c", [cast(IStreamer) a], [1000], (i, p) {
+        assert(p[0].flags == (PartFlag.hasTime | PartFlag.gapsTruncated));
+        assert(p[0].gaps.length == maxGaps && p[0].dropped == 300);
+    });
+}
+
+
+// 複数のストリーマー（別スレッドと同じスレッド）．抜けはストリーマーごと
+unittest
+{
+    foreach(single; [false, true]) {
+        auto a = new GapRx, b = new GapRx;
+        a.jumps = [GapRx.Jump(1005, 40)];
+        b.chunk = 3;
+        b.jumps = [GapRx.Jump(1030, 2)];
+        s5Run("S5d", [cast(IStreamer) a, b], [64, 64], (i, p) {
+            assert(p.length == 2);
+            foreach(e; p) s5Check(e, 64);
+            if(i == 0) assert(p[0].dropped == 40 && p[1].dropped == 2 && p[0].firstTick == p[1].firstTick);
+        }, single);
+    }
+}
+
+
+// 格子に乗らない再開を何回くり返しても，ずれは半サンプルを超えない
+unittest
+{
+    auto a = new GapRx;
+    foreach(k; 0 .. 100) a.jumps ~= GapRx.Jump(1010 + 20 * k, 4, 9);      // 半サンプル（10 刻み）未満ずつ，積もる
+    ulong total;
+    s5Run("S5e", [cast(IStreamer) a], [4096], (i, p) {
+        s5Check(p[0], 4096, 100 * 9);    // 値は装置の番号なので，積もった時刻のずれの分は離れる
+        total = p[0].dropped;
+    });
+    assert(total > 400 && total <= 400 + 45 + 1);       // 4 x 100 + 積もった 900 刻み
+}
+
+
+// 比が整数でないときは埋めず，HAS_TIME も付けない
+unittest
+{
+    auto a = new GapRx;
+    a.tps = 0;
+    a.jumps = [GapRx.Jump(1004, 5)];
+    s5Run("S5f", [cast(IStreamer) a], [16], (i, p) {
+        assert(p[0].flags == 0 && p[0].tps == 0 && p[0].firstTick == 0 && p[0].originTick == 0 && p[0].dropped == 0 && p[0].gaps.length == 0);
+        assert(p[0].chs[0][3].re == 1003 && p[0].chs[0][4].re == 1009);
+    });
+}
+
+
+// 時刻の無い読みがあれば GAPS_UNKNOWN
+unittest
+{
+    auto a = new GapRx;
+    a.noTimeAt = 1016;     // 2 つ目の枠の最初の読み
+    s5Run("S5g", [cast(IStreamer) a], [16, 16], (i, p) {
+        assert(p[0].flags == (i == 1 ? PartFlag.hasTime | PartFlag.gapsUnknown : PartFlag.hasTime));
+    });
+}
+
+
+// 時刻が無くても，捨てた数が分かる受信器は埋めて一覧に書く
+unittest
+{
+    auto a = new DropRx;
+    s5Run("S5h", [cast(IStreamer) a], [32], (i, p) {
+        assert(p[0].flags == 0 && p[0].dropped == 7 && p[0].gaps == [[8UL, 7, 0]]);
+        foreach(j, e; p[0].chs[0]) assert(e.re == (j >= 8 && j < 15 ? 0 : 1 + j));
+    });
+}
+
+
+// 数えられなかった抜けを後で 0 にしたら，その 0 が入る結果すべてに GAPS_UNKNOWN
+unittest
+{
+    auto a = new GapRx;
+    a.jumps = [GapRx.Jump(1005, 10)];
+    a.noTimeAt = 1015;      // 抜けの直後の読み
+    s5Run("S5k", [cast(IStreamer) a], [16, 16, 16], (i, p) {
+        assert(p[0].flags == (i < 2 ? PartFlag.hasTime | PartFlag.gapsUnknown : PartFlag.hasTime));
+        assert(p[0].dropped == [6, 4, 0][i]);
+    });
+}
+
+
+// 印は結果に入る範囲だけ．枠の中の最初の位置で判定する（要求が alignSize の倍数でないとき）
+unittest
+{
+    auto a = new GapRx;
+    a.chunk = 4;
+    a.noTimeAt = 1008;      // 位置 8：4 サンプルの要求の外
+    s5Run("S5l", [cast(IStreamer) a], [4, 16], (i, p) { assert(p[0].flags == PartFlag.hasTime); });
+
+    auto b = new GapRx;
+    b.jumps = [GapRx.Jump(1002, -1), GapRx.Jump(1008, -1)];    // 同じ枠の位置 2 と 9 で後ろへ飛ぶ
+    s5Run("S5m", [cast(IStreamer) b], [4], (i, p) { assert(p[0].flags == (PartFlag.hasTime | PartFlag.timeBroken)); });
+}
+
+
+// 失敗した結果の Part には，サンプルに付く欄と印を書かない（成功したスレッドの分も）
+unittest
+{
+    errlog.resetForTest();
+    auto a = new GapRx;
+    a.jumps = [GapRx.Jump(1002, -1)];
+    auto b = new GridFake;
+    b.lateRemain = 1000;
+    atomicStore(b.gate, false);
+    JSONValue[string] cfg = ["alignSize": JSONValue(16), "initStreaming": JSONValue(false)];
+    auto ctrl = new CyclicRXController!(Complex!float)();
+    ctrl.setup("S5n", [cast(IStreamer) a, b], cfg);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 16));
+    gridSend(ctrl, 0b00010001);
+    waitFor({ return ctrl.threadList[0]._requestDoneQueue.length >= 1; }, "A to finish the request");
+    atomicStore(b.gate, true);
+    auto p = s5Fetch(ctrl);
+    assert(p[0].flags == PartFlag.hasTime && p[0].firstTick == 0 && p[0].dropped == 0 && p[0].chs[0].length == 0);
+}
+
+
+// 要求が無い間の長い抜けは，書かずに進む（2^40 サンプルは書いていたら終わらない）．進めた後も位置と時刻は合う
+unittest
+{
+    foreach(by; [1L << 23, 1L << 40]) {
+        errlog.resetForTest();
+        auto a = new GapRx;
+        a.rate = 2e16;      // 1e15 S/s：2^40 サンプルでも埋める上限（10 秒）の内
+        a.jumps = [GapRx.Jump(1100, by - 5000)];
+        auto ctrl = gridCtrl("S5o", [cast(IStreamer) a]);
+        ctrl.spawnDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+        auto t = ctrl.threadList[0];
+        waitFor({ return atomicLoad(*cast(shared) &t._blockPos) > by; }, "the skip");
+
+        assert(gridPush(ctrl, 64));
+        auto p = s5Fetch(ctrl)[0];
+        assert(p.firstTick - p.originTick > (by - 5000) * 20 && (p.firstTick - p.originTick) % (16 * 20) == 0);
+        if(by == 1L << 23) s5Check(p, 64);     // float の値で番号が表せる範囲
+    }
+}
+
+
+// 10 秒ちょうどの抜けは埋め，超える抜けは埋めずに TIME_BROKEN にして，そこから数え直す（要求がある間）
+unittest
+{
+    foreach(over; [false, true]) {
+        auto a = new GapRx;
+        a.rate = 2000;      // 100 S/s：上限は 1000 サンプル
+        a.jumps = [GapRx.Jump(1004, 1000 + over)];
+        s5Run("S5p", [cast(IStreamer) a], [1024, 16], (i, p) {
+            if(i == 0 && over) {
+                assert(p[0].flags == (PartFlag.hasTime | PartFlag.timeBroken));
+                assert(p[0].dropped == 0 && p[0].gaps.length == 0);
+                assert(p[0].chs[0][4].re == 2005);
+            } else {
+                s5Check(p[0], i == 0 ? 1024 : 16);
+                assert(p[0].dropped == (i == 0 ? 1000 : 0));
+            }
+        });
+        assert(errlog.testCount(ErrType.RX_ERROR, "S5p", "a gap of 1001 samples (10.010 s, longer than 10 s) was not zero-filled") == over);
+    }
+}
+
+
+// 同じ境目を，要求が無い間に通る．後の結果には印が付かず，時刻とサンプルが合う
+unittest
+{
+    foreach(over; [false, true]) {
+        errlog.resetForTest();
+        auto a = new GapRx;
+        a.rate = 2000;
+        a.jumps = [GapRx.Jump(1100, 1000 + over)];
+        auto ctrl = gridCtrl("S5q", [cast(IStreamer) a]);
+        ctrl.spawnDeviceThreads();
+        scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+        waitFor({ return atomicLoad(*cast(shared) &a.n) > 4000; }, "the jump to pass");
+
+        assert(gridPush(ctrl, 64));
+        s5Check(s5Fetch(ctrl)[0], 64);
+        assert(errlog.testCount(ErrType.RX_ERROR, "S5q", "a gap of ") == over);
+    }
+}
+
+
+// 時刻の無い受信器の捨てた数も，10 秒を超えたら埋めない
+unittest
+{
+    foreach(over; [false, true]) {
+        auto a = new DropRx;
+        a.rate = over ? 0.6 : 0.7;      // 7 サンプルは，10 秒ちょうどか，超える
+        s5Run("S5r", [cast(IStreamer) a], [32], (i, p) {
+            assert(p[0].flags == (over ? PartFlag.timeBroken : 0));
+            assert(p[0].dropped == (over ? 0 : 7));
+        });
+    }
+}
+
+
+// 始まりの遅れ（#43 の形）は先頭の抜けになる．予約し直した開始は LATE_START で，firstTick は予約した刻み．
+// 2 チャネルで，抜けが 1 回の読みや 1 つの枠より長い場合も
+unittest
+{
+    foreach(chunk; [size_t.max, 5]) {
+        foreach(lag; [16, 20, 100]) {
+            errlog.resetForTest();
+            auto dev = new TimedGridFake;
+            dev.nch = 2;
+            dev.chunk = chunk;
+            dev.lateRemain = 1;
+            dev.startLag = lag;
+            dev.tickOffset = lag * 20;
+            atomicStore(dev.gate, false);
+            auto ctrl = gridCtrl("S5i", [cast(IStreamer) dev]);
+            ctrl.spawnDeviceThreads();
+            scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+            assert(gridPush(ctrl, 130));
+            atomicStore(dev.gate, true);
+            auto p = s5Fetch(ctrl)[0];
+            assert(p.flags == (PartFlag.hasTime | PartFlag.lateStart));
+            assert(p.startTick == 7 * 16 * 20 && p.firstTick == p.startTick && p.originTick == 0);     // originTick は頼んだ時刻 t0
+            assert(p.dropped == lag && p.gaps == [[0UL, lag, cast(ulong) (p.startTick + lag * 20)]]);
+            foreach(ch; p.chs) {
+                foreach(e; ch[0 .. lag]) assert(e == Complex!float(0, 0));
+                assert(gridIs(ch[lag .. $], 7 * 16 + lag));
+            }
+            foreach(size_t i, ctrl.ThreadType t; ctrl.threadList)
+                waitFor({ return atomicLoad(t._progress) >= lag / 16; }, "the zero fill to count as progress");
+            assert(errlog.testCount(ErrType.RX_LATE_COMMAND, "S5i", "late command: could not start at t0=0.500000000 s; started at t1=2.000000000 s (t0 + 7 x 16 samples, attempt 1); the first sample was at tick ") == 1);
+        }
+    }
+}
+
+
+// 同じスレッドの 2 本で片方だけ遅れたら，両方が同じ firstTick から始まり，遅れた方にだけ先頭の抜けが付く
+unittest
+{
+    errlog.resetForTest();
+    auto a = new TimedGridFake, b = new TimedGridFake;
+    a.lateRemain = 1;
+    a.startLag = 20;
+    a.tickOffset = 400;
+    atomicStore(a.gate, false);
+    auto ctrl = gridCtrl("S5j", [cast(IStreamer) b, a], true);
+    ctrl.spawnDeviceThreads();
+    scope(exit) { ctrl.killDeviceThreads(); waitFor({ return ctrl.allDeviceThreadsFinished(); }, "the device threads to finish"); }
+
+    assert(gridPush(ctrl, 30));
+    atomicStore(a.gate, true);
+    auto p = s5Fetch(ctrl);
+    assert(p[0].firstTick == p[1].firstTick && p[0].dropped == 0 && p[1].dropped == 20);
+    assert(gridIs(p[0].chs[0], 7 * 16));
+    assert(gridIs(p[1].chs[0][20 .. $], 7 * 16 + 20));
+}
 
 // 積むのは全部か無しか：1 本の列に空きが後始末の分（2 つ）しかなければ，どのスレッドにも積まず，alignSize も変えない
 unittest

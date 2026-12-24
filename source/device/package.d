@@ -96,6 +96,46 @@ interface IContinuousReceiver(C) : IStreamer
 }
 
 
+/// 受信の読みの先頭のサンプルの時刻を答えるストリーマー（任意．無ければ受信結果に時刻も抜けも付かない）
+interface IRxTiming : IStreamer
+{
+    /// 直前の singleReceive で受け取った先頭のサンプルの刻み．時刻が無ければ false．サンプルを受け取った読みの直後に呼ぶ
+    bool lastRxTick(double tickRate, out long tick) @nogc;
+}
+
+
+/// 時刻は持たないが，捨てたサンプルの数が分かるストリーマー（HackRF）．読みは捨てた位置をまたがない
+interface IRxDropCounter : IStreamer
+{
+    /// 直前の singleReceive で受け取った先頭のサンプルの前で捨てた数（読むと消える）．unknown は，捨てた位置の控えが溢れた
+    ulong takeDropped(out bool unknown) @nogc;
+
+    /// サンプルのレート [S/s]（0 で埋める上限の秒数をサンプルに直す）．分からなければ 0（上限なし）
+    double dropRate() @nogc;
+}
+
+
+/// 装置に録った結果の時刻（C++ の CaptureTime と同じ配置）．tps が 0 なら時刻は使えない
+extern(C++) struct CaptureTime
+{
+    double tickRate;
+    long originTick;
+    long firstTick;
+    uint tps;       /// 1 サンプルあたりの刻み
+}
+
+
+/// 名目の位置との差（刻み）を抜けのサンプル数にする（cpp/uhd_usrp/rx_grid.hpp）．負は時刻が後ろへ飛んだ
+extern(C) long ezsdrGapSamples(long d, long tps) nothrow @nogc;
+extern(C) int ezsdrTestGapSamples() nothrow @nogc;
+
+
+unittest
+{
+    assert(ezsdrTestGapSamples() == 1);
+}
+
+
 /**
 要求ごとに，受信開始の時刻（原点）からalignSizeサンプルの倍数の時刻から録る受信器（装置のDRAMに録るものなど）．
 startContinuousReceiveは原点を決めるだけで，singleReceiveは使わない．
@@ -105,7 +145,7 @@ interface IAlignedCaptureReceiver(C) : IContinuousReceiver!C
     size_t maxCaptureSamples() @nogc;
 
     /// buffersの長さ分を録って書き込む．失敗したらfalse
-    bool alignedCapture(scope C[][] buffers, size_t alignSize) @nogc;
+    bool alignedCapture(scope C[][] buffers, size_t alignSize, out CaptureTime time) @nogc;
 }
 
 

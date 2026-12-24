@@ -9,6 +9,8 @@
 // (it takes a spinlock and could deadlock). A non-null pointer must point to a NUL-terminated string
 // valid for the duration of the call.
 extern "C" void ezsdrReportError(uint32_t type, char const* source, char const* msg) noexcept;
+// 装置の時刻 [ns] を付ける記録（送信の通知）．devNs が INT64_MIN なら時刻なし
+extern "C" void ezsdrReportErrorAt(uint32_t type, char const* source, char const* msg, int64_t devNs) noexcept;
 // このスレッドの命令の印を入れ替えて前の印を返す（source/errlog.d）
 extern "C" void* ezsdrSetReportMark(void* mark) noexcept;
 

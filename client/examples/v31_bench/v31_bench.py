@@ -172,15 +172,16 @@ def parse_fetch(body, dtype):
         status, _, req, nst = get("IIQQ")
         parts = []
         for _ in range(nst):
-            flags, _, rate, startSeq, startTick, _, _, _, ngaps = get("IIdQqqqQQ")
-            pos += 24 * ngaps
+            flags, tps, rate, startSeq, startTick, firstTick, originTick, dropped, ngaps = get("IIdQqqqQQ")
+            gaps = [get("QQq") for _ in range(ngaps)]       # (offset, count, resumeTick)
             chans = []
             for _ in range(get("Q")[0]):
                 (n,) = get("Q")
                 x = np.frombuffer(body, dtype, n, pos)
                 pos += n * dtype.itemsize
                 chans.append(ezsdr.typeConvert(x, dtype, np.complex64))
-            parts.append(dict(flags=flags, tickRate=rate, startSeq=startSeq, startTick=startTick, channels=chans))
+            parts.append(dict(flags=flags, ticksPerSample=tps, tickRate=rate, startSeq=startSeq, startTick=startTick,
+                              firstTick=firstTick, originTick=originTick, dropped=dropped, gaps=gaps, channels=chans))
         results.append(dict(status=status, req=req, parts=parts))
     assert pos == len(body), f"{len(body) - pos} trailing bytes"
     return results
@@ -703,9 +704,11 @@ def selftest():
             v = config_values(json.load(f))
         assert v[True, "gain"] == tx_gain and v.get((False, "gain")) == rx_gain, (name, v)
     x = np.arange(4, dtype=np.complex64)
-    part = struct.pack("<9Q", 0, 0, 7, 9, 0, 0, 0, 0, 2) + 2 * (struct.pack("<Q", 4) + x.tobytes())
+    part = struct.pack("<IIdQqqqQQQQqQ", 1, 20, 2e8, 7, 100, 120, 100, 2, 1, 1, 2, 160, 2) + 2 * (struct.pack("<Q", 4) + x.tobytes())
     r = parse_fetch(struct.pack("<Q", 1) + struct.pack("<3Q", 0, 3, 1) + part, np.dtype(np.complex64))
-    assert r[0]["req"] == 3 and r[0]["parts"][0]["startSeq"] == 7 and np.array_equal(r[0]["parts"][0]["channels"][1], x)
+    q = r[0]["parts"][0]
+    assert r[0]["req"] == 3 and q["startSeq"] == 7 and np.array_equal(q["channels"][1], x)
+    assert (q["ticksPerSample"], q["firstTick"], q["originTick"], q["dropped"], q["gaps"]) == (20, 120, 100, 2, [(1, 2, 160)])
 
     rate = 10e6
     rng = np.random.default_rng(1)
