@@ -602,6 +602,7 @@ struct RxDefaultStreamer : Streamer
     uhd::rfnoc::ddc_block_control::sptr ddc;
     size_t ddc_chan = 0;
     ezsdr::RxGrid grid;
+    ezsdr::RxPrimer primer;
 
     // shortcut: 全チャネルのレートは0番目と同じとみなす．刻みのレートはRadioのレート（Replay受信と同じ）
     double tickRate() { return this->radio ? this->radio->get_rate() : 0.0; }
@@ -655,6 +656,9 @@ struct RxDefaultStreamer : Streamer
             }
         });
 
+        if(!stream_cmd.stream_now)
+            this->primer.prime(*this->streamer, stream_cmd.time_spec, [this]{ return this->timeNow(); }, [this]{ return this->outRate(); }, ezsdr::elementSize(this->elementType));
+
         this->grid.onStart(stream_cmd.stream_now, t0, this->tickRate());
         this->streamer->issue_stream_cmd(stream_cmd);
     }
@@ -690,6 +694,7 @@ struct RxDefaultStreamer : Streamer
         const auto drainStart = std::chrono::steady_clock::now();
         for(int i = 0; i < 10000; ++i) {
             num = this->streamer->recv(rembufs, numSamples, this->md, 0.1);
+            this->primer.onRecv(this->md, num);
             drained += num;
             const auto ec = this->md.error_code;
             if(ec != uhd::rx_metadata_t::ERROR_CODE_NONE && ec != uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) ++events;
@@ -715,6 +720,7 @@ struct RxDefaultStreamer : Streamer
         uhd::ref_vector<void*> buf(buffptr, this->numChannel);
         uint64_t num = this->streamer->recv(buf, numSamples, this->md, 0.1);
         if(num > 0) this->grid.onSamples(this->md);
+        this->primer.onRecv(this->md, num);
 
         // 前の開始の古いlate通知は無視する（今の予約の時刻より前の通知，または時刻つきの開始を待っていないとき）
         bool late = this->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND;
