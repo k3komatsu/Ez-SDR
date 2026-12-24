@@ -85,6 +85,8 @@ struct RxStreamer
     size_t firstChannel = 0;    // 刻みと出力のレートを読むチャネル（shortcut: 全チャネルのレートは先頭と同じとみなす）
     size_t mboard = 0;          // そのチャネルのマザーボード．時刻と刻みのレートはこのマザーボードのものを使う
     ezsdr::RxGrid grid;
+    ezsdr::RxPrimer primer;
+    bool rfnocBased = false;    // primerが要るのはRFNoCの装置だけ
 };
 
 
@@ -503,6 +505,9 @@ static RxStreamerHandler getRxStreamerImpl(char const* name, DeviceHandler handl
         }
     }
     rxstreamer->elementType = ezsdr::convertStreamerElementType(srvfmt);
+    // RFNoCでない装置（B2xx，N2xxなど）では，UHDが例外を投げる
+    try { dev->usrp->get_mb_controller(rxstreamer->mboard); rxstreamer->rfnocBased = true; }
+    catch(uhd::not_implemented_error const&) {}
 
     uhd::rx_metadata_t md;
     md.has_time_spec = false;
@@ -774,6 +779,10 @@ void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* 
     });
 
     auto& usrp = handler.streamer->dev->usrp;
+    if(!stream_cmd.stream_now && handler.streamer->rfnocBased) {
+        auto s = handler.streamer;
+        s->primer.prime(*s->streamer, stream_cmd.time_spec, [&]{ return usrp->get_time_now(s->mboard); }, [&]{ return usrp->get_rx_rate(s->firstChannel); }, ezsdr::elementSize(s->elementType));
+    }
     handler.streamer->grid.onStart(stream_cmd.stream_now, t0, usrp->get_master_clock_rate(handler.streamer->mboard));
 
     if(stream_cmd.stream_now) {
@@ -813,6 +822,7 @@ bool stopContinuousReceiveImplUnsafe(RxStreamerHandler handler, bool bounded)
     const auto drainStart = std::chrono::steady_clock::now();
     for(int i = 0; i < 10000; ++i) {
         num = handler.streamer->streamer->recv(rembufs, numSamples, handler.streamer->md, 0.1);
+        handler.streamer->primer.onRecv(handler.streamer->md, num);
         drained += num;
         const auto ec = handler.streamer->md.error_code;
         if(ec != uhd::rx_metadata_t::ERROR_CODE_NONE && ec != uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) ++events;
@@ -837,6 +847,7 @@ uint64_t continuousReceiveImplUnsafe(RxStreamerHandler handler, void** buffptr, 
     // 時刻つきの開始を待つ間は0.1秒．UHDは待ち時間が切れてからlate commandを返すので，10秒だと検出が10秒遅れる
     uint64_t num = streamer->streamer->recv(buf, numSamples, streamer->md, streamer->grid.pending ? 0.1 : 10.0);
     if(num > 0) streamer->grid.onSamples(streamer->md);
+    streamer->primer.onRecv(streamer->md, num);
 
     // 前の開始の古いlate通知は無視する（今の予約の時刻より前の通知，または時刻つきの開始を待っていないとき）
     if(streamer->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND && !streamer->grid.pending) {

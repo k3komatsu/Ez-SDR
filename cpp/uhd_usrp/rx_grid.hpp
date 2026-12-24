@@ -2,10 +2,14 @@
 // 受信の late command の後，開始時刻t0からalignSizeサンプルの倍数の時刻に始め直すための時刻の計算と状態．
 // MultiUSRP と UHD_RFNoC の default 受信で共有する．装置ごとに違うのは，今の時刻，刻みのレート，出力のレートの取り方だけ．
 // 成功の記録はここでは行わない．D側が，同じ試行で全ストリーマーの最初のサンプルが揃ったときに1件記録する．
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
+#include <uhd/stream.hpp>
 #include <uhd/types/metadata.hpp>
 #include <uhd/types/time_spec.hpp>
 
@@ -23,6 +27,87 @@ struct GridStart
 
 namespace ezsdr
 {
+
+// UHDの複数チャネルの受信ストリーマーは，前に受け取ったパケットの時刻を停止と開始をまたいで覚えている．
+// 装置の時刻が戻った後（時刻合わせ）は，開始後の最初のパケットが捨てられ，受信が格子からずれる（#46）．
+// そのときだけ，時刻つきの開始の前に短い有限長の受信をして読み捨て，覚えている時刻を新しい時刻にしておく
+struct RxPrimer
+{
+    uhd::time_spec_t last{0.0};     // 最後に受け取ったサンプル列の時刻と長さ
+    size_t lastSamps = 0;
+
+    void onRecv(uhd::rx_metadata_t const& md, size_t num)
+    {
+        if(num > 0 && md.has_time_spec) { last = md.time_spec; lastSamps = num; }
+    }
+
+    // t0は利用者の開始時刻．timeNowとoutRateは装置への照会．失敗しても開始は失敗させない
+    template<class TimeNow, class OutRate>
+    void prime(uhd::rx_streamer& streamer, uhd::time_spec_t t0, TimeNow timeNow, OutRate outRate, size_t elemSize)
+    {
+        // 読み捨ての命令の時刻までの余裕，受け取りの余裕，打ち切りにかける上限，本番の命令を出す余裕（秒）
+        constexpr double lead = 0.03, slack = 0.02, abortLimit = 0.02, margin = 0.01;
+        // recvの時間切れはパケットを待つごとに適用されるので，短く区切って期限を超えにくくする
+        constexpr double slice = 0.01;
+        using clock = std::chrono::steady_clock;
+
+        const size_t channels = streamer.get_num_channels();
+        if(channels < 2 || lastSamps == 0) return;
+
+        bool issued = false, ended = false;
+        std::vector<uint8_t> buf;
+        std::vector<void*> ptrs(channels);
+        uhd::rx_metadata_t md;
+        size_t spp = 0;
+        try {
+            const double rate = outRate();
+            spp = streamer.get_max_num_samps();
+            if(!(rate > 0) || spp == 0) return;
+            buf.resize(channels * spp * elemSize);
+            for(size_t i = 0; i < channels; ++i)
+                ptrs[i] = buf.data() + i * spp * elemSize;
+
+            const uhd::time_spec_t now = timeNow();
+            // UHDが捨てるのは，前のパケットの時刻が開始時刻より後のときだけ
+            if(!(last + uhd::time_spec_t(lastSamps / rate) > t0)) return;
+
+            uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
+            cmd.num_samps = (channels + 1) * spp;   // 整列でチャネルごとに1パケットまで捨てられるので，チャネル数より多く
+            cmd.stream_now = false;
+            cmd.time_spec = now + uhd::time_spec_t(lead);
+            const double wait = lead + cmd.num_samps / rate + slack;
+            const double need = wait + slice + abortLimit + slice + margin;
+            if((t0 - now).get_real_secs() < need) {     // 読み捨てで開始を遅刻させない
+                std::cout << "[rx_grid] priming read skipped: the start time is less than " << need << " s ahead (the first packet may be dropped)" << std::endl;
+                return;
+            }
+
+            const auto deadline = clock::now() + std::chrono::duration<double>(wait);
+            issued = true;
+            streamer.issue_stream_cmd(cmd);
+            for(double left = wait; left > 0; left = std::chrono::duration<double>(deadline - clock::now()).count()) {
+                onRecv(md, streamer.recv(ptrs, spp, md, std::min(left, slice), true));
+                if(md.error_code == uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) continue;
+                if(md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE) break;
+                if(md.end_of_burst && !md.more_fragments) { ended = true; break; }
+            }
+            std::cout << "[rx_grid] priming read before the timed start (device time went backwards), "
+                      << (ended ? "ended by end of burst" : "aborted: ") << (ended ? "" : md.strerror().c_str()) << std::endl;
+        } catch(std::exception const& e) { std::cout << "[rx_grid] priming read failed: " << e.what() << std::endl; }
+        catch(...) { std::cout << "[rx_grid] priming read failed: unknown exception" << std::endl; }
+
+        if(!issued || ended) return;
+        // 残りが本番の受信に混ざらないように，止めて捨てる
+        try {
+            streamer.issue_stream_cmd(uhd::stream_cmd_t(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS));
+            const auto deadline = clock::now() + std::chrono::duration<double>(abortLimit);
+            do {
+                streamer.recv(ptrs, spp, md, slice, true);
+            } while(md.error_code != uhd::rx_metadata_t::ERROR_CODE_TIMEOUT && clock::now() < deadline);
+        } catch(std::exception const& e) { std::cout << "[rx_grid] cannot stop the priming read: " << e.what() << std::endl; }
+        catch(...) { std::cout << "[rx_grid] cannot stop the priming read: unknown exception" << std::endl; }
+    }
+};
 
 struct RxGrid
 {
