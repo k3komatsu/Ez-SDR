@@ -55,6 +55,7 @@ extern(C++, "uhd_usrp_multiusrp") nothrow @nogc
     RxStreamerHandler getRxStreamer(const(char)*, DeviceHandler, uint index);
     int getTimeSource(DeviceHandler handler, ulong mboard, char* buf, ulong len);
     bool getTimeNow(DeviceHandler handler, long* tick, double* tickRate);
+    bool getTimeRange(DeviceHandler handler, double* minSec, double* maxSec);
     double getTxChannelRate(TxStreamerHandler handler, ulong channel);
     double getRxChannelRate(RxStreamerHandler handler, ulong channel);
     ulong numTxStream(TxStreamerHandler handler);
@@ -102,6 +103,11 @@ class UHDMultiUSRP : IDevice, IClockDevice
         return this._name;
     }
 
+
+    bool timeRange(out double minSec, out double maxSec) shared @nogc
+    {
+        return .getTimeRange(cast()this.handler, &minSec, &maxSec);
+    }
 
     void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] q) shared
     {

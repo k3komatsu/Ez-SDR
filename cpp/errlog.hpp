@@ -36,6 +36,22 @@ struct UnmarkedReports {
     ~UnmarkedReports() { ezsdrSetReportMark(prev); }
 };
 
+// このスレッドの今の命令の印．std::async の作業へ渡して，作業の中の記録にも同じ印を付ける
+inline void* currentReportMark() noexcept
+{
+    void* m = ezsdrSetReportMark(nullptr);
+    ezsdrSetReportMark(m);
+    return m;
+}
+
+// 生きている間，このスレッドの記録に mark を付ける
+struct ReportMarkScope {
+    void* prev;
+    explicit ReportMarkScope(void* mark) : prev(ezsdrSetReportMark(mark)) {}
+    ReportMarkScope(ReportMarkScope const&) = delete;
+    ~ReportMarkScope() { ezsdrSetReportMark(prev); }
+};
+
 // Helpers for the C++ device code. None of them throws except cat().
 // エラー記録簿（source/errlog.d）への記録．どれも例外を出さない
 // 同じ文をログにも出す．記録のメッセージにはログの接頭辞を含めない

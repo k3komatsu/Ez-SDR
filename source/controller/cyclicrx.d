@@ -132,6 +132,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _state = alloc.makeArray!RunState(this.streamers.length);
         _startTick = alloc.makeArray!long(this.streamers.length);
         _startRate = alloc.makeArray!double(this.streamers.length);
+        _own = alloc.makeArray!ReceiveRequest(2 * maxResultQueueLength + 1);
     }
 
 
@@ -162,6 +163,9 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         _startTick = null;
         alloc.dispose(_startRate);
         _startRate = null;
+        alloc.dispose(_own);
+        _own = null;
+        _nOwn = _nDone = _nBefore = 0;
     }
 
 
@@ -210,11 +214,16 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     }
 
 
-    // 開始の命令．ストリーマごとに §1.5 の表に従う．一つでも開始するなら，録りかけの要求は頭から録り直す
-    private void _startCommand(scope const(ubyte)[] query, ulong atNs, StartEntry* entries) @nogc
+    // TCP スレッド（SYNC・TIME_SYNC）も読む．onInit の前は止まっている
+    public RunState runState(size_t i) shared @nogc { return i < _state.length ? atomicLoad(_state[i]) : RunState.stopped; }
+
+
+    // 開始の命令．ストリーマごとに §1.5 の表に従う．一つでも開始するなら，録りかけの要求は頭から録り直す．
+    // each（SYNC）があれば，時刻は query と atNs ではなく，ストリーマごとの each[i] を使う
+    private void _startCommand(scope const(ubyte)[] query, ulong atNs, StartEntry* entries, scope const(SyncStart)[] each = null) @nogc
     {
-        immutable timed = query.length != 0;
-        bool needed = timed;
+        bool needed = query.length != 0;
+        foreach(s; each) needed |= s.timed;
         foreach(st; _state) needed |= st != RunState.running;
         if(needed) {
             this._resetForStart();
@@ -222,8 +231,11 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         }
         bool all = true;
         foreach(size_t i, StreamerType d; this.streamers) {
-            auto r = startStreamer(_state[i], timed, timed ? timeUseOf(d, atNs) : 0, true, this.sourceName,
-                { d.startContinuousReceive(query); }, { d.stopContinuousReceive(null); });
+            immutable own = each.length ? startQuery(each[i]) : StartQuery.init;
+            const(ubyte)[] q = each.length ? own.get : query;
+            immutable timed = q.length != 0;
+            auto r = startStreamer(_state[i], timed, timed ? timeUseOf(d, each.length ? each[i].atNs : atNs) : 0, true, this.sourceName,
+                { d.startContinuousReceive(q); }, { d.stopContinuousReceive(null); });
             if(entries !is null) entries[_firstSlot + i] = r;
             all &= _state[i] == RunState.running;
         }
@@ -268,6 +280,15 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
 
         atomicOp!"+="(_ticks, 1);       // 止まっているときの取得が，失敗にする要求が残っていないかを確かめるのに使う
 
+        // SYNC の成功が確定するまで持っていた要求を，録った順に完了キューへ移す
+        while(_nDone != 0 && !atomicLoad(_holdDone) && !_requestDoneQueue.filled) {
+            auto req = this._ownRemove(0);
+            --_nDone;
+            immutable pushed = _requestDoneQueue.push(req);
+            assert(pushed);
+            ++_completed;
+        }
+
         // TCP スレッドが捨てた要求は，中身を入れずに完了キューへ移す（#16）
         if(_completed < atomicLoad(_failUpTo)) {
             this._failCurrent();
@@ -281,7 +302,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         }
 
         if(_capture !is null) {
-            if(_isStreaming) this._captureTick();
+            if(_isStreaming && !atomicLoad(_holdDone)) this._captureTick();
             return;
         }
 
@@ -289,7 +310,8 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         // 失敗が確定するのは，(a) どれかのスレッドが諦めて，その要求の group に印を付けたとき，(b) このスレッドが諦めて，
         // 諦めた時点で積まれていた要求（_failPending 個）のとき，(c) 諦めた状態で受信中のとき．
         // 受信が止まっているとき，または諦めた後に限り，tick の先頭で要求を取り出す（通常の受信では，要求を取り出す時刻を従来のままにする）
-        immutable failing = _failPending > 0 || (_isStreaming && _lateGaveUp);
+        // SYNC の成功が確定するまでは失敗にしない（失敗した SYNC のあとは，次の開始で録り直す）
+        immutable failing = !atomicLoad(_holdDone) && (_failPending > 0 || (_isStreaming && _lateGaveUp));
         if(!_isStreaming || failing) {
             this._loadRequest();
             if(_requestNow.hasRequest && (failing || this._groupFailed())) {
@@ -419,26 +441,66 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
                 if(num != 0 && _requestNow.remain == 0) this._stamp(_requestNow.stamps);     // 後の開始で書き換わらないよう，録り終えた時に書く
 
                 // リクエストが完了したら，完了キューに追加
-                if(_requestNow.remain == 0) this._pushDone();
+                if(_requestNow.remain == 0 && this._pushDone() && _failPending > 0) --_failPending;    // 保持中に録れた，失敗にする予定だった要求
             }
         }
     }
 
 
-    // 録り終えた現在の要求を完了キューへ移す．空きが無ければ false
+    // 録り終えた現在の要求を完了キューへ移す．空きが無ければ false．
+    // SYNC の成功が確定するまでは _own に持ち，次の要求を続きの枠から録る（持っているものがあれば，順を保つためその後ろに並べる）
     private bool _pushDone() @nogc
     {
-        ReceiveRequest doneReq;
-        doneReq.buffer = cast(shared) _requestNow.buffer;
-        doneReq.group = _requestNow.group;
-        doneReq.stamps = cast(shared) _requestNow.stamps;
-        if(!_requestDoneQueue.push(doneReq)) return false;
+        if(atomicLoad(_holdDone) || _nDone != 0) {
+            if(_nOwn + 1 >= _own.length) return false;     // 失敗したときに録りかけを戻す分を残す
+            this._ownInsert(_nDone, this._takeCurrent());
+            ++_nDone;
+            return true;    // _completed は完了キューへ移すときに数える
+        }
+        if(_requestDoneQueue.filled) return false;
+        immutable pushed = _requestDoneQueue.push(this._takeCurrent());
+        assert(pushed);
         ++_completed;
+        return true;
+    }
+
+
+    private ReceiveRequest _takeCurrent() @nogc
+    {
+        ReceiveRequest r;
+        r.alignSize = _requestNow.alignSize;
+        r.buffer = cast(shared) _requestNow.buffer;
+        r.group = _requestNow.group;
+        r.stamps = cast(shared) _requestNow.stamps;
         _requestNow.hasRequest = false;
         _requestNow.buffer = null;
         _requestNow.group = null;
         _requestNow.stamps = null;
-        return true;
+        return r;
+    }
+
+
+    private void _ownInsert(size_t at, ReceiveRequest r) @nogc
+    {
+        foreach_reverse(i; at .. _nOwn) _own[i + 1] = _own[i];
+        _own[at] = r;
+        ++_nOwn;
+    }
+
+
+    private ReceiveRequest _ownRemove(size_t at) @nogc
+    {
+        auto r = _own[at];
+        foreach(i; at + 1 .. _nOwn) _own[i - 1] = _own[i];
+        --_nOwn;
+        return r;
+    }
+
+
+    // まだ録り終えていない要求の数
+    private size_t _unrecorded() @nogc
+    {
+        return (_requestNow.hasRequest ? 1 : 0) + (_nOwn - _nDone) + _requestWaitQueue.lengthAcquire;
     }
 
 
@@ -604,7 +666,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     {
         _lateGaveUp = true;
         _state[] = stopped ? RunState.stopped : RunState.unknown;    // 開始の判定では止まっている扱い（停止が失敗したら分からない）
-        _failPending = (_requestNow.hasRequest ? 1 : 0) + _requestWaitQueue.lengthAcquire;
+        _failPending = this._unrecorded();
         reportf(ErrType.RX_LATE_COMMAND, this.sourceName, "late command: %.*s; %s. Stop and start the receive loop again",
             cast(int) reason.length, reason.ptr,
             !stopped ? "the stop failed, so reception may still be running".ptr
@@ -616,7 +678,10 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
     {
         if(_requestNow.hasRequest) return;
         ReceiveRequest req;
-        if(_requestWaitQueue.pop(req)) {
+        // 失敗した SYNC で録り直す要求は，待機列より先
+        immutable redo = _nOwn > _nDone;
+        if(redo) req = this._ownRemove(_nDone);
+        if(redo || _requestWaitQueue.pop(req)) {
             _requestNow.buffer = cast(shared(C)[][]) req.buffer;
             _requestNow.remain = req.buffer[0].length;
             _requestNow.alignSize = req.alignSize;
@@ -647,7 +712,7 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
         import core.thread : Thread;
         import core.time : msecs;
 
-        if(_requestDoneQueue.filled) {
+        if(_requestDoneQueue.filled || _nDone != 0) {      // 持っている要求より先には積まない
             Thread.sleep(1.msecs);
             return false;
         }
@@ -722,6 +787,11 @@ class CyclicRXControllerThread(C) : ControllerThreadImpl!(IContinuousReceiver!C)
   private:
     bool _started;                  // onStart を通った（onFinish が受信を止めるかの判定）
     shared bool _isStreaming;       // TCP スレッドも読む（受信が動いていないかの判定）
+    shared bool _holdDone;          // SYNC の開始のあと，成功が確定するまで，録り終えた要求を完了キューへ移さない（開始の作業が立てる）
+    ReceiveRequest[] _own;          // [0, _nDone) は録り終えて完了キューへ移していないもの，[_nDone, _nOwn) は録り直すもの
+    size_t _nDone, _nOwn;
+    size_t _nBefore;                // _own の先頭のうち，SYNC の開始より前に録り終えていた数（失敗しても録り直さない）
+    size_t _failBefore;             // SYNC の開始の前の _failPending
     ulong _completed;               // 完了キューへ積んだ数（このスレッドだけが書く）
     shared ulong _ticks;            // onRunTick の回数（このスレッドだけが書く）
     RunState[] _state;              // ストリーマごと．_isStreaming は全部が running のときだけ真（諦めた後は _lateGaveUp が別に持つ）
@@ -931,7 +1001,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                     }
                     // 諦めた後に受け付けた要求も，STOP の後の tick で失敗として返す（この時点で待っている分まで）
                     if(thread._lateGaveUp)
-                        thread._failPending = (thread._requestNow.hasRequest ? 1 : 0) + thread._requestWaitQueue.lengthAcquire;
+                        thread._failPending = thread._unrecorded();
                 }, cast(shared(StopEntry)*) stopped.ptr)) this.reportQueueFull();
             }
             break;
@@ -994,7 +1064,59 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                     if(m !is null && m.response !is null)
                         with((cast(StartEntry*) (m.response + 2 * ulong.sizeof))[thread._firstSlot + si]) { action = 3; timeUse = 0; }
                 }
+                // SYNC の失敗：開始のあとに録り終えて持っていた要求と録りかけは，次の開始で頭から録り直す
+                if(atomicLoad(thread._holdDone)) {
+                    if(thread._requestNow.hasRequest) thread._ownInsert(thread._nDone, thread._takeCurrent());
+                    thread._nDone = thread._nBefore;
+                    // この開始の中の遅刻の諦めは取り消す（あとの STOP で，残した要求を失敗にしない）
+                    thread._failPending = thread._failBefore;
+                    thread._lateGaveUp = false;
+                    atomicStore(thread._holdDone, false);
+                }
             })) this.reportQueueFull();
+    }
+
+
+    override Direction direction() { return Direction.rx; }
+    override bool sharesThread() { return _singleThread; }
+
+
+    override
+    RunState streamerState(size_t i)
+    {
+        return _singleThread ? this.threadList[0].runState(i) : this.threadList[i].runState(0);
+    }
+
+
+    override
+    void queueSyncStart(scope const(SyncStart)[] starts)
+    {
+        size_t first;
+        foreach(ThreadType t; this.threadList) {
+            auto mine = makeUniqueArray!SyncStart(t.streamers.length);
+            mine.array[] = starts[first .. first + mine.length];
+            first += mine.length;
+            if(!t.invoke(function(CyclicRXControllerThread!C thread, ref UniqueArray!SyncStart starts){
+                // 開始より前に録り終えて完了キューの空きを待つ要求は，失敗しても録り直さない
+                if(thread._requestNow.hasRequest && thread._requestNow.remain == 0 && thread._requestNow.buffer[0].length != 0
+                   && thread._nOwn + 1 < thread._own.length) {
+                    thread._ownInsert(thread._nDone, thread._takeCurrent());
+                    ++thread._nDone;
+                    if(thread._failPending > 0) --thread._failPending;
+                }
+                thread._nBefore = thread._nDone;
+                thread._failBefore = thread._failPending;
+                atomicStore(thread._holdDone, true);
+                thread._startCommand(null, 0, null, starts.array);
+            }, move(mine))) this.reportQueueFull();
+        }
+    }
+
+
+    override
+    void releaseSyncHold()
+    {
+        foreach(ThreadType t; this.threadList) atomicStore(t._holdDone, false);
     }
 
 

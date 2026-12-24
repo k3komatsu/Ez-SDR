@@ -85,7 +85,8 @@ struct RxStreamer
     uhd::rx_metadata_t md;
 
     size_t firstChannel = 0;    // 刻みと出力のレートを読むチャネル（shortcut: 全チャネルのレートは先頭と同じとみなす）
-    size_t mboard = 0;          // そのチャネルのマザーボード．時刻と刻みのレートはこのマザーボードのものを使う
+    size_t mboard = 0;          // そのチャネルのマザーボード．刻みのレートはこのマザーボードのものを使う
+    std::vector<size_t> mboards;    // 全チャネルのマザーボード．時刻はこの中の最も進んだもの（ezsdr::latestTime）
     ezsdr::RxGrid grid;
     ezsdr::RxPrimer primer;
     bool rfnocBased = false;    // primerが要るのはRFNoCの装置だけ
@@ -500,14 +501,19 @@ static RxStreamerHandler getRxStreamerImpl(char const* name, DeviceHandler handl
     rxstreamer->numChannel = channels.size();
     rxstreamer->channels = channels;
     rxstreamer->firstChannel = channels.at(0);
-    {   // チャネル番号 → マザーボード（各マザーボードのサブデバイス指定の数を順に数える）
+    for(size_t ch : channels) {   // チャネル番号 → マザーボード（各マザーボードのサブデバイス指定の数を順に数える）
         size_t base = 0;
         for(size_t m = 0; m < dev->usrp->get_num_mboards(); ++m) {
             const size_t n = dev->usrp->get_rx_subdev_spec(m).size();
-            if(rxstreamer->firstChannel < base + n) { rxstreamer->mboard = m; break; }
+            if(ch < base + n) {
+                if(ch == rxstreamer->firstChannel) rxstreamer->mboard = m;
+                if(std::find(rxstreamer->mboards.begin(), rxstreamer->mboards.end(), m) == rxstreamer->mboards.end()) rxstreamer->mboards.push_back(m);
+                break;
+            }
             base += n;
         }
     }
+    if(rxstreamer->mboards.empty()) rxstreamer->mboards.push_back(0);
     rxstreamer->elementType = ezsdr::convertStreamerElementType(srvfmt);
     // RFNoCでない装置（B2xx，N2xxなど）では，UHDが例外を投げる
     try { dev->usrp->get_mb_controller(rxstreamer->mboard); rxstreamer->rfnocBased = true; }
@@ -565,6 +571,24 @@ bool getTimeNow(DeviceHandler handler, int64_t* tick, double* tickRate)
     }
     catch(std::exception const& e) { reportException(handler.dev->name, "DEV_TIME_GET", e.what()); }
     catch(...) { reportException(handler.dev->name, "DEV_TIME_GET", "unknown exception"); }
+    return false;
+}
+
+
+// 全マザーボードの今の時刻の最小と最大 [s]
+bool getTimeRange(DeviceHandler handler, double* minSec, double* maxSec)
+{
+    try {
+        std::shared_lock<std::shared_mutex> lock(handler.dev->timemtx);
+        for(size_t m = 0; m < handler.dev->usrp->get_num_mboards(); ++m) {
+            const double t = handler.dev->usrp->get_time_now(m).get_real_secs();
+            if(m == 0 || t < *minSec) *minSec = t;
+            if(m == 0 || t > *maxSec) *maxSec = t;
+        }
+        return true;
+    }
+    catch(std::exception const& e) { reportException(handler.dev->name, "get_time_now", e.what()); }
+    catch(...) { reportException(handler.dev->name, "get_time_now", "unknown exception"); }
     return false;
 }
 
@@ -729,8 +753,10 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
         ezsdr::requireJson(key, jsonstr);
         std::cout << "[multiusrp.cpp] set_time_unknown_pps_to_zero" << std::endl;
         dev->asyncTaskPool.removeDone();
-        dev->asyncTaskPool.enqueue([dev](){
-            // std::asyncのfutureに入った例外は誰も読まないので，ここで記録する
+        dev->asyncTaskPool.enqueue([dev, mark = ezsdr::currentReportMark()](){
+            // std::asyncのfutureに入った例外は誰も読まないので，ここで記録する．命令（TIME_SYNC・SYNC）の印を付ける．
+            // 命令は wait_set_time_unknown_pps でこの作業を待ってから印を手放す
+            ezsdr::ReportMarkScope scope(mark);
             try {
                 std::cout << "[multiusrp.cpp] start set_time_unknown_pps_to_zero" << std::endl;
                 std::lock_guard<std::shared_mutex> lock(dev->timemtx);
@@ -896,7 +922,8 @@ void startContinuousReceiveImplUnsafe(RxStreamerHandler handler, uint8_t const* 
     auto& usrp = handler.streamer->dev->usrp;
     if(!stream_cmd.stream_now && handler.streamer->rfnocBased) {
         auto s = handler.streamer;
-        s->primer.prime(*s->streamer, stream_cmd.time_spec, [&]{ return usrp->get_time_now(s->mboard); }, [&]{ return usrp->get_rx_rate(s->firstChannel); }, ezsdr::elementSize(s->elementType));
+        double skew = 0;
+        s->primer.prime(*s->streamer, stream_cmd.time_spec, [&]{ return ezsdr::latestTime(s->mboards, [&](size_t m){ return usrp->get_time_now(m); }, &skew); }, [&]{ return usrp->get_rx_rate(s->firstChannel); }, ezsdr::elementSize(s->elementType), &skew);
     }
     handler.streamer->grid.onStart(stream_cmd.stream_now, t0, usrp->get_master_clock_rate(handler.streamer->mboard));
 
@@ -974,7 +1001,7 @@ uint64_t continuousReceiveImplUnsafe(RxStreamerHandler handler, void** buffptr, 
     }
     if(streamer->md.error_code == uhd::rx_metadata_t::ERROR_CODE_LATE_COMMAND) {
         bool current = true;    // 予約待ちの本物のlateは，時刻の照会に失敗しても消さない
-        try { current = streamer->grid.lateIsCurrent(true, streamer->dev->usrp->get_time_now(streamer->mboard)); }
+        try { current = streamer->grid.lateIsCurrent(true, ezsdr::latestTime(streamer->mboards, [&](size_t m){ return streamer->dev->usrp->get_time_now(m); })); }
         catch(std::exception const& e) { std::cout << "[multiusrp.cpp] Cannot read the device time to check the late command (" << e.what() << "); treating it as current" << std::endl; }
         catch(...) { std::cout << "[multiusrp.cpp] Cannot read the device time to check the late command; treating it as current" << std::endl; }
         if(!current) {
@@ -1016,7 +1043,7 @@ uint64_t nextGridIndexImplUnsafe(RxStreamerHandler handler, uint64_t alignSize, 
 {
     auto s = handler.streamer;
     auto& usrp = s->dev->usrp;
-    return s->grid.nextIndex(usrp->get_time_now(s->mboard), usrp->get_master_clock_rate(s->mboard), usrp->get_rx_rate(s->firstChannel), alignSize, marginSec);
+    return s->grid.nextIndex(ezsdr::latestTime(s->mboards, [&](size_t m){ return usrp->get_time_now(m); }), usrp->get_master_clock_rate(s->mboard), usrp->get_rx_rate(s->firstChannel), alignSize, marginSec);
 }
 
 

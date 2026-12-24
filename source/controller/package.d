@@ -65,6 +65,12 @@ interface IController
     /// FINISH になった，または死んだデバイススレッドがあるか
     bool anyDeviceThreadFinished();
 
+    /// 生きているデバイススレッドに，実行し終えていない作業があるか
+    bool liveThreadsPending();
+
+    /// 全デバイススレッドが起動の処理（onInit・onStart）を終えたか
+    bool threadsReady();
+
     /// processMessage の中で待つ処理が打ち切りに使う終了の合図
     void setStopFlag(shared(bool)* stop);
 
@@ -73,12 +79,41 @@ interface IController
     /// 本体の形の誤りは Exception を投げる
     void processMessage(uint cmd, scope const(ubyte)[] payload, scope void delegate(scope const(ubyte)[]) responseWriter);
 
-    /// 始め直しの中の停止が失敗した START の後始末：全スレッドに停止を積む（今の印はその START のもの）
+    /// 始め直しの中の停止が失敗した START の後始末：全スレッドに停止を積む（今の印はその START のもの）．
+    /// SYNC の停止の段と，失敗の後始末でも使う（SYNC の開始で持っていた受信要求は，頭から録り直すものに戻す）
     void abortStart();
+
+    // 以下は SYNC・TIME_SYNC（v3.1 の設計 §1.2）のためのもの．TCP スレッドが呼ぶ
+
+    Direction direction();
+
+    /// ストリーマ（設定の並び）．状態と応答はこの順
+    IStreamer[] syncStreamers();
+
+    /// 全ストリーマが一つのスレッドで動くか（singleThread）
+    bool sharesThread();
+
+    /// ストリーマ i の状態と，送れる信号があるか（受信は常に true）．実行されていない作業が無いときに読む
+    RunState streamerState(size_t i);
+    bool hasSignal(size_t i);
+
+    /// SYNC の開始：ストリーマごとの時刻で，全スレッドに開始を積む．受信は，この開始のあとに録り終えた要求を releaseSyncHold まで持つ
+    void queueSyncStart(scope const(SyncStart)[] starts);
+
+    /// SYNC の成功が確定した．持っていた受信要求を結果の列へ移してよい
+    void releaseSyncHold();
 
     /// DESCRIBE の 1 件分（名前と型は呼び出し側が足す）．起動時に 1 回だけ呼ぶ
     JSONValue describe();
 }
+
+
+/// コントローラの向き（SYNC の一覧）
+enum Direction { other, tx, rx }
+
+
+/// SYNC の開始でストリーマ一本に渡す時刻．timed が偽なら時刻なし
+struct SyncStart { bool timed; ulong atNs; }
 
 
 /// ストリーマの状態（v3.1 の設計 §1.5，§2.4）．unknown は停止が失敗した
@@ -221,9 +256,9 @@ enum Cmd : uint
     LOG_READ = 0x02,
     WAIT = 0x05,
     DESCRIBE = 0x01,
+    TIME_SYNC = 0x03,
+    SYNC = 0x04,
     DEV_TIME_GET = 0x10,
-    DEV_SET_PARAM = 0x1E,   // 実装の途中だけの仮の命令（S4 で消す）
-    DEV_GET_PARAM = 0x1F,
     START = 0x20,
     STOP = 0x21,
     SET_PARAM = 0x22,
@@ -242,8 +277,6 @@ enum size_t cleanupSlots = 2;
 /// START の本体（u64 flags（bit0 ＝ 時刻つき），u64 atNs）を，デバイスへ渡すオプションの形にする．時刻なしは空
 UniqueArray!ubyte parseStartArgs(scope const(ubyte)[] payload)
 {
-    import device.addinfo : putOptArg, CommandTimeInfo;
-
     enforce(payload.length == 16, "START: the payload must be u64 flags and u64 atNs");
     auto reader = BinaryReader(payload);
     immutable flags = reader.read!ulong;
@@ -251,16 +284,30 @@ UniqueArray!ubyte parseStartArgs(scope const(ubyte)[] payload)
     enforce(flags <= 1, "START: unknown flags");
     if(flags == 0) return typeof(return).init;
 
-    static struct Sink {
-        ubyte[20] buf;
-        size_t len;
-        void put(scope const(ubyte)[] b) { buf[len .. len + b.length] = b[]; len += b.length; }
-    }
-    Sink sink;
-    sink.putOptArg(CommandTimeInfo(atNs));
-    auto dst = makeUniqueArray!ubyte(sink.len);
-    dst.array[] = sink.buf[0 .. sink.len];
+    auto q = startQuery(SyncStart(true, atNs));
+    auto dst = makeUniqueArray!ubyte(q.len);
+    dst.array[] = q.get;
     return move(dst);
+}
+
+
+/// 開始の時刻をデバイスへ渡すオプションの形．時刻なしは空
+struct StartQuery
+{
+    ubyte[20] buf;
+    size_t len;
+    void put(scope const(ubyte)[] b) @nogc { buf[len .. len + b.length] = b[]; len += b.length; }
+    const(ubyte)[] get() const return @nogc { return buf[0 .. len]; }
+}
+
+
+StartQuery startQuery(SyncStart s) @nogc
+{
+    import device.addinfo : putOptArg, CommandTimeInfo;
+
+    StartQuery q;
+    if(s.timed) q.putOptArg(CommandTimeInfo(s.atNs));
+    return q;
 }
 
 
@@ -317,6 +364,9 @@ interface IControllerThread
 
     /// 終わったか．FINISH になった，または例外などでスレッドが死んだ（その場合 FINISH は書かれない）
     bool finished() shared;
+
+    /// 起動の処理（onInit・onStart）を終えたか
+    bool ready() shared;
 
     /// このスレッドがデバイスを操作しているかどうかを返します
     bool hasDevice(shared(IDevice) d) shared;
@@ -406,6 +456,7 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
             if(!atomicLoad(_killSwitch)) {
                 this.onStart();
                 _state = State.RUN;
+                atomicStore(_ready, true);
 
                 while(!atomicLoad(_killSwitch)) {
                     if(!_taskList.empty) _taskList.processAll();
@@ -425,6 +476,8 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
 
 
     bool finished() shared { return atomicLoad(_state) == State.FINISH || !(cast()_thread).isRunning; }
+
+    bool ready() shared { return atomicLoad(_ready); }
 
     State state() shared @nogc { return atomicLoad(_state); }
     State state() @nogc { return atomicLoad(_state); }
@@ -550,6 +603,7 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     shared(SharedTaskList!(No.locked)) _taskList;
     StreamerType[] _streamers;
     shared State _state;
+    shared bool _ready;
     shared ulong _tasksPushed;
     shared ulong _tasksDone;
 }
@@ -690,6 +744,15 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
     void abortStart() {}
 
 
+    Direction direction() { return Direction.other; }
+    IStreamer[] syncStreamers() { return _paramStreamers; }
+    bool sharesThread() { return false; }
+    RunState streamerState(size_t i) { return RunState.stopped; }
+    bool hasSignal(size_t i) { return true; }
+    void queueSyncStart(scope const(SyncStart)[] starts) {}
+    void releaseSyncHold() {}
+
+
     JSONValue describe() { return JSONValue(["commands": JSONValue(cast(JSONValue[]) [])]); }
 
 
@@ -698,6 +761,22 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
         foreach(t; _threads)
             if(t.finished) return true;
         return false;
+    }
+
+
+    bool liveThreadsPending()
+    {
+        foreach(t; _threads)
+            if(!t.finished && t.tasksDone != t.tasksPushed) return true;
+        return false;
+    }
+
+
+    bool threadsReady()
+    {
+        foreach(t; _threads)
+            if(!t.ready) return false;
+        return true;
     }
 
 

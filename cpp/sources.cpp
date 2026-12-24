@@ -29,6 +29,42 @@ extern "C" int ezsdrTestAsyncTaskPoolWaitAll() noexcept
     catch(...) { return 0; }
 }
 
+// D の unittest が，std::async の作業の記録に命令の印が付くこと（時刻合わせの作業と同じ形）を確かめるための入口．成功なら 1
+extern "C" int ezsdrTestAsyncReportMark() noexcept
+{
+    try {
+        AsyncTaskPool pool;
+        pool.enqueue([mark = ezsdr::currentReportMark()](){
+            ezsdr::ReportMarkScope scope(mark);
+            ezsdrReportError(ezsdr::DEVICE_EXCEPTION, "test", "from std::async");
+        });
+        pool.waitAll();
+        return 1;
+    }
+    catch(...) { return 0; }
+}
+
+// D の unittest が，マザーボードの時刻がずれた装置の受信の予約し直し（rx_grid.hpp の latestTime と RxGrid）を確かめるための入口．装置には触れない．
+// マザーボード m の今の時刻は times[m] [s]．t0=1 s の受信を最大の時刻で予約し直し，格子の番号を返す（失敗は UINT64_MAX）．
+// t1 は予約の時刻，skew は最大と最小の差．lateCurrent は，予約から lateAt 秒後に届いた late の通知が今の予約のものとみなされるか
+extern "C" uint64_t ezsdrTestLatestTimeRearm(double const* times, uint64_t n, double margin, double* t1, double* skew,
+                                             double lateAt, bool* lateCurrent) noexcept
+{
+    try {
+        std::vector<size_t> mboards(n);
+        for(size_t i = 0; i < n; ++i) mboards[i] = i;
+        ezsdr::RxGrid grid;
+        grid.onStart(false, uhd::time_spec_t(1.0), 200e6);
+        auto latest = ezsdr::latestTime(mboards, [&](size_t m){ return uhd::time_spec_t(times[m]); }, skew);
+        const uint64_t k = grid.nextIndex(latest, 200e6, 10e6, 1000, margin);
+        *t1 = grid.onRestart(200e6, 10e6, 1000, k).get_real_secs();
+        // マザーボードの時刻が lateAt 秒進んだあとに届いた late の通知が，今の予約のものとみなされるか
+        *lateCurrent = grid.lateIsCurrent(true, ezsdr::latestTime(mboards, [&](size_t m){ return uhd::time_spec_t(times[m] + lateAt); }));
+        return k;
+    }
+    catch(...) { return UINT64_MAX; }
+}
+
 // D の unittest が setParam の値の読み取り（param_value.hpp）を確かめるための入口．UHD には触れない．
 // 成功なら 0（value と対象の数。対象の指定が無ければ 0）．断るなら 1 で，理由を err に NUL 終端で入れる．例外は出さない
 extern "C" int ezsdrParseParamValue(char const* key, char const* json, uint64_t jsonLen, char const* targetField,

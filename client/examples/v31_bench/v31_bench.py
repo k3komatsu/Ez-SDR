@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import ezsdr  # noqa: E402
 
 # 命令の番号（source/controller/package.d:219-235）
-LOG_READ, WAIT, DESCRIBE, DEV_TIME_GET, DEV_SET_PARAM = 0x02, 0x05, 0x01, 0x10, 0x1E
+LOG_READ, TIME_SYNC, WAIT, DESCRIBE, DEV_TIME_GET = 0x02, 0x03, 0x05, 0x01, 0x10
 START, STOP, SET_PARAM, GET_PARAM, TX_SET_SIGNAL, RX_REQUEST, RX_FETCH, RX_SET_ALIGN = \
     0x20, 0x21, 0x22, 0x23, 0x30, 0x40, 0x41, 0x42
 
@@ -135,6 +135,19 @@ def parse_entries(body, fields):
     (n,) = struct.unpack_from("<Q", body, 0)
     assert len(body) == 8 + n * 4 * fields, f"bad body length {len(body)} for {n} entries"
     return [struct.unpack_from(f"<{fields}I", body, 8 + i * 4 * fields) for i in range(n)]
+
+
+def parse_time_sync(body):
+    """TIME_SYNC の本体：[(名前, timeBase, result)]．検査で断られたら空"""
+    if not body:
+        return []
+    r, pos = [], 8
+    for _ in range(struct.unpack_from("<Q", body)[0]):
+        (n,) = struct.unpack_from("<Q", body, pos)
+        name = body[pos + 8:pos + 8 + n].decode()
+        r.append((name, *struct.unpack_from("<II", body, pos + 8 + n)))
+        pos += 16 + n
+    return r
 
 
 def parse_time(body):
@@ -324,12 +337,13 @@ class Bench:
         return tick / rate if valid else 0.0
 
     def sync_time(self):
-        """仮の命令 0x1E の時刻合わせ（S4 まで）．失敗は応答に出ないので LOG_READ で読む"""
-        self.records()
-        for key in ("set_time_unknown_pps_to_zero", "wait_set_time_unknown_pps"):
-            for d in self.devices:
-                self.call(DEV_SET_PARAM, d["name"], s(key) + s("[]"))
-        return verdict(not self.records(), "time sync: no record in the ledger")
+        """全装置の時刻合わせ（TIME_SYNC）．動いているコントローラがあると断られるので，先に送信を止める（受信は呼び出し側が止める）"""
+        self.stop_all(self.tx)
+        names = [d["name"] for d in self.devices]
+        r = self.call(TIME_SYNC, payload=struct.pack("<Q", len(names)) + b"".join(s(x) for x in names))
+        results = parse_time_sync(r.body)
+        return verdict(r.status == ezsdr.OK and [x[0] for x in results] == names and all(x[2] in (0, 1) for x in results),
+                       f"TIME_SYNC: (name, timeBase, result) {results}")
 
 
 # ---- 送信しない手順 ----
@@ -670,6 +684,7 @@ def selftest():
     body = struct.pack("<Q", 2) + struct.pack("<4I", 0, 1, 2, 0) + struct.pack("<4I", 1, 2, 2, 0)
     assert parse_entries(body, 4) == [(0, 1, 2, 0), (1, 2, 2, 0)]
     assert parse_time(struct.pack("<IIqd", 2, 1, 5, 2e8)) == (2, 1, 5, 2e8)
+    assert parse_time_sync(struct.pack("<Q", 1) + s("A") + struct.pack("<II", 1, 0)) == [("A", 1, 0)] and parse_time_sync(b"") == []
     class Dead:     # 1 本目は中断，2 本目は state 2
         def call(self, cmd, target):
             if target == "TX0":

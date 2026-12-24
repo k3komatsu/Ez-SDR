@@ -27,6 +27,7 @@ extern(C++, "uhd_rfnoc") nothrow @nogc
     DeviceHandler setupDevice(const(char)* name, const(char)* json);
     int getTimeSource(DeviceHandler handler, ulong mboard, char* buf, ulong len);
     bool getTimeNow(DeviceHandler handler, long* tick, double* tickRate);
+    bool getTimeRange(DeviceHandler handler, double* minSec, double* maxSec);
     double getChannelRate(TxReplayStreamerHandler handler, ulong channel);
     double getChannelRate(TxDefaultStreamerHandler handler, ulong channel);
     double getChannelRate(RxDefaultStreamerHandler handler, ulong channel);
@@ -118,6 +119,11 @@ class UHDRFNoC : IDevice, IClockDevice
         return this._name;
     }
 
+
+    bool timeRange(out double minSec, out double maxSec) shared @nogc
+    {
+        return .getTimeRange(cast()this.handler, &minSec, &maxSec);
+    }
 
     void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] q) shared
     {

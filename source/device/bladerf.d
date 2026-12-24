@@ -95,6 +95,15 @@ class BladeRF : IDevice, IClockDevice
     }
 
 
+    bool timeRange(out double minSec, out double maxSec) shared @nogc
+    {
+        long tick;
+        double rate;
+        if(!this.timeNow(tick, rate)) return false;
+        minSec = maxSec = tick / rate;
+        return true;
+    }
+
     void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] q) shared
     {
         .setParam(cast()this.handler, key.ptr, key.length, value.ptr, value.length, q.ptr, q.length);

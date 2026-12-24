@@ -28,6 +28,21 @@ struct GridStart
 namespace ezsdr
 {
 
+// ストリーマのマザーボードの今の時刻の最大．skewがあれば，最大と最小の差を入れる．
+// time source が internal のマザーボードどうしは時刻が0〜1秒ずれるので，遅刻の判定と予約は，最も進んだ時刻で行う．mboardsは空でないこと
+template<class MBoards, class TimeNow>
+uhd::time_spec_t latestTime(MBoards const& mboards, TimeNow timeNow, double* skew = nullptr)
+{
+    uhd::time_spec_t lo = timeNow(mboards.front()), hi = lo;
+    for(size_t i = 1; i < mboards.size(); ++i) {
+        const uhd::time_spec_t t = timeNow(mboards[i]);
+        if(t > hi) hi = t;
+        if(t < lo) lo = t;
+    }
+    if(skew) *skew = (hi - lo).get_real_secs();
+    return hi;
+}
+
 // UHDの複数チャネルの受信ストリーマーは，前に受け取ったパケットの時刻を停止と開始をまたいで覚えている．
 // 装置の時刻が戻った後（時刻合わせ）は，開始後の最初のパケットが捨てられ，受信が格子からずれる（#46）．
 // そのときだけ，時刻つきの開始の前に短い有限長の受信をして読み捨て，覚えている時刻を新しい時刻にしておく
@@ -43,7 +58,7 @@ struct RxPrimer
 
     // t0は利用者の開始時刻．timeNowとoutRateは装置への照会．失敗しても開始は失敗させない
     template<class TimeNow, class OutRate>
-    void prime(uhd::rx_streamer& streamer, uhd::time_spec_t t0, TimeNow timeNow, OutRate outRate, size_t elemSize)
+    void prime(uhd::rx_streamer& streamer, uhd::time_spec_t t0, TimeNow timeNow, OutRate outRate, size_t elemSize, double const* skew = nullptr)
     {
         // 読み捨ての命令の時刻までの余裕，受け取りの余裕，打ち切りにかける上限，本番の命令を出す余裕（秒）
         constexpr double lead = 0.03, slack = 0.02, abortLimit = 0.02, margin = 0.01;
@@ -67,7 +82,7 @@ struct RxPrimer
             for(size_t i = 0; i < channels; ++i)
                 ptrs[i] = buf.data() + i * spp * elemSize;
 
-            const uhd::time_spec_t now = timeNow();
+            const uhd::time_spec_t now = timeNow();     // マザーボードをまたぐときは最も進んだ時刻．*skewは遅れたマザーボードとの差
             // UHDが捨てるのは，前のパケットの時刻が開始時刻より後のときだけ
             if(!(last + uhd::time_spec_t(lastSamps / rate) > t0)) return;
 
@@ -75,7 +90,7 @@ struct RxPrimer
             cmd.num_samps = (channels + 1) * spp;   // 整列でチャネルごとに1パケットまで捨てられるので，チャネル数より多く
             cmd.stream_now = false;
             cmd.time_spec = now + uhd::time_spec_t(lead);
-            const double wait = lead + cmd.num_samps / rate + slack;
+            const double wait = lead + (skew ? *skew : 0.0) + cmd.num_samps / rate + slack;
             const double need = wait + slice + abortLimit + slice + margin;
             if((t0 - now).get_real_secs() < need) {     // 読み捨てで開始を遅刻させない
                 std::cout << "[rx_grid] priming read skipped: the start time is less than " << need << " s ahead (the first packet may be dropped)" << std::endl;

@@ -1020,7 +1020,7 @@ unittest // 形の誤りは ERROR で，接続は切れない．cmdSeq は増え
     error(srv.call(Cmd.LOG_READ, "", [1, 2]), "LOG_READ: the payload must be u64 since");
     error(srv.call(0x05, "TEST"), "A server command takes no target");
     error(srv.call(0x05, "", [1]), "WAIT takes no payload");
-    error(srv.call(0x03, ""), "Unknown command");
+    error(srv.call(0x06, ""), "Unknown command");
     error(srv.call(0x100, "TEST"), "Unknown command");
     error(srv.call(0x80, "TEST", null, 2), "Unsupported command flags");
     error(srv.call(0x80, "THROW"), "boom from controller");
@@ -1381,52 +1381,6 @@ unittest // CyclicTX と CyclicRX を実ソケットで：開始・停止・信�
 }
 
 
-unittest // 仮の 0x1E・0x1F：デバイスの setParam・getParam
-{
-    import utils : UniqueArray;
-
-    class ParamDev : IDevice
-    {
-        shared size_t cntSet;
-        void construct() {}
-        void destruct() {}
-        void setup(string, JSONValue[string]) {}
-        string nameImpl() shared const @nogc { return "DEV"; }
-        IStreamer makeStreamer(string[] args) shared { return null; }
-        void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] optArgs) shared @nogc
-        {
-            if(key == "bad") errlog.report(ErrType.DEVICE_EXCEPTION, "DEV", "bad key");
-            else atomicOp!"+="(cntSet, 1);
-        }
-        UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] optArgs) shared @nogc
-        {
-            auto v = UniqueArray!char(2);
-            v.array[] = "42";
-            return v;
-        }
-        void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
-    }
-
-    auto dev = new ParamDev;
-    ErrTestServer srv;
-    srv.devs["DEV"] = localRef(cast(shared(IDevice)) dev);
-    srv.start(8093);
-    scope(exit) srv.stopAndJoin();
-    errlog.resetForTest();
-
-    assert(srv.call(Cmd.DEV_SET_PARAM, "DEV", str("k") ~ str("1")).status == 0);
-    assert(atomicLoad(dev.cntSet) == 1);
-    assert(srv.call(Cmd.DEV_SET_PARAM, "DEV", str("bad") ~ str("1")).has("bad key"));
-    auto p = srv.call(Cmd.DEV_GET_PARAM, "DEV", str("k"));
-    assert(p.status == 0 && p.body_ == str("42"));
-    // 短い本体は ERROR（長さだけあって中身が無いものを含む）
-    foreach(bad; [bytesOf!ulong(200), null, str("k"), str("k") ~ str("1") ~ cast(ubyte[]) [0]])
-        assert(srv.call(Cmd.DEV_SET_PARAM, "DEV", bad).status == 1);
-    assert(srv.call(Cmd.DEV_GET_PARAM, "DEV", str("k") ~ cast(ubyte[]) [0]).status == 1);
-    assert(atomicLoad(dev.cntSet) == 1);
-}
-
-
 // 普通の命令が（つなぎ直した接続で）届くことを確かめる
 version(unittest)
 private void assertCommandArrives(ref ErrTestServer srv, ushort port)
@@ -1582,6 +1536,7 @@ version(unittest)
         void query(scope const(ubyte)[], scope void delegate(scope const(ubyte)[])) shared @nogc {}
         TimeBase timeBase() shared @nogc { return TimeBase.pps; }
         bool timeNow(out long tick, out double tickRate) shared @nogc { tick = 1234; tickRate = 1e6; return true; }
+        bool timeRange(out double minSec, out double maxSec) shared @nogc { minSec = maxSec = 1234e-6; return true; }
     }
 
     private class S2Tx : ILoopTransmitter!S2C, IChannelRate
@@ -1623,6 +1578,7 @@ version(unittest)
     private class S2NoTimeDev : S2Dev
     {
         override bool timeNow(out long tick, out double tickRate) shared @nogc { return false; }
+        override bool timeRange(out double minSec, out double maxSec) shared @nogc { return false; }
     }
 
     // サンプルの値は (開始からの番号, 何回目の開始か)
@@ -2324,4 +2280,735 @@ unittest // S3：SET_PARAM・GET_PARAM
     atomicStore(a.block, false);
     p = set("TX", 0, "x".replicate(1000), 1);
     assert(p.status == 1 && p.records.length == 1);
+}
+
+
+// ---- S4（SYNC・TIME_SYNC）の試験．偽の装置と偽のストリーマーで，実際のコントローラとディスパッチャを通す ----
+
+version(unittest)
+{
+    import device : ezsdrTestLatestTimeRearm;
+    import controller.cyclictx : CyclicTXController;
+    import controller.cyclicrx : CyclicRXController;
+
+    private shared uint s4Seq;      // 停止・時刻合わせ・開始の順を確かめる通し番号
+
+    // 時刻を持たない装置（HackRF の役）
+    private class S4Plain : IDevice
+    {
+        string name_;
+        shared uint nSet;
+        this(string name) { name_ = name; }
+        void construct() {}
+        void destruct() {}
+        void setup(string, JSONValue[string]) {}
+        string nameImpl() shared const @nogc { return name_; }
+        IStreamer makeStreamer(string[] args) shared { return null; }
+        void setParam(const(char)[], const(char)[], scope const(ubyte)[]) shared @nogc { atomicOp!"+="(nSet, 1); }
+        UniqueArray!char getParam(const(char)[], scope const(ubyte)[]) shared @nogc { return typeof(return).init; }
+        void query(scope const(ubyte)[], scope void delegate(scope const(ubyte)[])) shared @nogc {}
+    }
+
+    private class S4Dev : S4Plain, IClockDevice
+    {
+        TimeBase base;
+        double[2] times = [100, 100];   // マザーボードごとの今の時刻 [s]
+        double[2] after = [0.5, 0.5];   // 時刻合わせのあと
+        size_t mboards = 1;
+        bool blade;                     // 原点の無い間は読めない
+        bool decided;                   // bladeRF の原点がある
+        bool failSync, failRead;
+        uint syncSeq;
+        shared(bool)* stopOnSync;       // 時刻合わせの間に立てる終了の合図
+
+        this(string name, TimeBase b) { super(name); base = b; }
+
+        override void setParam(const(char)[] key, const(char)[], scope const(ubyte)[]) shared @nogc
+        {
+            auto t = cast() this;
+            atomicOp!"+="(t.nSet, 1);
+            if(key == "set_time_unknown_pps_to_zero") {
+                if(t.stopOnSync !is null) atomicStore(*t.stopOnSync, true);
+                t.syncSeq = atomicOp!"+="(s4Seq, 1);
+                if(!t.failSync) { t.times = t.after; t.decided = false; }
+            } else if(t.failSync)
+                errlog.report(ErrType.DEVICE_EXCEPTION, t.name_, "no PPS");
+        }
+        TimeBase timeBase() shared @nogc { return (cast() this).base; }
+        bool timeNow(out long tick, out double tickRate) shared @nogc { tickRate = 1e6; tick = cast(long) ((cast() this).times[0] * 1e6); return true; }
+        bool timeRange(out double minSec, out double maxSec) shared @nogc
+        {
+            auto t = cast() this;
+            if(t.failRead) { errlog.report(ErrType.DEVICE_EXCEPTION, t.name_, "cannot read"); return false; }
+            if(t.blade && !t.decided) return false;
+            minSec = maxSec = t.times[0];
+            foreach(x; t.times[1 .. t.mboards]) {
+                if(x < minSec) minSec = x;
+                if(x > maxSec) maxSec = x;
+            }
+            return true;
+        }
+    }
+
+    private class S4Tx : S2Tx
+    {
+        long at = long.min;     // 最後の開始で受け取った時刻．時刻なしは long.min
+        uint startSeq, stopSeq;
+        shared uint startMsecs;
+        shared bool die;            // 開始の中でデバイススレッドを終わらせる
+        shared(bool)* stopOnStart;  // 開始の中で立てる終了の合図
+        this(shared(IDevice) d) { super(d); }
+        override void startLoopTransmit(scope const(ubyte)[] q) @nogc
+        {
+            at = q.length == 20 ? *cast(const(long)*) (q.ptr + 12) : long.min;
+            startSeq = atomicOp!"+="(s4Seq, 1);
+            Thread.sleep(atomicLoad(startMsecs).msecs);
+            if(atomicLoad(die)) { __gshared Error e; e = cast(Error) cast(void*) s4DeadError; throw e; }
+            if(stopOnStart !is null) atomicStore(*stopOnStart, true);
+            super.startLoopTransmit(q);
+        }
+        override void stopLoopTransmit(scope const(ubyte)[] q) @nogc
+        {
+            stopSeq = atomicOp!"+="(s4Seq, 1);
+            super.stopLoopTransmit(q);
+        }
+    }
+
+    private class S4Rx : S2Rx
+    {
+        shared(IDevice) dev;
+        shared bool blockStart;
+        shared bool late;           // 時刻つきの開始に遅刻し，予約し直しにも失敗する
+        this(shared(IDevice) d) { dev = d; }
+        override bool takeLate() @nogc { return atomicLoad(late); }
+        override bool restartOnGrid(size_t, ulong) @nogc { return !atomicLoad(late); }
+        override shared(IDevice) device() shared @nogc { return dev; }
+        override void startContinuousReceive(scope const(ubyte)[] q) @nogc
+        {
+            while(atomicLoad(blockStart)) Thread.sleep(1.msecs);
+            super.startContinuousReceive(q);
+        }
+    }
+
+    private __gshared Error s4DeadError;    // @nogc の中で投げるので，先に作る
+
+    private shared(IDevice) s4Shared(S4Plain d) { return cast(shared(IDevice)) d; }
+
+    private struct S4DevResult { string name; uint base, result; }
+    private struct S4Entry { uint running, timeUse; long at; }
+    private struct S4CtrlResult { string name; S4Entry[] e; }
+    private struct S4Sync { uint stage; long startAt; S4DevResult[] devs; S4CtrlResult[] ctrls; }
+
+    private S4DevResult[] s4DevResults(ref BinaryReader r)
+    {
+        S4DevResult[] dst;
+        foreach(_; 0 .. r.read!ulong) {
+            S4DevResult d;
+            d.name = r.tryDeserializeArray!char.get.idup;
+            d.base = r.read!uint;
+            d.result = r.read!uint;
+            dst ~= d;
+        }
+        return dst;
+    }
+
+    private S4Sync s4Sync(const(ubyte)[] bytes)
+    {
+        auto r = BinaryReader(bytes);
+        S4Sync s;
+        s.stage = r.read!uint;
+        r.read!uint;
+        s.startAt = r.read!long;
+        s.devs = s4DevResults(r);
+        foreach(_; 0 .. r.read!ulong) {
+            S4CtrlResult c;
+            c.name = r.tryDeserializeArray!char.get.idup;
+            foreach(__; 0 .. r.read!ulong) {
+                S4Entry e;
+                e.running = r.read!uint;
+                e.timeUse = r.read!uint;
+                e.at = r.read!long;
+                c.e ~= e;
+            }
+            s.ctrls ~= c;
+        }
+        assert(r.length == 0);
+        return s;
+    }
+
+    private ubyte[] s4Names(string[] names...)
+    {
+        auto b = bytesOf!ulong(names.length);
+        foreach(n; names) b ~= str(n);
+        return b;
+    }
+
+    private ubyte[] s4Req(string[] devs, string[] tx, string[] rx, ulong margin = 200_000_000)
+    {
+        return s4Names(devs) ~ s4Names(tx) ~ s4Names(rx) ~ bytesOf!ulong(margin);
+    }
+
+    // 装置とコントローラを持つサーバ．port ごとに一つ
+    private struct S4Fix
+    {
+        ErrTestServer srv;
+        IController[] ctrls;
+
+        void dev(S4Plain d) { srv.devs[d.name_] = localRef(s4Shared(d)); }
+
+        S4Tx tx(string name, S4Plain[] devs, bool single = false)
+        {
+            auto c = new CyclicTXController!S2C();
+            IStreamer[] list;
+            S4Tx first;
+            foreach(d; devs) {
+                auto s = new S4Tx(s4Shared(d));
+                if(first is null) first = s;
+                list ~= s;
+            }
+            c.setup(name, list, ["singleThread": JSONValue(single)]);
+            add(name, c);
+            return first;
+        }
+
+        S4Rx rx(string name, S4Plain d, bool initStreaming = false, bool blockStart = false)
+        {
+            auto c = new CyclicRXController!S2C();
+            auto s = new S4Rx(s4Shared(d));
+            s.blockStart = blockStart;
+            c.setup(name, [cast(IStreamer) s], ["alignSize": JSONValue(10), "initStreaming": JSONValue(initStreaming)]);
+            add(name, c);
+            return s;
+        }
+
+        void add(string name, IController c)
+        {
+            c.spawnDeviceThreads();
+            ctrls ~= c;
+            srv.extra[name] = c;
+        }
+
+        void start(ushort port)
+        {
+            srv.start(port);
+            errlog.resetForTest();
+        }
+
+        void close()
+        {
+            srv.stopAndJoin();
+            foreach(c; ctrls) c.killDeviceThreads(2.seconds);
+        }
+
+        // 長さ 1 の信号を全ストリーマーに
+        void signal(string ctrl, size_t n = 1)
+        {
+            auto p = bytesOf!ulong(n);
+            foreach(i; 0 .. n) p ~= bytesOf!ulong(1) ~ bytesOf!S2C(S2C(1, 1));
+            assert(srv.call(Cmd.TX_SET_SIGNAL, ctrl, p).status == 0);
+        }
+
+        auto sync(const(ubyte)[] req) { return srv.call(Cmd.SYNC, "", req); }
+    }
+}
+
+
+unittest // S4：順序（停止 → 時刻合わせ → 開始），時刻合わせの失敗では開始しない，照合の不一致，開始の途中の失敗，2 台のうち失敗した装置
+{
+    import controller.cyclictx;
+    import controller.cyclicrx;
+
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps), b = new S4Dev("B", TimeBase.pps);
+    f.dev(a); f.dev(b);
+    auto ta = f.tx("TA", [cast(S4Plain) a]), tb = f.tx("TB", [cast(S4Plain) b]);
+    auto ra = f.rx("RA", a);
+    f.start(8102);
+    scope(exit) f.close();
+    f.signal("TA"); f.signal("TB");
+    auto req = s4Req(["A", "B"], ["TA", "TB"], ["RA"]);
+
+    auto p = f.sync(req);
+    auto s = s4Sync(p.body_);
+    assert(p.status == 0 && s.stage == 0 && s.devs == [S4DevResult("A", 1, 0), S4DevResult("B", 1, 0)]);
+    assert(s.startAt == 700_000_000);       // 0.5 s + 0.2 s
+    assert(s.ctrls.length == 3 && s.ctrls[0].name == "TA" && s.ctrls[2].name == "RA");
+    foreach(c; s.ctrls) assert(c.e == [S4Entry(1, 1, s.startAt)]);
+    assert(ta.at == s.startAt && tb.at == s.startAt && ra.timedAt == s.startAt);
+    assert(a.syncSeq < ta.startSeq && a.syncSeq < tb.startSeq);
+
+    // もう一度：動いているものは，停止してから時刻を合わせる
+    a.times = [100, 100]; b.times = [100, 100];
+    p = f.sync(req);
+    assert(p.status == 0);
+    assert(ta.stopSeq < a.syncSeq && ta.stopSeq < b.syncSeq && a.syncSeq < ta.startSeq);
+
+    // 時刻合わせの失敗：開始は一度も呼ばれず，全部止まる．失敗した装置だけ result = 2
+    b.failSync = true;
+    immutable na = atomicLoad(ta.nStart), nb = atomicLoad(tb.nStart), nr = atomicLoad(ra.nStart);
+    p = f.sync(req);
+    s = s4Sync(p.body_);
+    assert(p.status == 1 && s.stage == 3 && p.has("no PPS"));
+    assert(s.devs[0].result == 0 && s.devs[1].result == 2);
+    assert(atomicLoad(ta.nStart) == na && atomicLoad(tb.nStart) == nb && atomicLoad(ra.nStart) == nr);
+    foreach(c; s.ctrls) assert(c.e == [S4Entry(0, 0, long.min)]);
+    b.failSync = false;
+
+    // 時刻合わせのあとの照合：pps の装置の間が 0.1 秒を超える
+    b.after = [0.8, 0.8];
+    p = f.sync(req);
+    s = s4Sync(p.body_);
+    assert(p.status == 1 && s.stage == 3 && s.devs[0].result == 2 && s.devs[1].result == 2);
+    assert(p.has("the times of the pps devices differ by 0.300 s after the time sync"));
+    b.after = [0.5, 0.5];
+    // 時刻が 2 秒以上
+    a.after = [2.5, 2.5]; b.after = [2.5, 2.5];
+    p = f.sync(req);
+    assert(p.status == 1 && s4Sync(p.body_).stage == 3 && p.has("the device time is 2.500 s after the time sync (expected 0 to 2 s)"));
+    a.after = [0.5, 0.5]; b.after = [0.5, 0.5];
+
+    // 装置の一覧が空なら合わせず，段 4 の照合で見つける
+    a.times = [10, 10]; b.times = [10.3, 10.3];
+    immutable sets = atomicLoad(a.nSet);
+    p = f.sync(s4Req(null, ["TA", "TB"], ["RA"]));
+    s = s4Sync(p.body_);
+    assert(p.status == 1 && s.stage == 4 && s.devs.length == 0 && atomicLoad(a.nSet) == sets);
+    assert(atomicLoad(ta.nStart) == na);
+    b.times = [10, 10];
+    a.failRead = true;
+    p = f.sync(s4Req(null, ["TA", "TB"], ["RA"]));
+    assert(s4Sync(p.body_).stage == 4 && p.has("cannot read"));
+    a.failRead = false;
+
+    // 開始の途中の失敗：始めた分も止める
+    atomicStore(tb.failStart, true);
+    immutable stops = atomicLoad(ta.nStop);
+    p = f.sync(req);
+    s = s4Sync(p.body_);
+    assert(p.status == 1 && s.stage == 5 && p.has("start failed"));
+    assert(atomicLoad(ta.nStart) == na + 1 && atomicLoad(ta.nStop) > stops);
+    foreach(c; s.ctrls) assert(c.e[0].running == 0);
+    assert(s.ctrls[0].e[0].at == 700_000_000);      // 渡した値
+    atomicStore(tb.failStart, false);
+}
+
+
+unittest // S4：失敗しても信号と受信要求が残り，同じ SYNC のやり直しで最初の枠から録れる
+{
+    import controller.cyclictx;
+    import controller.cyclicrx;
+
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps);
+    f.dev(a);
+    auto ta = f.tx("TA", [cast(S4Plain) a]);
+    auto ra = f.rx("RA", a);
+    f.start(8103);
+    scope(exit) f.close();
+    f.signal("TA");
+
+    // 止まっている受信に積んだ要求
+    assert(f.srv.call(Cmd.RX_REQUEST, "RA", bytesOf!ulong(20)).status == 0);
+    // 受信は先に始まって録り終え，そのあとで送信の開始が失敗する
+    atomicStore(ta.startMsecs, 200);
+    atomicStore(ta.failStart, true);
+    auto req = s4Req(["A"], ["TA"], ["RA"]);
+    auto p = f.sync(req);
+    assert(p.status == 1 && s4Sync(p.body_).stage == 5);
+    assert(atomicLoad(ra.nStart) == 1);
+    // 録った結果は出ず，要求は残る（止まっている受信への取得は，何も消費せず ERROR）
+    p = f.srv.call(Cmd.RX_FETCH, "RA", bytesOf!ulong(1, 1));
+    assert(p.status == 1 && s2Results(p.body_).length == 0);
+
+    atomicStore(ta.startMsecs, 0);
+    atomicStore(ta.failStart, false);
+    p = f.sync(req);
+    assert(p.status == 0);
+    p = f.srv.call(Cmd.RX_FETCH, "RA", bytesOf!ulong(1, 1));
+    auto res = s2Results(p.body_);
+    assert(p.status == 0 && res.length == 1 && res[0].status == 0);
+    s2Continuous(res[0].parts[0].samples, 20, 2, 0);    // 2 回目の開始の最初の枠から
+    assert(res[0].parts[0].startSeq == p.cmdSeq - 1);
+}
+
+
+unittest // S4：検査で断るもの（何も触らない）．TIME_SYNC の断り
+{
+    import controller.cyclictx;
+    import controller.cyclicrx;
+
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps), l = new S4Dev("L", TimeBase.local), l2 = new S4Dev("L2", TimeBase.local);
+    f.dev(a); f.dev(l); f.dev(l2);
+    auto ta = f.tx("TA", [cast(S4Plain) a]);
+    auto ra = f.rx("RA", a);
+    auto mixed = f.tx("MIX", [cast(S4Plain) a, l], true);
+    auto locals = f.tx("LL", [cast(S4Plain) l, l2], true);
+    f.start(8104);
+    scope(exit) { atomicStore(ta.block, false); f.close(); }
+    auto srv = &f.srv;
+
+    bool refused(TestReply p, string message)
+    {
+        auto s = s4Sync(p.body_);
+        return p.status == 1 && s.stage == 1 && s.startAt == long.min && s.devs.length == 0 && s.ctrls.length == 0 && p.has(message);
+    }
+    bool untouched() { return atomicLoad(a.nSet) == 0 && atomicLoad(l.nSet) == 0; }
+
+    assert(refused(f.sync(s4Req(["X"], null, null)), "SYNC: no device named 'X'"));
+    assert(refused(f.sync(s4Req(["A", "A"], null, null)), "SYNC: device 'A' is listed twice"));
+    assert(refused(f.sync(s4Req(null, ["X"], null)), "SYNC: no controller named 'X'"));
+    assert(refused(f.sync(s4Req(null, ["RA"], null)), "SYNC: controller 'RA' is not a transmit controller"));
+    assert(refused(f.sync(s4Req(null, null, ["TA"])), "SYNC: controller 'TA' is not a receive controller"));
+    assert(refused(f.sync(s4Req(null, ["TA", "TA"], null)), "SYNC: controller 'TA' is listed twice"));
+    assert(refused(f.sync(s4Req(["A"], null, null, 999_999)), "SYNC: marginNs 999999 is out of range (1 ms to 3600 s)"));
+    assert(refused(f.sync(s4Req(["A"], null, null, 3_600_000_000_001)), "SYNC: marginNs 3600000000001 is out of range (1 ms to 3600 s)"));
+    assert(refused(f.sync(s4Req(["A"], ["TA"], null)), "SYNC: controller 'TA' has no valid transmit signal (the last TX_SET_SIGNAL did not succeed)"));
+    f.signal("TA"); f.signal("MIX", 2); f.signal("LL", 2);
+    // 最後の設定が失敗した
+    atomicStore(ta.failSet, true);
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TA", bytesOf!ulong(1, 1) ~ bytesOf!S2C(S2C(1, 1))).status == 1);
+    assert(refused(f.sync(s4Req(["A"], ["TA"], null)), "SYNC: controller 'TA' has no valid transmit signal (the last TX_SET_SIGNAL did not succeed)"));
+    atomicStore(ta.failSet, false);
+    f.signal("TA");
+
+    // 一つのスレッドで時刻が割れる
+    assert(refused(f.sync(s4Req(null, ["MIX"], null)),
+                   "SYNC: controller 'MIX' (singleThread) mixes devices with different time bases (A: pps, L: local); remove singleThread or split the controller"));
+    assert(refused(f.sync(s4Req(null, ["LL"], null)),
+                   "SYNC: controller 'LL' (singleThread) mixes devices with different time bases (L: local, L2: local); remove singleThread or split the controller"));
+    assert(untouched() && atomicLoad(mixed.nStop) == 0);
+    // 時刻なしの START は通る
+    assert(srv.call(Cmd.START, "MIX", bytesOf!ulong(0, 0)).status == 0);
+
+    // 一覧に無い動作中のコントローラ
+    assert(refused(f.sync(s4Req(["A"], ["TA"], null)), "SYNC: controller 'MIX' is running on a listed device; STOP it first"));
+    auto p = srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.body_.length == 0 && p.has("TIME_SYNC: controller 'MIX' is running on a listed device; STOP it first"));
+    assert(srv.call(Cmd.STOP, "MIX").status == 0);
+    // 動いている受信がある装置への TIME_SYNC
+    assert(srv.call(Cmd.START, "RA", bytesOf!ulong(0, 0)).status == 0);
+    p = srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.has("TIME_SYNC: controller 'RA' is running on a listed device; STOP it first"));
+    assert(srv.call(Cmd.STOP, "RA").status == 0);
+    assert(untouched());
+
+    // 停止が失敗したコントローラ：一覧に無ければ断る．挙げれば停止の段で止め直す
+    assert(srv.call(Cmd.START, "TA", bytesOf!ulong(0, 0)).status == 0);
+    atomicStore(ta.failStop, true);
+    assert(srv.call(Cmd.STOP, "TA").status == 1);
+    assert(refused(f.sync(s4Req(["A"], null, ["RA"])), "SYNC: the stop of controller 'TA' failed earlier and its state is unknown; send STOP to it"));
+    p = srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.has("TIME_SYNC: the stop of controller 'TA' failed earlier and its state is unknown; send STOP to it"));
+    // 停止がまた失敗すると，停止の段の失敗で，running = 2
+    p = f.sync(s4Req(["A"], ["TA"], ["RA"]));
+    auto s = s4Sync(p.body_);
+    assert(p.status == 1 && s.stage == 2 && s.ctrls[0].e == [S4Entry(2, 0, long.min)] && s.ctrls[1].e[0].running == 0);
+    assert(s.devs == [S4DevResult("A", 1, 3)] && atomicLoad(a.nSet) == 0 && p.has("stop failed"));
+    atomicStore(ta.failStop, false);
+    immutable stops = atomicLoad(ta.nStop);
+    p = f.sync(s4Req(["A"], ["TA"], ["RA"]));
+    assert(p.status == 0 && atomicLoad(ta.nStop) > stops);
+    assert(srv.call(Cmd.STOP, "TA").status == 0 && srv.call(Cmd.STOP, "RA").status == 0);
+
+    // 結果を返していない NOWAIT の命令
+    srv.send(Cmd.STOP, "RA", null, flagNoWait);
+    assert(srv.recv().status == 3);
+    assert(refused(f.sync(s4Req(["A"], ["TA"], null)), "SYNC: some NOWAIT commands have no result yet; send WAIT first"));
+    p = srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.has("TIME_SYNC: some NOWAIT commands have no result yet; send WAIT first"));
+    assert(srv.call(Cmd.WAIT, "").status == 0);
+}
+
+
+unittest // S4：全体の上限で TIMEOUT．残った作業があれば次の SYNC・TIME_SYNC は断る
+{
+    import controller.cyclictx;
+
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps);
+    f.dev(a);
+    auto ta = f.tx("TA", [cast(S4Plain) a]);
+    f.srv.commandLimit = 500.msecs;
+    f.start(8105);
+    scope(exit) { atomicStore(ta.block, false); f.close(); }
+    f.signal("TA");
+
+    atomicStore(ta.block, true);
+    immutable t0 = MonoTime.currTime;
+    auto p = f.sync(s4Req(["A"], ["TA"], null));
+    auto s = s4Sync(p.body_);
+    assert(MonoTime.currTime - t0 < 900.msecs);     // 上限は段ごとではなく全体
+    assert(p.status == 2 && s.stage == 5 && s.ctrls[0].e[0].running == 2);
+    p = f.sync(s4Req(["A"], ["TA"], null));
+    assert(p.status == 1 && s4Sync(p.body_).stage == 1
+           && p.has("SYNC: a command of controller 'TA' has not finished yet; send it again after it has"));
+    p = f.srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.has("TIME_SYNC: a command of controller 'TA' has not finished yet; send it again after it has"));
+    // 作業が済めば，積んであった停止も実行され，送り直せる
+    atomicStore(ta.block, false);
+    foreach(i; 0 .. 200) { if(atomicLoad(ta.nStop) >= 1) break; Thread.sleep(10.msecs); }
+    Thread.sleep(50.msecs);
+    assert(f.sync(s4Req(["A"], ["TA"], null)).status == 0);
+}
+
+
+unittest // S4：時刻なしの装置，local の装置（bladeRF の原点，internal の 2 台，2 マザーボード），pps と local の混在
+{
+    import controller.cyclictx;
+    import controller.cyclicrx;
+
+    S4Fix f;
+    auto h = new S4Plain("H");
+    auto blade = new S4Dev("BL", TimeBase.local);
+    blade.blade = true;
+    auto u1 = new S4Dev("U1", TimeBase.local), u2 = new S4Dev("U2", TimeBase.local);
+    u1.after = [0.3, 0.3]; u2.after = [0.8, 0.8];       // 0.5 秒ずれていても失敗しない
+    auto two = new S4Dev("M", TimeBase.local);
+    two.mboards = 2; two.after = [0.3, 1.0];
+    auto x = new S4Dev("X", TimeBase.pps);
+    auto x2 = new S4Dev("X2", TimeBase.pps);
+    x2.mboards = 2; x2.after = [0.5, 0.9];
+    foreach(d; [cast(S4Plain) h, blade, u1, u2, two, x, x2]) f.dev(d);
+    auto th = f.tx("TH", [h]), tb = f.tx("TB", [cast(S4Plain) blade]), t1 = f.tx("T1", [cast(S4Plain) u1]),
+         t2 = f.tx("T2", [cast(S4Plain) u2]), tm = f.tx("TM", [cast(S4Plain) two]);
+    auto rb = f.rx("RB", blade);
+    // 2 スレッドのコントローラ．スレッドごとに違う時刻を渡す
+    auto tmix = f.tx("MIX", [cast(S4Plain) x, u1]);
+    f.start(8106);
+    scope(exit) f.close();
+    foreach(c; ["TH", "TB", "T1", "T2", "TM"]) f.signal(c);
+    f.signal("MIX", 2);
+
+    // HackRF だけ：時刻合わせは飛ばし，時刻を渡さない
+    auto p = f.sync(s4Req(["H"], ["TH"], null));
+    auto s = s4Sync(p.body_);
+    assert(p.status == 0 && s.startAt == long.min && s.devs == [S4DevResult("H", 0, 1)]);
+    assert(s.ctrls[0].e == [S4Entry(1, 3, long.min)] && th.at == long.min && atomicLoad(h.nSet) == 0);
+    assert(f.srv.call(Cmd.STOP, "TH").status == 0);
+    p = f.srv.call(Cmd.TIME_SYNC, "", s4Names("H", "X"));
+    auto r = BinaryReader(p.body_);
+    assert(p.status == 0 && s4DevResults(r) == [S4DevResult("H", 0, 1), S4DevResult("X", 1, 0)] && r.length == 0);
+
+    // 原点の無い bladeRF：marginNs（時刻合わせで取り消される）
+    blade.decided = true;
+    p = f.sync(s4Req(["BL"], ["TB"], ["RB"]));
+    s = s4Sync(p.body_);
+    assert(p.status == 0 && s.startAt == long.min);
+    assert(s.ctrls[0].e == [S4Entry(1, 2, 200_000_000)] && s.ctrls[1].e == [S4Entry(1, 2, 200_000_000)]);
+    assert(tb.at == 200_000_000 && rb.timedAt == 200_000_000);
+    // 原点が残っていれば，時刻合わせなしの 2 回目は今の時刻 ＋ 余裕
+    blade.decided = true; blade.times = [42, 42];
+    p = f.sync(s4Req(null, ["TB"], ["RB"]));
+    s = s4Sync(p.body_);
+    assert(p.status == 0 && tb.at == 42_200_000_000 && rb.timedAt == 42_200_000_000 && s.ctrls[1].e[0].at == 42_200_000_000);
+
+    // internal の USRP 2 台：照合せず，それぞれの今の時刻 ＋ 余裕
+    p = f.sync(s4Req(["U1", "U2"], ["T1", "T2"], null));
+    s = s4Sync(p.body_);
+    assert(p.status == 0 && s.startAt == long.min && s.devs == [S4DevResult("U1", 2, 0), S4DevResult("U2", 2, 0)]);
+    assert(t1.at == 500_000_000 && t2.at == 1_000_000_000);
+    assert(s.ctrls[0].e == [S4Entry(1, 2, t1.at)] && s.ctrls[1].e == [S4Entry(1, 2, t2.at)]);
+
+    // local の 2 マザーボード：比べず，全マザーボードの最大 ＋ 余裕
+    p = f.sync(s4Req(["M"], ["TM"], null));
+    assert(p.status == 0 && tm.at == 1_200_000_000);
+    assert(two.times == [0.3, 1.0]);
+
+    // pps の 2 マザーボードのずれは DEVICE_ERROR
+    p = f.srv.call(Cmd.TIME_SYNC, "", s4Names("X2"));
+    r = BinaryReader(p.body_);
+    assert(p.status == 1 && s4DevResults(r) == [S4DevResult("X2", 1, 2)] && p.records[0].type == ErrType.DEVICE_ERROR);
+    assert(p.has("the mboard times differ by 0.400 s after the time sync"));
+
+    // pps と local の混在．1 ms の倍数に切り上げる
+    foreach(c; ["TB", "T1", "T2", "TM", "TH"]) assert(f.srv.call(Cmd.STOP, c).status == 0);
+    assert(f.srv.call(Cmd.STOP, "RB").status == 0);
+    u1.after = [0.3000001, 0.3000001];
+    p = f.sync(s4Req(["X", "U1"], ["MIX"], null));
+    s = s4Sync(p.body_);
+    assert(p.status == 0 && s.startAt == 700_000_000);
+    assert(s.ctrls[0].e == [S4Entry(1, 1, 700_000_000), S4Entry(1, 2, 501_000_000)]);
+    assert(tmix.at == 700_000_000);
+}
+
+
+unittest // S4：マザーボード 1 が先に進んだ受信の予約し直し（rx_grid.hpp の latestTime）
+{
+    double[2] times = [5.0, 5.7];
+    double t1, skew;
+    bool current;
+    // t0 = 1 s の格子（1000 サンプル = 0.1 ms）で，最大の時刻 ＋ 余裕の点を予約する
+    auto k = ezsdrTestLatestTimeRearm(times.ptr, 2, 0.1, &t1, &skew, 0, &current);
+    assert(k != ulong.max && t1 >= 5.8 && t1 < 5.801 && !current);   // どのマザーボードでも未来．予約前の late は古い通知
+    assert(skew > 0.699 && skew < 0.701);
+    // マザーボード 1 だけが予約の時刻を過ぎて late を返す（マザーボード 0 はまだ前）：今の予約の通知
+    ezsdrTestLatestTimeRearm(times.ptr, 2, 0.1, &t1, &skew, 0.11, &current);
+    assert(current && times[0] + 0.11 < t1);
+}
+
+
+unittest // S4：C++ の std::async の作業の記録に，命令の印が付く（時刻合わせの失敗が応答に出る）
+{
+    import errlog : newCommandMark, release, setMark;
+    auto m = newCommandMark(99);
+    scope(exit) release(m);
+    auto prev = setMark(m);
+    immutable ok = ezsdrTestAsyncReportMark();
+    setMark(prev);
+    assert(ok == 1 && atomicLoad(m.reported) == 1 && atomicLoad(m.created) == 1);
+}
+
+
+version(unittest) extern(C) int ezsdrTestAsyncReportMark() nothrow @nogc;
+
+
+unittest // S4：デバイススレッドが SYNC の途中で終わっても，生きているスレッドの停止を待つ．記録は重ねない
+{
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps);
+    f.dev(a);
+    auto ta = f.tx("TA", [cast(S4Plain) a]), tb = f.tx("TB", [cast(S4Plain) a]);
+    f.start(8107);
+    scope(exit) f.close();
+    f.signal("TA"); f.signal("TB");
+
+    s4DeadError = new Error("the thread dies");
+    atomicStore(ta.die, true);
+    atomicStore(ta.startMsecs, 50);
+    atomicStore(tb.stopMsecs, 300);
+    auto p = f.sync(s4Req(null, ["TA", "TB"], null));
+    auto s = s4Sync(p.body_);
+    assert(p.status == 1 && s.stage == 5 && s.ctrls[0].e[0].running == 2);
+    assert(s.ctrls[1].e[0].running == 0 && atomicLoad(tb.nStop) == 1);      // 応答の前に止まっている
+    assert(testCount(ErrType.DEVICE_EXCEPTION, "TA", "a device thread finished before the command was executed") == 1);
+}
+
+
+unittest // S4：0〜2 秒の確かめはマザーボード 0 の時刻
+{
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.local);
+    a.mboards = 2;
+    a.after = [1.02, 2.01];     // マザーボード 1 は先に進んでいてよい
+    f.dev(a);
+    f.start(8108);
+    scope(exit) f.close();
+    assert(f.srv.call(Cmd.TIME_SYNC, "", s4Names("A")).status == 0);
+    a.after = [2.01, 1.0];
+    auto p = f.srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.has("the device time is 2.010 s after the time sync (expected 0 to 2 s)"));
+}
+
+
+unittest // S4：終了の合図が立ったあとは開始せず，OK にしない
+{
+    foreach(duringStart; [false, true]) {
+        S4Fix f;
+        auto a = new S4Dev("A", TimeBase.pps);
+        f.dev(a);
+        auto ta = f.tx("TA", [cast(S4Plain) a]);
+        f.start(duringStart ? 8110 : 8109);
+        scope(exit) f.close();
+        f.signal("TA");
+        if(duringStart) ta.stopOnStart = &f.srv.stop;
+        else a.stopOnSync = &f.srv.stop;
+        auto p = f.sync(s4Req(["A"], ["TA"], null));
+        assert(p.status == 2 && s4Sync(p.body_).stage == (duringStart ? 5 : 3));
+        assert(atomicLoad(ta.nStart) == (duringStart ? 1 : 0));
+    }
+}
+
+
+unittest // S4：持っている間も続きの枠から録る．失敗した SYNC のあとは，二つとも頭から録り直す
+{
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps);
+    f.dev(a);
+    auto ta = f.tx("TA", [cast(S4Plain) a]);
+    f.rx("RA", a);
+    f.start(8111);
+    scope(exit) f.close();
+    f.signal("TA");
+    auto req = s4Req(["A"], ["TA"], ["RA"]);
+
+    void requestTwo() { foreach(i; 0 .. 2) assert(f.srv.call(Cmd.RX_REQUEST, "RA", bytesOf!ulong(20)).status == 0); }
+    void fetchTwo(ulong startNo)
+    {
+        auto p = f.srv.call(Cmd.RX_FETCH, "RA", bytesOf!ulong(2, 2));
+        auto res = s2Results(p.body_);
+        assert(p.status == 0 && res.length == 2);
+        s2Continuous(res[0].parts[0].samples, 20, startNo, 0);
+        s2Continuous(res[1].parts[0].samples, 20, startNo, 20);
+    }
+
+    atomicStore(ta.startMsecs, 200);    // 受信はこの間に二つとも録り終える
+    requestTwo();
+    assert(f.sync(req).status == 0);
+    fetchTwo(1);
+
+    assert(f.srv.call(Cmd.STOP, "RA").status == 0);
+    requestTwo();
+    atomicStore(ta.failStart, true);
+    assert(f.sync(req).status == 1);
+    assert(f.srv.call(Cmd.RX_FETCH, "RA", bytesOf!ulong(1, 1)).status == 1);
+    atomicStore(ta.failStart, false);
+    atomicStore(ta.startMsecs, 0);
+    assert(f.sync(req).status == 0);
+    fetchTwo(3);
+}
+
+
+unittest // S4：デバイススレッドの起動の処理が済むまで，TIME_SYNC・SYNC は断る
+{
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps);
+    f.dev(a);
+    auto ra = f.rx("RA", a, true, true);
+    f.start(8112);
+    scope(exit) { atomicStore(ra.blockStart, false); f.close(); }
+    auto p = f.srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.has("TIME_SYNC: a device thread of controller 'RA' is still starting; send it again"));
+    assert(atomicLoad(a.nSet) == 0);
+    atomicStore(ra.blockStart, false);
+    foreach(i; 0 .. 200) { if(atomicLoad(ra.nStart) == 1) break; Thread.sleep(10.msecs); }
+    Thread.sleep(50.msecs);
+    p = f.srv.call(Cmd.TIME_SYNC, "", s4Names("A"));
+    assert(p.status == 1 && p.has("TIME_SYNC: controller 'RA' is running on a listed device; STOP it first"));
+}
+
+
+unittest // S4：ほかの開始を待つ間に受信が遅刻を諦めたら ERROR．持っていた要求は失敗にせず，次の SYNC で録る
+{
+    S4Fix f;
+    auto a = new S4Dev("A", TimeBase.pps);
+    f.dev(a);
+    auto ta = f.tx("TA", [cast(S4Plain) a]);
+    auto ra = f.rx("RA", a);
+    f.start(8113);
+    scope(exit) f.close();
+    f.signal("TA");
+    auto req = s4Req(["A"], ["TA"], ["RA"]);
+
+    assert(f.srv.call(Cmd.RX_REQUEST, "RA", bytesOf!ulong(20)).status == 0);
+    atomicStore(ra.late, true);
+    atomicStore(ra.flow, false);
+    atomicStore(ta.startMsecs, 200);    // 受信はこの間に諦める
+    auto p = f.sync(req);
+    assert(p.status == 1 && s4Sync(p.body_).stage == 5);
+    assert(p.has("SYNC failed at stage 5: a streamer is not in the expected state (did a receiver stop during the start?)"));
+
+    // STOP しても，要求は失敗にならずに残る
+    assert(f.srv.call(Cmd.STOP, "RA").status == 0);
+    p = f.srv.call(Cmd.RX_FETCH, "RA", bytesOf!ulong(1, 1));
+    assert(p.status == 1 && s2Results(p.body_).length == 0);
+
+    atomicStore(ra.late, false);
+    atomicStore(ra.flow, true);
+    atomicStore(ta.startMsecs, 0);
+    assert(f.sync(req).status == 0);
+    p = f.srv.call(Cmd.RX_FETCH, "RA", bytesOf!ulong(1, 1));
+    auto res = s2Results(p.body_);
+    assert(p.status == 0 && res.length == 1 && res[0].status == 0);
+    s2Continuous(res[0].parts[0].samples, 20, 2, 0);
 }

@@ -19,6 +19,11 @@ extern(C) int ezsdrParseParamValue(const(char)* key, const(char)* json, ulong js
                                    double* value, ulong* ntargets, char* err, ulong errCap) nothrow @nogc;
 
 
+/// マザーボードの時刻がずれた装置の受信の予約し直し（cpp/uhd_usrp/rx_grid.hpp）を D の unittest が確かめるための入口．装置には触れない
+extern(C) ulong ezsdrTestLatestTimeRearm(const(double)* times, ulong n, double margin, double* t1, double* skew,
+                                         double lateAt, bool* lateCurrent) nothrow @nogc;
+
+
 /// AsyncTaskPool::waitAll（cpp/asynctaskpool.hpp）の自己試験．D の unittest が呼ぶ．UHD には触れない．成功なら 1
 extern(C) int ezsdrTestAsyncTaskPoolWaitAll() nothrow @nogc;
 
@@ -179,6 +184,9 @@ interface IClockDevice
 
     /// 今の時刻（刻みと刻みのレート）．読めない（bladeRF で原点が決まる前など）ときは false
     bool timeNow(out long tick, out double tickRate) shared @nogc;
+
+    /// 全マザーボードの今の時刻の最小と最大 [s]．読めないときは false（読み出しの失敗は記録する．bladeRF の原点が無いのは記録しない）
+    bool timeRange(out double minSec, out double maxSec) shared @nogc;
 }
 
 

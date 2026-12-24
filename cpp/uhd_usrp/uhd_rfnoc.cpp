@@ -601,6 +601,7 @@ struct RxDefaultStreamer : Streamer
     uhd::rfnoc::radio_control::sptr radio;
     uhd::rfnoc::ddc_block_control::sptr ddc;
     size_t ddc_chan = 0;
+    std::vector<size_t> mboards;    // 全チャネルの Radio のマザーボード．時刻はこの中の最も進んだもの（分からなければ 0 だけ）
     ezsdr::RxGrid grid;
     ezsdr::RxPrimer primer;
 
@@ -609,7 +610,10 @@ struct RxDefaultStreamer : Streamer
     double outRate() { return this->ddc ? this->ddc->get_output_rate(this->ddc_chan) : this->tickRate(); }
 
 
-    uhd::time_spec_t timeNow() { return this->graph->get_mb_controller(0)->get_timekeeper(0)->get_time_now(); }
+    uhd::time_spec_t timeNow(double* skew = nullptr)
+    {
+        return ezsdr::latestTime(this->mboards, [this](size_t m){ return this->graph->get_mb_controller(m)->get_timekeeper(0)->get_time_now(); }, skew);
+    }
 
 
     // 格子の間隔が求められる（刻みのレートが出力のレートの整数倍）ときだけtrue．D側は，同じスレッドの全ストリーマーでこれが等しいときだけ予約し直す
@@ -656,8 +660,10 @@ struct RxDefaultStreamer : Streamer
             }
         });
 
-        if(!stream_cmd.stream_now)
-            this->primer.prime(*this->streamer, stream_cmd.time_spec, [this]{ return this->timeNow(); }, [this]{ return this->outRate(); }, ezsdr::elementSize(this->elementType));
+        if(!stream_cmd.stream_now) {
+            double skew = 0;
+            this->primer.prime(*this->streamer, stream_cmd.time_spec, [&]{ return this->timeNow(&skew); }, [this]{ return this->outRate(); }, ezsdr::elementSize(this->elementType), &skew);
+        }
 
         this->grid.onStart(stream_cmd.stream_now, t0, this->tickRate());
         this->streamer->issue_stream_cmd(stream_cmd);
@@ -1163,6 +1169,14 @@ struct Device
                 }
 
                 rx_default_streamer->rateGraph = graph;
+                for(auto const& end : rx_default_streamer->ends) {      // ブロックの装置番号がマザーボードの番号
+                    try {
+                        const size_t m = findUpstreamRadio(graph, end).radio->get_block_id().get_device_no();
+                        auto& mb = rx_default_streamer->mboards;
+                        if(std::find(mb.begin(), mb.end(), m) == mb.end()) mb.push_back(m);
+                    } catch(std::exception const&) {}    // Radio が無いチャネルは数えない（上で表示した）
+                }
+                if(rx_default_streamer->mboards.empty()) rx_default_streamer->mboards.push_back(0);
                 this->rx_streamer_objects.push_back(rx_default_streamer);
             }
             else if(type == "replay")
@@ -1515,6 +1529,25 @@ int getTimeSource(DeviceHandler handler, uint64_t m, char* buf, uint64_t len)
 }
 
 
+// 全マザーボードの今の時刻の最小と最大 [s]
+bool getTimeRange(DeviceHandler handler, double* minSec, double* maxSec)
+{
+    try {
+        auto graph = handler.dev->graph;
+        std::shared_lock<std::shared_mutex> lock(handler.dev->timemtx);
+        for(size_t m = 0; m < graph->get_num_mboards(); ++m) {
+            const double t = graph->get_mb_controller(m)->get_timekeeper(0)->get_time_now().get_real_secs();
+            if(m == 0 || t < *minSec) *minSec = t;
+            if(m == 0 || t > *maxSec) *maxSec = t;
+        }
+        return true;
+    }
+    catch(std::exception const& e) { reportException(handler.dev->name, "get_time_now", e.what()); }
+    catch(...) { reportException(handler.dev->name, "get_time_now", "unknown exception"); }
+    return false;
+}
+
+
 // マザーボード 0 の今の時刻．刻みのレートはマザーボード 0 の最初の Radio のレート（受信の格子と同じ）
 bool getTimeNow(DeviceHandler handler, int64_t* tick, double* tickRate)
 {
@@ -1782,8 +1815,10 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
             ezsdr::requireJson(key, jsonstr);
             std::cout << "[uhd_rfnoc.cpp] set_time_unknown_pps_to_zero" << std::endl;
             dev->asyncTaskPool.removeDone();
-            dev->asyncTaskPool.enqueue([dev](){
-                // std::asyncのfutureに入った例外は誰も読まないので，ここで記録する
+            dev->asyncTaskPool.enqueue([dev, mark = ezsdr::currentReportMark()](){
+                // std::asyncのfutureに入った例外は誰も読まないので，ここで記録する．命令（TIME_SYNC・SYNC）の印を付ける．
+                // 命令は wait_set_time_unknown_pps でこの作業を待ってから印を手放す
+                ezsdr::ReportMarkScope scope(mark);
                 try {
                     std::cout << "[uhd_rfnoc.cpp] start set_time_unknown_pps_to_zero" << std::endl;
                     std::lock_guard<std::shared_mutex> lock(dev->timemtx);
@@ -1811,8 +1846,16 @@ void setParam(DeviceHandler handler, char const* key_, uint64_t keylen, char con
                     // 3. 次の縁を越えるまで待つ
                     std::this_thread::sleep_for(std::chrono::seconds(1));
 
-                    // 4. mboard 間の時刻を比べる．直さず記録だけ
-                    for(size_t m = 0; m < nmb; ++m) {
+                    // 4. mboard 間の時刻を比べる．直さず記録だけ．外の PPS でそろえられない（time source が internal などの）
+                    // マザーボードがあれば，0〜1秒ずれるので比べない（D の isPpsTimeSource と同じ判定）
+                    bool pps = true;
+                    try {
+                        for(size_t m = 0; m < nmb; ++m) {
+                            const std::string src = graph.get_mb_controller(m)->get_time_source();
+                            pps = pps && (src == "external" || src == "gpsdo" || src == "_external_");
+                        }
+                    } catch(std::exception const&) { pps = false; }    // 読めなければ local（起動時に記録してある）
+                    for(size_t m = 0; pps && m < nmb; ++m) {
                         auto mbc = graph.get_mb_controller(m);
                         for(size_t k = 0; k < mbc->get_num_timekeepers(); ++k) {
                             // UHD と同じく，比べるたびに基準を読み直す（読み出しの時間を差に入れない）

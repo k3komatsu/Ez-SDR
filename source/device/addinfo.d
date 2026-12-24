@@ -41,7 +41,7 @@ enum bool isOptArg(T) = is(typeof(delegate(T t){
 
 mixin template PODOptArgWriterAndReader()
 {
-    size_t numBytes() const
+    size_t numBytes() const @nogc
     {
         size_t num;
         foreach(field; this.tupleof)

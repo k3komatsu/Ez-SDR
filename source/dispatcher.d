@@ -14,6 +14,7 @@ import errlog;
 import std.json : JSONValue;
 import tcp_iface : serverVersion;
 import stopflag : stop_signal_called;
+import sync : SyncContext, runSync, runTimeSync;
 
 
 /// 応答の状態（v3.1 の設計 §2.3）
@@ -77,6 +78,7 @@ class MessageDispatcher
             setMark(prevMark);
             release(mark);
         }
+        abandoned_ = false;
 
         IController ctrl;
         bool sent;
@@ -139,8 +141,9 @@ class MessageDispatcher
     LocalRef!(shared(IDevice))[string] devs;
     IController[string] ctrls;
     ulong lastCmdSeq_;      // 接続をまたいで増える
+    bool abandoned_;        // 今の命令（SYNC）の作業に，終わったスレッドのものがある
 
-    // 未報告の NOWAIT の命令（受け付けた順）．SYNC・TIME_SYNC（S4）は，nPending_ != 0 なら断る
+    // 未報告の NOWAIT の命令（受け付けた順）．SYNC・TIME_SYNC は，nPending_ != 0 なら断る
     static struct Pending { uint cmd; IController ctrl; bool followUp; }    // followUp：後始末の停止を積む機会が残っている
     Pending[maxPending] pending_;
     CommandMark*[maxPending] marks_;    // pending_ と同じ並び
@@ -159,6 +162,12 @@ class MessageDispatcher
                 enforce(payload.length == 0, "DESCRIBE takes no payload");
                 enforce(describeBody.length != 0, "DESCRIBE: not available");
                 respond(describeBody);
+                return;
+            }
+            if(cmd == Cmd.TIME_SYNC || cmd == Cmd.SYNC) {
+                auto ctx = SyncContext(devs, ctrls, stop, commandLimit, nPending_);
+                if(cmd == Cmd.SYNC) runSync(ctx, payload, (chunk) { abandoned_ = ctx.dead; respond(chunk); });
+                else runTimeSync(ctx, payload, respond);
                 return;
             }
             enforce(cmd == Cmd.LOG_READ, "Unknown command");
@@ -207,8 +216,6 @@ class MessageDispatcher
     private void deviceCommand(uint cmd, ref LocalRef!(shared(IDevice)) dev, scope const(ubyte)[] payload,
                                scope void delegate(scope const(ubyte)[]) respond)
     {
-        auto reader = BinaryReader(payload);
-        // 短いメッセージは Error（範囲外）ではなく Exception にする
         switch(cmd) {
         case Cmd.DEV_TIME_GET: {
             enforce(payload.length == 0, "DEV_TIME_GET takes no payload");
@@ -225,20 +232,6 @@ class MessageDispatcher
             respond(cast(ubyte[]) buf[]);
             break;
         }
-        case Cmd.DEV_SET_PARAM:
-            const(char)[] key = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize key.").get;
-            const(char)[] value = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize value.").get;
-            enforce(reader.length == 0, "DEV_SET_PARAM: trailing bytes");
-            dev.get.setParam(key, value, null);
-            break;
-        case Cmd.DEV_GET_PARAM:
-            const(char)[] key = reader.tryDeserializeArray!char.enforceIsNotNull("[Error] Cannot deserialize key.").get;
-            enforce(reader.length == 0, "DEV_GET_PARAM: trailing bytes");
-            UniqueArray!char ret = dev.get.getParam(key, null);
-            ulong[2] len = [ulong.sizeof + ret.length, ret.length];
-            respond(cast(ubyte[]) len[]);
-            respond(cast(ubyte[]) ret.array);
-            break;
         default:
             enforce(0, "Unknown command");
         }
@@ -372,7 +365,8 @@ class MessageDispatcher
     private void writeResponse(uint cmd, CommandMark* mark, IController ctrl, scope const(ubyte)[] bodyHead,
                                scope void delegate(scope const(ubyte)[]) writer)
     {
-        this.settleCommand(cmd, mark, ctrl, MonoTime.currTime + commandLimit);
+        // 終わったスレッドに積んだ作業は実行されないので，待たない（SYNC が待って記録してある）
+        if(!abandoned_) this.settleCommand(cmd, mark, ctrl, MonoTime.currTime + commandLimit);
 
         // 作業が済んでいなければ，デバイススレッドが欄を書いているので読まない
         immutable ulong[1] noBody = 0;

@@ -104,6 +104,10 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
   private:
     RunState[] _state;          // ストリーマごと
     bool[] _hasSignal;          // ストリーマごと：最後の信号の設定が成功した
+
+    // TCP スレッド（SYNC・TIME_SYNC）も読む．onInit の前は止まっていて信号なし
+    public RunState runState(size_t i) shared @nogc { return i < _state.length ? atomicLoad(_state[i]) : RunState.stopped; }
+    public bool signalReady(size_t i) shared @nogc { return i < _hasSignal.length && atomicLoad(_hasSignal[i]); }
     size_t _firstSlot;          // このスレッドの最初のストリーマの，コントローラの中の番号（START・STOP の応答の欄の位置）
     UniqueArray!(ubyte) _addinfoOnNextResume;
     UniqueArray!(ubyte) _addinfoOnNextPause;
@@ -290,6 +294,44 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
         default:
             dbg.writefln("Unsupported command %s", cmd);
             reportf(ErrType.COMMAND_REJECTED, name, "Unknown command 0x%02X", cmd);
+        }
+    }
+
+
+    override Direction direction() { return Direction.tx; }
+    override bool sharesThread() { return _singleThread; }
+
+
+    override
+    RunState streamerState(size_t i)
+    {
+        return _singleThread ? this.threadList[0].runState(i) : this.threadList[i].runState(0);
+    }
+
+
+    override
+    bool hasSignal(size_t i)
+    {
+        return _singleThread ? this.threadList[0].signalReady(i) : this.threadList[i].signalReady(0);
+    }
+
+
+    override
+    void queueSyncStart(scope const(SyncStart)[] starts)
+    {
+        size_t first;
+        foreach(ThreadType t; this.threadList) {
+            auto mine = makeUniqueArray!SyncStart(t.streamers.length);
+            mine.array[] = starts[first .. first + mine.length];
+            first += mine.length;
+            if(!t.invoke(function(CyclicTXControllerThread!C thread, ref UniqueArray!SyncStart starts){
+                foreach(size_t i, thread.StreamerType e; thread.streamers) {
+                    immutable s = starts.array[i];
+                    auto query = startQuery(s);
+                    startStreamer(thread._state[i], s.timed, s.timed ? timeUseOf(e, s.atNs) : 0, thread._hasSignal[i], thread.sourceName,
+                        { e.startLoopTransmit(query.get); }, { e.stopLoopTransmit(null); });
+                }
+            }, move(mine))) this.reportQueueFull();
         }
     }
 
