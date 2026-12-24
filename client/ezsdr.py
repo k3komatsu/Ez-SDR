@@ -13,7 +13,7 @@ complex_int16 = np.dtype([('real', np.int16), ('imag', np.int16)])
 
 _ERR_TYPES = {1: "COMMAND_REJECTED", 2: "DEVICE_EXCEPTION", 3: "TX_SIGNAL_REJECTED", 4: "TX_SEND_FAILED",
               5: "TX_UNDERFLOW", 6: "TX_SEQ_ERROR", 7: "TX_TIME_ERROR", 8: "RX_OVERFLOW", 9: "RX_LATE_COMMAND",
-              10: "RX_ERROR", 11: "CAPTURE_FAILED", 12: "DEVICE_ERROR"}
+              10: "RX_ERROR", 11: "CAPTURE_FAILED", 12: "DEVICE_ERROR", 13: "TX_STOPPED_ON_DISCONNECT"}
 
 # v3.1 のプロトコル（docs/design/v3.1-phase1.md §2）．数はすべて little-endian
 _MAGIC = b"EZSDR\0\0\0"
@@ -89,7 +89,10 @@ def parseWait(body):
 
 
 class EzSDRClient:
-    def __init__(self, ipaddr, port):
+    def __init__(self, ipaddr, port, stopOnDisconnect=False):
+        """stopOnDisconnect が真なら，接続が閉じたときに，その接続で始めた送信をサーバが止める．
+        with の外の call() は命令ごとに接続を閉じるので，開始した送信もすぐ止まる．"""
+        self.stopOnDisconnect = stopOnDisconnect
         self.sock = None
         self.ipaddr = ipaddr
         self.port = port
@@ -134,7 +137,7 @@ class EzSDRClient:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self.sock.connect((self.ipaddr, self.port))
-            self.sock.sendall(_MAGIC + struct.pack("<IIQ", 1, 0, 0))
+            self.sock.sendall(_MAGIC + struct.pack("<IIQ", 1, 0, 1 if self.stopOnDisconnect else 0))
             try:
                 magic, result, _, _, _, n = struct.unpack("<8sIIIIQ", self._recv(32))
             except ConnectionError as e:

@@ -208,7 +208,7 @@ class SendTimeoutError : Exception
 
 
 /// 挨拶を読んで返事を書く．受けたら true．false のときは呼び出し側がすぐ閉じる
-private bool greet(Socket client, Duration sendTimeout, ref shared bool stop)
+private bool greet(Socket client, Duration sendTimeout, ref shared bool stop, out bool stopOnDisconnect)
 {
     void reply(uint result, scope const(char)[] text)
     {
@@ -259,11 +259,12 @@ private bool greet(Socket client, Duration sendTimeout, ref shared bool stop)
         refuse("Protocol major version mismatch: " ~ serverVersion ~ " accepts only major 1");
         return false;
     }
-    // bit0（stopOnDisconnect）は S6 で足す．受けると，切断で送信が止まると思わせてしまう
-    if(flags != 0) {
-        refuse("Unsupported connection flags (stopOnDisconnect is not implemented yet)");
+    // bit0 ＝ stopOnDisconnect．知らない bit は断る
+    if((flags & ~1UL) != 0) {
+        refuse("Unsupported connection flags");
         return false;
     }
+    stopOnDisconnect = (flags & 1) != 0;
     reply(0, serverVersion);
     return true;
 }
@@ -343,12 +344,17 @@ void eventIOLoop(C, Alloc)(
                     client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 1.seconds);
                     // 短い単位で送れない時間を合計し（rawWriteBufferUntil），終了の合図にも気づけるようにする
                     client.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, sendTimeout < 1.seconds ? sendTimeout : 1.seconds);
+                    client.setKeepAlive(60, 10);
                     console.writeln("Checking client...");
 
                     try {
-                        if(!greet(client, sendTimeout, stop_signal_called))
+                        bool stopOnDisconnect;
+                        if(!greet(client, sendTimeout, stop_signal_called, stopOnDisconnect))
                             continue Lconnect;
-                        scope(exit) dispatcher.dropPending();
+                        dispatcher.stopOnDisconnect = stopOnDisconnect;
+                        dispatcher.peerFd = cast(int) client.handle;
+                        // 後始末の間，切るクライアントのソケットは開けておかない
+                        scope(exit) { client.close(); dispatcher.dropPending(); }
 
                         console.writeln("Client connected. Waiting for message...");
 
@@ -404,6 +410,8 @@ void eventIOLoop(C, Alloc)(
                                     errlog.report(errlog.ErrType.COMMAND_REJECTED, "@server", ex.msg);
                                 throw ex;
                             }
+
+                            if(dispatcher.peerGone) continue Lconnect;
 
                             console.writefln("waiting for next message...");
                         }
@@ -849,10 +857,10 @@ version(unittest)
             client.rawWriteBuffer(helloMagic[] ~ bytesOf!uint(major, 0) ~ bytesOf!ulong(flags));
         }
 
-        void connect(ushort port)
+        void connect(ushort port, ulong flags = 0)
         {
             open(port);
-            greetWith(protocolMajor, 0);
+            greetWith(protocolMajor, flags);
             immutable h = readHello();
             assert(h.got && h.result == 0 && h.major == 1 && h.text == serverVersion);
         }
@@ -975,8 +983,8 @@ unittest // 挨拶：受ける・断る．v3.0.x の版の文字列は，読み�
         assert(srv.client.receive(b[]) == 0);    // サーバが閉じた
     }
 
-    // major の違いと，知らない印（stopOnDisconnect もまだ）は断る
-    foreach(v; [[2UL, 0UL], [1UL, 1UL], [1UL, 2UL]]) {
+    // major の違いと，知らない印は断る
+    foreach(v; [[2UL, 0UL], [1UL, 2UL], [1UL, 3UL]]) {
         srv.client.close();
         srv.open(8081);
         srv.greetWith(cast(uint) v[0], v[1]);
@@ -1378,6 +1386,258 @@ unittest // CyclicTX と CyclicRX を実ソケットで：開始・停止・信�
     atomicStore(srv.stop, true);
     assert(srv.recv().status == 2);
     assert(MonoTime.currTime - t0 < 3.seconds);
+}
+
+
+unittest // S6：stopOnDisconnect
+{
+    import controller.cyclictx;
+    import controller.cyclicrx;
+    import device : ILoopTransmitter, IContinuousReceiver;
+    alias C = Complex!float;
+
+    class NoClockDevice : IDevice {
+        void construct() {}
+        void destruct() {}
+        void setup(string, JSONValue[string]) {}
+        string nameImpl() shared const @nogc { return "DEV"; }
+        IStreamer makeStreamer(string[] args) shared { return null; }
+        void setParam(const(char)[] key, const(char)[] value, scope const(ubyte)[] optArgs) shared @nogc {}
+        UniqueArray!char getParam(const(char)[] key, scope const(ubyte)[] optArgs) shared @nogc { return typeof(return).init; }
+        void query(scope const(ubyte)[] optArgs, scope void delegate(scope const(ubyte)[]) writer) shared @nogc {}
+    }
+
+    class Tx : ILoopTransmitter!C
+    {
+        shared(NoClockDevice) dev;
+        shared size_t cntStart, cntStop;
+        shared bool holdStart, failStop;
+        this() { dev = cast(shared) new NoClockDevice; }
+        string nameImpl() shared const @nogc { return "Tx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return dev; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void setLoopTransmitSignal(scope const C[][] signal, scope const(ubyte)[] q) @nogc {}
+        void startLoopTransmit(scope const(ubyte)[] q) @nogc
+        {
+            while(atomicLoad(holdStart)) Thread.sleep(1.msecs);
+            atomicOp!"+="(cntStart, 1);
+        }
+        void stopLoopTransmit(scope const(ubyte)[] q) @nogc
+        {
+            atomicOp!"+="(cntStop, 1);
+            if(atomicLoad(failStop)) errlog.report(ErrType.DEVICE_ERROR, "Tx", "stop failed");
+        }
+        void performLoopTransmit(scope const(ubyte)[] q) @nogc { Thread.sleep(1.msecs); }
+    }
+
+    class Rx : IContinuousReceiver!C
+    {
+        string nameImpl() shared const @nogc { return "Rx"; }
+        StreamerElementType elementTypeImpl() shared @nogc { return StreamerElementType.ComplexFloat32; }
+        shared(IDevice) device() shared @nogc { return null; }
+        size_t numChannelImpl() shared const @nogc { return 1; }
+        void startContinuousReceive(scope const(ubyte)[] q) @nogc {}
+        void stopContinuousReceive(scope const(ubyte)[] q) @nogc {}
+        void singleReceive(scope C[][] bufs, scope const(ubyte)[] q, scope size_t[] rx) @nogc
+        {
+            rx[0] = bufs[0].length;
+            Thread.sleep(1.msecs);
+        }
+    }
+
+    auto tx = new CyclicTXController!C();
+    auto mini = new Tx;
+    tx.setup("TXC", [cast(IStreamer) mini], null);
+    tx.spawnDeviceThreads();
+    scope(exit) tx.killDeviceThreads(2.seconds);
+    auto rx = new CyclicRXController!C();
+    rx.setup("RXC", [cast(IStreamer) new Rx], null);
+    rx.spawnDeviceThreads();
+    scope(exit) rx.killDeviceThreads(2.seconds);
+
+    // tx2 は塞ぐだけ，tx3 は 2 本目の停止を失敗させる
+    auto tx2 = new CyclicTXController!C();
+    auto mini2 = new Tx;
+    tx2.setup("TX2", [cast(IStreamer) mini2], null);
+    tx2.spawnDeviceThreads();
+    scope(exit) tx2.killDeviceThreads(2.seconds);
+    auto tx3 = new CyclicTXController!C();
+    auto mini3 = new Tx, mini4 = new Tx;
+    tx3.setup("TX3", [cast(IStreamer) mini3, mini4], null);
+    tx3.spawnDeviceThreads();
+    scope(exit) tx3.killDeviceThreads(2.seconds);
+
+    enum ushort port = 8120;
+    ErrTestServer srv;
+    srv.devs["DEV"] = localRef(cast(shared(IDevice)) mini.dev);      // SYNC が引く
+    srv.extra = ["TXC": cast(IController) tx, "RXC": cast(IController) rx, "TX2": cast(IController) tx2, "TX3": cast(IController) tx3];
+    srv.commandLimit = 1.seconds;
+    srv.startServer(port);
+    srv.open(port);
+    bool joined;
+    scope(exit) if(!joined) { atomicStore(mini.holdStart, false); atomicStore(mini2.holdStart, false); srv.stopAndJoin(); }
+
+    enum ulong SOD = 1;
+    size_t stops() { return atomicLoad(mini.cntStop); }
+    ulong records() { return errlog.testCount(ErrType.TX_STOPPED_ON_DISCONNECT, "TXC"); }
+    void connect(ulong flags) { srv.client.close(); srv.connect(port, flags); }
+    // サーバは接続を一つずつ扱うので，次の挨拶の返事が届いた時点で，切断の後始末は終わっている
+    void reconnect() { connect(0); }
+    void start(ulong timed = 0) { assert(srv.call(Cmd.START, "TXC", bytesOf!ulong(timed, 123)).status == 0); }
+    void stopTx() { assert(srv.call(Cmd.STOP, "TXC").status == 0); }
+    void signal() { assert(srv.call(Cmd.TX_SET_SIGNAL, "TXC", bytesOf!ulong(1, 1) ~ bytesOf!C(C(1, 1))).status == 0); }
+    static void waitFor(scope bool delegate() cond)
+    {
+        immutable deadline = MonoTime.currTime + 10.seconds;
+        while(!cond()) { assert(MonoTime.currTime < deadline); Thread.sleep(1.msecs); }
+    }
+    size_t n;
+    void begin() { errlog.resetForTest(); n = stops(); }
+
+    // 印つきで始めて閉じると停止が 1 回で記録が 1 件
+    connect(SOD); signal(); begin(); start(); reconnect();
+    assert(stops() == n + 1 && records() == 1);
+    foreach(r; srv.log()) assert(r.cmdSeq == 0 || r.type != ErrType.TX_STOPPED_ON_DISCONNECT);
+
+    // 印なしは止めない
+    begin(); start(); reconnect();
+    assert(stops() == n && records() == 0);
+    // ほかの接続が始めて動いている送信は，何もしない START のあとに閉じても止めない
+    connect(SOD); start(); reconnect();
+    assert(stops() == n && records() == 0);
+    // 始め直すと持ち主が移る
+    connect(SOD); begin(); start(1); reconnect();
+    assert(stops() == n + 2 && records() == 1);
+
+    // 先に積んだ STOP で止まっていたら，何も送らず記録も出さない
+    connect(SOD); begin(); start(); stopTx(); reconnect();
+    assert(stops() == n + 1 && records() == 0);
+
+    // STOP が失敗して「分からない」になった送信には，切断でもう一度停止を送る
+    connect(SOD); begin(); start();
+    atomicStore(mini.failStop, true);
+    assert(srv.call(Cmd.STOP, "TXC").status == 1);
+    atomicStore(mini.failStop, false);
+    reconnect();
+    assert(stops() == n + 2 && records() == 1 && tx.streamerState(0) == RunState.stopped);
+    // 切断の停止が失敗したら，記録は出さず「分からない」で残る
+    connect(SOD); begin(); start();
+    atomicStore(mini.failStop, true);
+    reconnect();
+    assert(stops() == n + 1 && records() == 0 && tx.streamerState(0) == RunState.unknown);
+    atomicStore(mini.failStop, false);
+    stopTx();
+
+    // SYNC が始めた送信も止める
+    connect(SOD); begin();
+    assert(srv.call(Cmd.SYNC, "", bytesOf!ulong(0, 1) ~ str("TXC") ~ bytesOf!ulong(0, 10_000_000)).status == 0);
+    n = stops();        // SYNC の停止の段の分
+    reconnect();
+    assert(stops() == n + 1 && records() == 1);
+
+    // 印付きの START を残して閉じると，完了を待ってから止める．後始末の間に来た次の接続は，終わってから受ける
+    connect(SOD); begin();
+    atomicStore(mini.holdStart, true);
+    assert(srv.call(Cmd.START, "TXC", bytesOf!ulong(0, 0), flagNoWait).status == Status.ACCEPTED);
+    auto opener = new Thread({ Thread.sleep(300.msecs); atomicStore(mini.holdStart, false); });
+    auto t0 = MonoTime.currTime;
+    opener.start();
+    reconnect();
+    assert(MonoTime.currTime - t0 >= 300.msecs);
+    assert(stops() == n + 1 && records() == 1);
+    opener.join();
+
+    // TIMEOUT で返った START も同じ．後始末は全体で上限まで（上限のあとで開始が済んでも，積んだ停止で止まる）
+    connect(SOD); begin();
+    atomicStore(mini.holdStart, true);
+    assert(srv.call(Cmd.START, "TXC", bytesOf!ulong(0, 0)).status == 2);
+    t0 = MonoTime.currTime;
+    reconnect();
+    immutable took = MonoTime.currTime - t0;
+    assert(took >= 900.msecs && took < 1900.msecs);
+    assert(stops() == n);
+    atomicStore(mini.holdStart, false);
+    waitFor(() => stops() == n + 1 && records() == 1);
+
+    // 塞がったスレッドで列が満杯でも，後始末用の空きに停止を積める
+    connect(SOD); begin();
+    atomicStore(mini.holdStart, true);
+    size_t accepted;
+    while(srv.call(Cmd.START, "TXC", bytesOf!ulong(0, 0), flagNoWait).status == Status.ACCEPTED)
+        assert(++accepted < maxPending);
+    reconnect();
+    atomicStore(mini.holdStart, false);
+    waitFor(() => stops() == n + 1 && records() == 1);
+
+    // この接続が何も積んでいないコントローラは，塞がっていても停止を積まず，待たない
+    connect(0);
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TX2", bytesOf!ulong(1, 1) ~ bytesOf!C(C(1, 1))).status == 0);
+    atomicStore(mini2.holdStart, true);
+    assert(srv.call(Cmd.START, "TX2", bytesOf!ulong(0, 0), flagNoWait).status == Status.ACCEPTED);
+    connect(SOD);
+    stopTx();
+    immutable pushed2 = tx2.threadList[0].tasksPushed;
+    t0 = MonoTime.currTime;
+    reconnect();
+    assert(MonoTime.currTime - t0 < 500.msecs && tx2.threadList[0].tasksPushed == pushed2);
+    atomicStore(mini2.holdStart, false);
+    assert(srv.call(Cmd.STOP, "TX2").status == 0);
+
+    // 始め直しの停止が失敗した NOWAIT の START を残して閉じると，後始末の停止が先で，切断の記録は出ない
+    connect(0);
+    assert(srv.call(Cmd.TX_SET_SIGNAL, "TX3", bytesOf!ulong(2, 1) ~ bytesOf!C(C(1, 1)) ~ bytesOf!ulong(1) ~ bytesOf!C(C(1, 1))).status == 0);
+    assert(srv.call(Cmd.START, "TX3", bytesOf!ulong(0, 0)).status == 0);
+    connect(SOD);
+    errlog.resetForTest();
+    atomicStore(mini4.failStop, true);
+    assert(srv.call(Cmd.START, "TX3", bytesOf!ulong(1, 123), flagNoWait).status == Status.ACCEPTED);
+    reconnect();
+    atomicStore(mini4.failStop, false);
+    assert(tx3.streamerState(0) == RunState.stopped && atomicLoad(mini3.cntStop) == 2);
+    assert(errlog.testCount(ErrType.TX_STOPPED_ON_DISCONNECT, "TX3") == 0);
+    assert(srv.call(Cmd.STOP, "TX3").status == 0);
+
+    // 待ちの最中に閉じた相手が先に送ってあった命令は，読まずに後始末へ進む．閉じたソケットには書かない
+    connect(0); begin();
+    assert(srv.call(Cmd.RX_SET_ALIGN, "RXC", bytesOf!ulong(16)).status == 0);
+    assert(srv.call(Cmd.RX_REQUEST, "RXC", bytesOf!ulong(1_000_000)).status == 0);
+    srv.send(Cmd.RX_FETCH, "RXC", bytesOf!ulong(1, 1));
+    srv.send(Cmd.START, "TXC", bytesOf!ulong(0, 0));
+    immutable started = atomicLoad(mini.cntStart);
+    Thread.sleep(200.msecs);
+    reconnect();
+    assert(atomicLoad(mini.cntStart) == started);
+    assert(errlog.testCount(ErrType.COMMAND_REJECTED, "@server") == 0);
+
+    // 受信結果の待ちの最中に閉じると待ちが終わり（印が無くても），要求は残る．送信は印があれば止まる
+    foreach(flags; [0UL, SOD]) {
+        connect(flags); begin(); start();
+        assert(srv.call(Cmd.RX_SET_ALIGN, "RXC", bytesOf!ulong(16)).status == 0);
+        assert(srv.call(Cmd.RX_REQUEST, "RXC", bytesOf!ulong(1_000_000)).status == 0);
+        srv.send(Cmd.RX_FETCH, "RXC", bytesOf!ulong(1, 1));
+        Thread.sleep(200.msecs);
+        t0 = MonoTime.currTime;
+        reconnect();
+        assert(MonoTime.currTime - t0 < 900.msecs);
+        assert(errlog.testCount(ErrType.COMMAND_REJECTED, "RXC", "RX_FETCH: the client closed the connection") == 1);
+        assert(stops() == n + flags);
+        stopTx();
+    }
+
+    // 切断の後始末の待ちは，終了の合図で打ち切る
+    connect(SOD);
+    atomicStore(mini.holdStart, true);
+    assert(srv.call(Cmd.START, "TXC", bytesOf!ulong(0, 0), flagNoWait).status == Status.ACCEPTED);
+    srv.client.close();
+    Thread.sleep(100.msecs);
+    t0 = MonoTime.currTime;
+    atomicStore(srv.stop, true);
+    srv.th.join();
+    assert(MonoTime.currTime - t0 < 700.msecs);
+    atomicStore(mini.holdStart, false);
+    srv.stopAndJoin();
+    joined = true;
 }
 
 

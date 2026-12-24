@@ -34,6 +34,9 @@ class MessageDispatcher
     shared(bool)* stop;                     /// 終了の合図．命令の待ちを打ち切る
     Duration commandLimit = 60.seconds;     /// 作業の完了を待つ上限
     const(ubyte)[] describeBody;            /// DESCRIBE の応答の本体（先頭は u64 の長さ）．起動時に一度作る
+    bool stopOnDisconnect;                  /// 今の接続の挨拶の印
+    int peerFd = -1;                        /// 今の接続のソケット
+    bool peerGone;                          /// 出力：命令の待ちで相手の切断に気づいた．何も読まずに後始末へ進む
 
 
     this(LocalRef!(shared(IDevice))[string] devices, IController[string] controllers)
@@ -44,12 +47,35 @@ class MessageDispatcher
     }
 
 
-    /// 接続が閉じたときに呼ぶ．未報告の結果を捨てる（積んだ作業は実行され，記録は記録簿に残る）
+    /// 接続が閉じたときに呼ぶ．未報告の結果を捨てる（積んだ作業は実行され，記録は記録簿に残る）．
+    /// stopOnDisconnect の接続なら，その接続が始めた送信を止める．待ちは全体で commandLimit まで
     void dropPending()
     {
-        // 始め直しの停止の失敗の後始末は，結果を捨てる前に行う
-        this.settlePending(true);
+        immutable deadline = MonoTime.currTime + commandLimit;
+        // 始め直しの停止の失敗の後始末は，切断の停止より先に積み，結果を捨てる前に行う
+        this.settlePending(true, deadline);
+        // 停止は，先に積んだ開始のあとに実行されるので，上の待ちが時間切れでも送信は残らない．
+        // 終了の合図が立っていれば積まない（スレッドの終了の処理が止める）
+        if(stopOnDisconnect && !atomicLoad(*stop)) {
+            foreach(c; ctrls) c.queueStopStartedBy(conn_);
+            // 次の接続の TIME_SYNC・SYNC が，実行されていない停止のせいで断られないように，済むまで待つ
+            while(!atomicLoad(*stop)) {
+                bool waiting;
+                foreach(c; ctrls) waiting |= c.pendingFrom(conn_);
+                if(!waiting) break;
+                if(MonoTime.currTime >= deadline) {
+                    writefln("[EzSDR] the stop on disconnect did not finish within %s", commandLimit);
+                    break;
+                }
+                Thread.sleep(500.usecs);
+            }
+        }
+        foreach(c; ctrls) c.setStopFlag(stop, -1);
         this.releasePending();
+        ++conn_;
+        stopOnDisconnect = false;
+        peerFd = -1;
+        peerGone = false;
     }
 
 
@@ -73,6 +99,7 @@ class MessageDispatcher
 
         immutable uint cmdId = cmd.isNull ? 0 : cmd.get;
         auto mark = newCommandMark(++lastCmdSeq_);
+        mark.conn = conn_;
         auto prevMark = setMark(mark);
         scope(exit) {
             setMark(prevMark);
@@ -129,7 +156,8 @@ class MessageDispatcher
             report(ErrType.COMMAND_REJECTED, source, ex.msg);
         }
 
-        if(!sent) {
+        if(mark.peerGone) peerGone = true;
+        else if(!sent) {
             ulong[1] noBody = 0;
             // START・STOP の本体は，デバイススレッドが欄を埋める（締める段で待ったあとに読む）
             respond(mark.response !is null ? mark.response[0 .. mark.responseLen] : cast(ubyte[]) noBody[]);
@@ -141,6 +169,7 @@ class MessageDispatcher
     LocalRef!(shared(IDevice))[string] devs;
     IController[string] ctrls;
     ulong lastCmdSeq_;      // 接続をまたいで増える
+    ulong conn_ = 1;        // 接続の番号．閉じるたびに増える
     bool abandoned_;        // 今の命令（SYNC）の作業に，終わったスレッドのものがある
 
     // 未報告の NOWAIT の命令（受け付けた順）．SYNC・TIME_SYNC は，nPending_ != 0 なら断る
@@ -182,7 +211,7 @@ class MessageDispatcher
             enforce(cmd <= 0xFF, "Unknown command");
             enforce(!c.anyDeviceThreadFinished, "A device thread of this controller has finished");
             ctrl = *c;
-            c.setStopFlag(stop);
+            c.setStopFlag(stop, peerFd);
             // 次の二つの待ちは，合わせて一つの上限
             immutable deadline = MonoTime.currTime + commandLimit;
             this.finishPendingStarts(ctrl, deadline);
@@ -314,9 +343,8 @@ class MessageDispatcher
 
     /// 未報告の命令を一つの期限で締める．済んだものから後始末を積む（止まらないコントローラが，ほかの後始末を遅らせないように）．
     /// startsOnly（切断のとき）は，後始末の残る START だけを，停止を積むまで待つ
-    private void settlePending(bool startsOnly)
+    private void settlePending(bool startsOnly, MonoTime deadline)
     {
-        immutable deadline = MonoTime.currTime + commandLimit;
         while(MonoTime.currTime < deadline && !atomicLoad(*stop)) {
             bool waiting;
             foreach(i, ref p; pending_[0 .. nPending_]) {
@@ -386,7 +414,7 @@ class MessageDispatcher
     private void waitPending(CommandMark* own, ref bool sent, scope void delegate(scope const(ubyte)[]) writer)
     {
         immutable count = nPending_;
-        this.settlePending(false);
+        this.settlePending(false, MonoTime.currTime + commandLimit);
 
         // 作業が済んでいない命令の欄は読まない（本体は空）
         bool[maxPending] done;

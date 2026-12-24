@@ -14,6 +14,7 @@ import std.format;
 import std.json;
 
 import controller;
+import stopflag : peerClosed;
 import errlog : currentMark, reportsFailure;
 import device;
 import multithread;
@@ -1507,6 +1508,7 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
         _idleSeen[] = ulong.max;
         _idleReady[] = 0;
         immutable began = MonoTime.currTime;
+        MonoTime peerChecked = began;
         while(1) {
             numResult = countReady();
 
@@ -1519,6 +1521,16 @@ class CyclicRXController(C) : ControllerImpl!(CyclicRXControllerThread!C), IRxDr
                 shuttingDown = true;
                 numResult = countReady();
                 break;
+            }
+
+            // 相手が接続を閉じたら，待つのをやめる．何も消費しない（要求も結果も次の接続に残る）
+            if(_peerFd >= 0 && MonoTime.currTime - peerChecked >= 10.msecs) {
+                peerChecked = MonoTime.currTime;
+                if(peerClosed(_peerFd)) {
+                    report(ErrType.COMMAND_REJECTED, name, "RX_FETCH: the client closed the connection while waiting; no result consumed");
+                    if(auto m = currentMark()) m.peerGone = true;      // 閉じたソケットには何も書かない
+                    return;
+                }
             }
 
             // 終わったデバイススレッドがあれば，結果は揃わない

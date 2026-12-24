@@ -28,6 +28,7 @@ enum ErrType : uint32_t {
     RX_ERROR           = 10,
     CAPTURE_FAILED     = 11,
     DEVICE_ERROR       = 12,
+    TX_STOPPED_ON_DISCONNECT = 13,
 };
 
 // 送信の通知を読む間は，命令の印を外す（通知の記録は，命令の応答に載せない）

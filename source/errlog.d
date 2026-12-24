@@ -23,6 +23,7 @@ enum ErrType : uint
     RX_ERROR          = 10,
     CAPTURE_FAILED    = 11,
     DEVICE_ERROR      = 12,
+    TX_STOPPED_ON_DISCONNECT = 13,
 }
 
 enum size_t ringSize = 256;     /// number of records kept; the oldest is overwritten
@@ -59,10 +60,12 @@ struct ErrRecord
 struct CommandMark
 {
     ulong cmdSeq;
+    ulong conn;                 /// 命令を受けた接続の番号（stopOnDisconnect の持ち主）
     shared uint refs = 1;       /// 持ち主の数（1 より大きい間は，作業が済んでいない）
     shared uint reported;       /// この命令の印が付いた記録の数（まとめた分も数える）
     shared uint created;        /// 記録簿に新しく作った件数（消えていないかの判定）
     shared bool timedOut;       /// 待ちを打ち切った
+    bool peerGone;              /// 相手が閉じたので応答を書かない（TCP スレッドだけが触る）
     uint pushed;                /// デバイススレッドに積んだ作業の数（TCP スレッドだけが触る）
     ubyte* response;            /// 応答の本体（先頭は u64 の長さ）．デバイススレッドが欄を埋める．無ければ null
     size_t responseLen;
@@ -121,7 +124,8 @@ bool reportsFailure(scope void delegate() @nogc fn) @nogc
 bool isAsyncType(uint type) @nogc nothrow pure
 {
     switch(type) {
-        case ErrType.TX_UNDERFLOW, ErrType.TX_SEQ_ERROR, ErrType.TX_TIME_ERROR, ErrType.RX_OVERFLOW, ErrType.RX_LATE_COMMAND:
+        case ErrType.TX_UNDERFLOW, ErrType.TX_SEQ_ERROR, ErrType.TX_TIME_ERROR, ErrType.RX_OVERFLOW, ErrType.RX_LATE_COMMAND,
+             ErrType.TX_STOPPED_ON_DISCONNECT:
             return true;
         default:
             return false;

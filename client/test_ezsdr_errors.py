@@ -107,6 +107,11 @@ assert srv.hello == MAGIC + struct.pack("<IIQ", 1, 0, 0)
 assert srv.requests == [(0x21, 0, "TX0", b""), (0x02, 0, "", struct.pack("<Q", 4))]
 assert records[0] == ezsdr.ErrorRecord(5, "COMMAND_REJECTED", 2, 7, 10, 20, None, None, "TX0", "断りました")
 assert records[1].type == 99 and records[1].devFirstNs == 123
+srv = FakeServer(hello(0, "v"))
+with ezsdr.EzSDRClient("127.0.0.1", srv.port, stopOnDisconnect=True):
+    pass
+srv.join(5)
+assert srv.hello == MAGIC + struct.pack("<IIQ", 1, 0, 1)
 
 # batch：NOWAIT の ACCEPTED と，WAIT の Entry の読み取り
 def entry(cmdSeq, cmd, status, flags, target, body=b""):

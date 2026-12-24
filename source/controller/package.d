@@ -71,8 +71,14 @@ interface IController
     /// 全デバイススレッドが起動の処理（onInit・onStart）を終えたか
     bool threadsReady();
 
-    /// processMessage の中で待つ処理が打ち切りに使う終了の合図
-    void setStopFlag(shared(bool)* stop);
+    /// processMessage の中で待つ処理が打ち切りに使う終了の合図と，相手のソケット（無ければ -1）
+    void setStopFlag(shared(bool)* stop, int peerFd = -1);
+
+    /// stopOnDisconnect の切断：接続 conn が始めた送信のうち，止まっていないものの停止を積む（完了は待たない）
+    void queueStopStartedBy(ulong conn);
+
+    /// 接続 conn が作業を積んだスレッドに，実行し終えていない作業があるか
+    bool pendingFrom(ulong conn);
 
     /// コントローラ宛ての命令（0x20 以上）の「積む」段．作業はデバイススレッドに積み，完了は待たない．
     /// 応答の本体があれば，先頭に本体の長さ（u64）を付けて responseWriter に書く．呼び出し側は最初の書き込みの前に完了を待つ．
@@ -390,6 +396,9 @@ interface IControllerThread
     /// invoke で積めたタスクの数と，実行し終えたタスクの数（syncDeviceThreads が比べる）
     ulong tasksPushed() shared @nogc;
     ulong tasksDone() shared @nogc;
+
+    /// 最後に命令の作業を積んだ接続の番号（0 は無し）．接続は一つずつなので，今の接続が積んだかが分かる
+    ulong pushedBy() shared @nogc;
 }
 
 
@@ -560,6 +569,7 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
 
     ulong tasksPushed() shared @nogc { return atomicLoad(_tasksPushed); }
     ulong tasksDone() shared @nogc { return atomicLoad(_tasksDone); }
+    ulong pushedBy() shared @nogc { return atomicLoad(_pushedBy); }
 
 
     bool hasRoomForCommand() shared @nogc { return _taskList.capacity - _taskList.length > cleanupSlots; }
@@ -589,7 +599,7 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
         immutable pushed = _taskList.push(&impl, move(fn), cast(T) this, cast(shared) mark, forward!args);
         if(pushed) {
             atomicOp!"+="(_tasksPushed, 1);
-            if(mark !is null) ++mark.pushed;
+            if(mark !is null) { ++mark.pushed; atomicStore(_pushedBy, mark.conn); }
         }
         else release(mark);
         return pushed;
@@ -606,6 +616,7 @@ class ControllerThreadImpl(StreamerType_ : IStreamer) : IControllerThread
     shared bool _ready;
     shared ulong _tasksPushed;
     shared ulong _tasksDone;
+    shared ulong _pushedBy;
 }
 
 
@@ -656,6 +667,7 @@ shared(IDevice)[] shutdownControllers(IController[] ctrls, Duration limit)
 class ControllerImpl(CtrlThread : IControllerThread) : IController
 {
     protected shared(bool)* _stopFlag = &stop_signal_called;
+    protected int _peerFd = -1;
 
     import std.experimental.allocator.mallocator;
     import std.experimental.allocator;
@@ -738,7 +750,16 @@ class ControllerImpl(CtrlThread : IControllerThread) : IController
     }
 
 
-    void setStopFlag(shared(bool)* stop) { _stopFlag = stop; }
+    void setStopFlag(shared(bool)* stop, int peerFd = -1) { _stopFlag = stop; _peerFd = peerFd; }
+    void queueStopStartedBy(ulong conn) {}
+
+
+    bool pendingFrom(ulong conn)
+    {
+        foreach(t; _threads)
+            if(t.pushedBy == conn && !t.finished && t.tasksDone != t.tasksPushed) return true;
+        return false;
+    }
 
 
     void abortStart() {}

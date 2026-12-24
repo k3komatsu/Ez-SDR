@@ -43,6 +43,7 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
         immutable n = this.streamers.length;
         _state = alloc.makeArray!RunState(n);
         _hasSignal = alloc.makeArray!bool(n);
+        _startedBy = alloc.makeArray!ulong(n);
     }
 
 
@@ -73,6 +74,8 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
         _state = null;
         alloc.dispose(_hasSignal);
         _hasSignal = null;
+        alloc.dispose(_startedBy);
+        _startedBy = null;
     }
 
 
@@ -104,10 +107,17 @@ class CyclicTXControllerThread(C) : ControllerThreadImpl!(ILoopTransmitter!C)
   private:
     RunState[] _state;          // ストリーマごと
     bool[] _hasSignal;          // ストリーマごと：最後の信号の設定が成功した
+    ulong[] _startedBy;         // ストリーマごと：最後に装置の開始を試みた接続の番号（0 は無し）
 
     // TCP スレッド（SYNC・TIME_SYNC）も読む．onInit の前は止まっていて信号なし
     public RunState runState(size_t i) shared @nogc { return i < _state.length ? atomicLoad(_state[i]) : RunState.stopped; }
     public bool signalReady(size_t i) shared @nogc { return i < _hasSignal.length && atomicLoad(_hasSignal[i]); }
+    // 装置の開始を呼ぶ所で呼ぶ（何もしない開始と，始め直しの停止の失敗では呼ばれないので，持ち主は変わらない）
+    void noteStarter(size_t i) @nogc
+    {
+        if(auto m = currentMark()) _startedBy[i] = m.conn;
+    }
+
     size_t _firstSlot;          // このスレッドの最初のストリーマの，コントローラの中の番号（START・STOP の応答の欄の位置）
     UniqueArray!(ubyte) _addinfoOnNextResume;
     UniqueArray!(ubyte) _addinfoOnNextPause;
@@ -273,7 +283,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                     immutable timed = query.array.length != 0;
                     foreach(size_t i, thread.StreamerType e; thread.streamers) {
                         auto r = startStreamer(thread._state[i], timed, timed ? timeUseOf(e, atNs) : 0, thread._hasSignal[i], thread.sourceName,
-                            { e.startLoopTransmit(query.array); }, { e.stopLoopTransmit(null); });
+                            { thread.noteStarter(i); e.startLoopTransmit(query.array); }, { e.stopLoopTransmit(null); });
                         if(entries !is null) (cast(StartEntry*) entries)[thread._firstSlot + i] = r;
                     }
                 }, query.dup, atNs, cast(shared(StartEntry)*) entries.ptr)) this.reportQueueFull();
@@ -329,7 +339,7 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                     immutable s = starts.array[i];
                     auto query = startQuery(s);
                     startStreamer(thread._state[i], s.timed, s.timed ? timeUseOf(e, s.atNs) : 0, thread._hasSignal[i], thread.sourceName,
-                        { e.startLoopTransmit(query.get); }, { e.stopLoopTransmit(null); });
+                        { thread.noteStarter(i); e.startLoopTransmit(query.get); }, { e.stopLoopTransmit(null); });
                 }
             }, move(mine))) this.reportQueueFull();
         }
@@ -348,6 +358,27 @@ class CyclicTXController(C) : ControllerImpl!(CyclicTXControllerThread!C)
                         with((cast(StartEntry*) (m.response + 2 * ulong.sizeof))[thread._firstSlot + i]) { action = 3; timeUse = 0; }
                 }
             })) this.reportQueueFull();
+    }
+
+
+    override
+    void queueStopStartedBy(ulong conn)
+    {
+        foreach(ThreadType t; this.threadList) {
+            // この接続が何も積んでいないスレッドに始めた送信は無い．終わったスレッドは実行しない
+            if(t.pushedBy != conn || t.finished) continue;
+            if(!t.invoke(function(CyclicTXControllerThread!C thread, ulong conn){
+                import core.stdc.stdio : printf, fflush, cstdout = stdout;
+                foreach(size_t i, thread.StreamerType e; thread.streamers) {
+                    if(thread._startedBy[i] != conn) continue;
+                    immutable r = stopStreamer(thread._state[i], { e.stopLoopTransmit(null); });
+                    if(r.wasRunning == RunState.stopped || r.state != RunState.stopped) continue;
+                    report(ErrType.TX_STOPPED_ON_DISCONNECT, thread.sourceName, "stopped the transmission because the connection that started it closed");
+                    printf("[EzSDR] %.*s: stopped the transmission on disconnect\n", cast(int) thread.sourceName.length, thread.sourceName.ptr);
+                    fflush(cstdout);
+                }
+            }, conn)) this.reportQueueFull();
+        }
     }
 
 
