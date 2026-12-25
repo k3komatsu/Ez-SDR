@@ -1,18 +1,24 @@
 """
-v3.1 の S1〜S3 を実機で確かめる台本（手順と合否の基準は README.md）．ezsdr.py の低い層（call，parseWait，parseLog）だけを使う．
+v3.1 の S1〜S6 を実機で確かめる台本（手順と合否の基準は README.md）．ezsdr.py の低い層（call，parseWait，parseLog）だけを使う．
 
   python3 v31_bench.py selftest                                        # 装置もサーバも使わない
   python3 v31_bench.py [--host H] [--port P] [--rate R] [--timebase local|pps] notx    # 送信しない
   python3 v31_bench.py [--host H] [--port P] [--n N] nowait            # 送信しない（送信信号の書き込みだけ）
   python3 v31_bench.py [--host H] [--port P] [--yes] --config CFG [--fresh] tx    # **送信する**．CFG はサーバに渡した設定
+  python3 v31_bench.py [--host H] [--port P] sync                      # 送信しない（S4・S5：TIME_SYNC，SYNC，firstTick，抜け，遅刻）
+  python3 v31_bench.py [--host H] [--port P] [--yes] --config CFG synctx        # **送信する**（S4：送受信の SYNC）
+  python3 v31_bench.py [--host H] [--port P] [--yes] --config CFG disconnect    # **送信する**（S6：stopOnDisconnect と kill）
   python3 v31_bench.py [--host H] [--port P] stop                      # 送信を全部止める
 """
 import argparse
 import builtins
+import contextlib
 import json
 import os
+import select
 import signal
 import struct
+import subprocess
 import sys
 import time
 
@@ -22,7 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import ezsdr  # noqa: E402
 
 # 命令の番号（source/controller/package.d:219-235）
-LOG_READ, TIME_SYNC, WAIT, DESCRIBE, DEV_TIME_GET = 0x02, 0x03, 0x05, 0x01, 0x10
+LOG_READ, TIME_SYNC, SYNC, WAIT, DESCRIBE, DEV_TIME_GET = 0x02, 0x03, 0x04, 0x05, 0x01, 0x10
 START, STOP, SET_PARAM, GET_PARAM, TX_SET_SIGNAL, RX_REQUEST, RX_FETCH, RX_SET_ALIGN = \
     0x20, 0x21, 0x22, 0x23, 0x30, 0x40, 0x41, 0x42
 
@@ -31,6 +37,16 @@ DTYPES = {"ComplexFloat32": np.complex64, "ComplexFloat64": np.complex128,
 USRP = ("MultiUSRP", "UHD_RFNoC", "USRP_TX_LoopDRAM")
 D_SEC = 2e-3    # 受信の開始から送信の開始までの差
 ONSET_TOL = 500     # 立ち上がりの位置の許容（サンプル）
+HAS_TIME, LATE_START = 1, 2     # Part の flags（source/controller/cyclicrx.d:42）
+ZERO_RUN = 64       # これより長い「ちょうど 0」の並びは，抜けの一覧に無ければ FAIL
+REPEAT = 10
+NREQ = 1 << 16
+MARGIN_NS = 500_000_000     # SYNC の marginNs
+BURST_N, BURST_AT, BURST_LEN = 16384, 4096, 4096    # 送信の周期，バーストの開始と長さ
+WAITING_N = 20_000_000      # 取得の待ちの最中に kill するための要求（10 MS/s で 2 秒）
+TX_CMDS = ("tx", "synctx", "disconnect")
+CHILD = None        # S6 の子プロセス
+AMP_OFF = None      # 送信していないときの受信の振幅（チャネルごと）
 
 failures = 0
 TX_NAMES = []       # 後始末で止める送信コントローラ（Bench が DESCRIBE から入れる）
@@ -213,10 +229,140 @@ def onset(x, d):
     return i
 
 
+def parse_sync(body):
+    """SYNC の本体（source/sync.d の runSync）：(failedStage, [(装置, timeBase, result)], {コントローラ: [(running, timeUse, startAtNs)]})"""
+    if not body:
+        return None
+    pos = 0
+
+    def get(fmt):
+        nonlocal pos
+        v = struct.unpack_from("<" + fmt, body, pos)
+        pos += struct.calcsize("<" + fmt)
+        return v
+
+    def name():
+        nonlocal pos
+        (n,) = get("Q")
+        pos += n
+        return body[pos - n:pos].decode()
+
+    failed = get("IIq")[0]
+    devs = [(name(), *get("II")) for _ in range(get("Q")[0])]
+    ctrls = {}
+    for _ in range(get("Q")[0]):
+        x = name()
+        ctrls[x] = [get("IIq") for _ in range(get("Q")[0])]
+    assert pos == len(body), f"{len(body) - pos} trailing bytes"
+    return failed, devs, ctrls
+
+
+def zero_runs(x):
+    """x がちょうど 0 の区間 [(開始, 長さ)]"""
+    z = np.concatenate(([False], x == 0, [False]))
+    e = np.flatnonzero(z[1:] != z[:-1])
+    return [(int(a), int(b - a)) for a, b in zip(e[::2], e[1::2])]
+
+
+def check_gaps(p):
+    """抜けの一覧と，データの 0 が合わなければ理由の一覧"""
+    bad = []
+    end = 0
+    size = min((len(x) for x in p["channels"]), default=0)
+    for off, n, _ in p["gaps"]:
+        if n <= 0 or off < end or off + n > size:
+            bad.append(f"gap (offset {off}, count {n}) is empty, overlapping, unordered or outside {size} samples")
+        end = off + n
+    if p["dropped"] != sum(n for _, n, _ in p["gaps"]):
+        bad.append(f"dropped {p['dropped']} != sum of gaps {p['gaps']}")
+    for i, x in enumerate(p["channels"]):
+        listed = np.zeros(len(x), bool)
+        for off, n, _ in p["gaps"]:
+            listed[off:off + n] = True
+        if np.any(x[listed] != 0):
+            bad.append(f"ch{i}: non-zero samples inside a listed gap")
+        long = [(a, n) for a, n in zero_runs(np.where(listed, 1, x)) if n > ZERO_RUN]
+        if long:
+            bad.append(f"ch{i}: unlisted zero runs (offset, length) {long[:4]}")
+    return bad
+
+
+def check_part(p, at_ns, align, nch, n, rate, seq, late=False):
+    """受信要求を開始より前に出した結果の Part を確かめ，理由の一覧を返す．at_ns は頼んだ（SYNC は応答の）開始時刻，
+    nch・n・rate はチャネル数・サンプル数・レート，seq は開始した命令の cmdSeq"""
+    bad = check_gaps(p)
+    if [len(x) for x in p["channels"]] != [n] * nch:
+        bad.append(f"sample counts {[len(x) for x in p['channels']]} (expected {nch} x {n})")
+    if p["startSeq"] != seq:
+        bad.append(f"startSeq {p['startSeq']} != {seq}")
+    if not p["tickRate"] or not p["ticksPerSample"]:
+        return bad + [f"no time (flags {p['flags']})"]
+    if abs(p["tickRate"] / p["ticksPerSample"] - rate) > 1:
+        bad.append(f"tickRate / ticksPerSample {p['tickRate']:g} / {p['ticksPerSample']} != rate {rate:g}")
+    want = round(at_ns * p["tickRate"] / 1e9)
+    if p["flags"] != (HAS_TIME | (LATE_START if late else 0)):
+        bad.append(f"flags {p['flags']}")
+    if p["originTick"] != want:
+        bad.append(f"originTick {p['originTick']} != requested {want}")
+    if p["firstTick"] != p["startTick"]:
+        bad.append(f"firstTick {p['firstTick']} != startTick {p['startTick']}")
+    if late:
+        step = align * p["ticksPerSample"]
+        if not (p["startTick"] > want and (p["firstTick"] - want) % step == 0):
+            bad.append(f"firstTick {p['firstTick']} is not on the grid {want} + k * {step} (k > 0)")
+    else:
+        if p["startTick"] != want:
+            bad.append(f"startTick {p['startTick']} != requested {want} ({(p['startTick'] - want) / p['ticksPerSample']:+g} samples)")
+        if p["gaps"]:
+            bad.append(f"gaps (offset, count, resumeTick) {p['gaps'][:4]}")
+    return bad
+
+
+def amplitude(x):
+    """DC を除いた振幅の 99 パーセンタイル（バーストの比は 25 % なので，信号があればバーストの振幅）"""
+    return float(np.percentile(np.abs(x - x.mean()), 99))
+
+
+def present(amps, off):
+    """全チャネルに信号がある．ほかのチャネルからの回り込みを通さないように，絶対値も最大のチャネルの 1/10 より大きいことを見る"""
+    return len(amps) == len(off) > 0 and all(a > 5 * o and a > 0.1 * max(amps) for a, o in zip(amps, off))
+
+
+def gone(amps, off):
+    return len(amps) == len(off) > 0 and all(a < 2 * o for a, o in zip(amps, off))
+
+
+def burst():
+    x = np.zeros(BURST_N, np.complex64)
+    x[BURST_AT:BURST_AT + BURST_LEN] = tone(1e6, BURST_LEN, 10e6)
+    return x
+
+
+def burst_onset(x):
+    """最初のバーストの立ち上がり（振幅の半分を超える最初のサンプル）．読めなければ None"""
+    y = np.abs(x - x[:BURST_AT // 2].mean())
+    level, noise = np.percentile(y, 99), np.median(y[:BURST_AT // 2])
+    return int(np.argmax(y > level / 2)) if level > 5 * noise else None
+
+
 # ---- サーバ ----
 
+def brief(recs):
+    return [(x.type, x.source, x.message) for x in recs]
+
+
+def expect_records(what, recs, allowed=lambda x: False):
+    bad = brief(x for x in recs if not allowed(x))
+    verdict(not bad, f"{what}: unexpected records {bad}" if bad else f"{what}: no unexpected record")
+
+
+def devices_ok(b, results):
+    """TIME_SYNC・SYNC の [(装置, timeBase, result)]：全装置があり，時刻のある装置は合わせた（0），無い装置は飛ばした（1）"""
+    return results == [(d["name"], d["timeBase"], int(d["timeBase"] == 0)) for d in b.devices]
+
+
 class Bench:
-    def __init__(self, c, a):
+    def __init__(self, c, a, quiet=False):
         self.c, self.a, self.since = c, a, 0
         d = json.loads(self.call(DESCRIBE).body)
         self.devices = d["devices"]
@@ -225,15 +371,16 @@ class Bench:
         TX_NAMES[:] = [x["name"] for x in self.tx]
         self.types = {x["type"] for x in self.devices}
         self.base = max(x["timeBase"] for x in self.devices)
-        print("server:", c.serverVersion)
-        print("DESCRIBE:", json.dumps(d))
-        self.records()      # これより前の記録は見ない
+        if not quiet:
+            print("server:", c.serverVersion)
+            print("DESCRIBE:", json.dumps(d))
+        self.records(show=not quiet)      # これより前の記録は見ない
 
     def call(self, cmd, target="", payload=b"", flags=0, want=ezsdr.OK):
         try:
             r = self.c.call(cmd, target, payload, flags)
         except KeyboardInterrupt:
-            if self.a.cmd == "tx":      # このあとの後始末は，サーバが前の命令を終える（最大 60 秒）まで返らないことがある
+            if self.a.cmd in TX_CMDS:      # このあとの後始末は，サーバが前の命令を終える（最大 60 秒）まで返らないことがある
                 print("\nWARNING: 送信が続いているかもしれません．すぐ止めるには，サーバを止めてください（docker stop ezsdr-v31）", flush=True)
             raise
         if want is not None and r.status != want:
@@ -303,7 +450,10 @@ class Bench:
 
     def parts(self, res):
         if not res or res[0]["status"]:
-            raise RuntimeError("RX_FETCH returned no usable result")
+            msg = (f"RX_FETCH returned no usable result: {[(r['status'], r['req']) for r in res]}, "
+                   f"records {brief(self.records())}")
+            verdict(False, msg)
+            raise RuntimeError(msg)
         return res[0]["parts"]
 
     def fetch_for(self, ctrl, req):
@@ -339,11 +489,11 @@ class Bench:
 
     def sync_time(self):
         """全装置の時刻合わせ（TIME_SYNC）．動いているコントローラがあると断られるので，先に送信を止める（受信は呼び出し側が止める）"""
-        self.stop_all(self.tx)
+        self.stop_or_abort(self.tx)
         names = [d["name"] for d in self.devices]
         r = self.call(TIME_SYNC, payload=struct.pack("<Q", len(names)) + b"".join(s(x) for x in names))
         results = parse_time_sync(r.body)
-        return verdict(r.status == ezsdr.OK and [x[0] for x in results] == names and all(x[2] in (0, 1) for x in results),
+        return verdict(r.status == ezsdr.OK and devices_ok(self, results),
                        f"TIME_SYNC: (name, timeBase, result) {results}")
 
 
@@ -430,8 +580,6 @@ def cmd_notx(a, b):
         req = b.request(x, 8192)
         r, res = b.fetch(x, want=ezsdr.ERROR)
         verdict(res == [] and [y.type for y in r.records] == ["COMMAND_REJECTED"], f"RX_FETCH while stopped on {name}: ERROR, no result")
-        if multi:
-            check_start(b, x, None, 3, "untimed START of a multi-channel streamer")
         seq = check_start(b, x, b.now() + 1.0 if multi else None, 1, "START stopped")
         res = b.fetch_for(x, req)
         verdict(bool(res) and res[0]["status"] == 0 and res[0]["req"] == req and all(p["startSeq"] == seq for p in res[0]["parts"]),
@@ -526,9 +674,10 @@ def restore(b, name, ch, values):
         sys.exit(f"{name} ch{ch} の {', '.join(bad)} を戻せないので中止します．次に送信する前にサーバを起動し直してください")
 
 
-def cmd_tx(a, b):
+def tx_setup(a, b, what):
+    """--config を確かめ，周波数と利得を設定の値にして，確認を取る"""
     if not a.config:
-        sys.exit("tx には --config（サーバに渡した設定）が要ります")
+        sys.exit(f"{a.cmd} には --config（サーバに渡した設定）が要ります")
     with open(a.config) as f:
         raw = json.load(f)
     cfg = config_values(raw)
@@ -538,14 +687,25 @@ def cmd_tx(a, b):
     why = check_config(raw["devices"], cfg, b.devices, txch, b.get)
     if why:
         sys.exit(why)
+    # 断るものは，何も書き換える前に断る
+    if a.cmd != "tx" and not (cfg[True, "gain"] == 0 and cfg[True, "freq"] == cfg[False, "freq"] == 2.4e9
+                              and all(r is not None and abs(r - 10e6) < 1 for _, _, r, _ in txch + rxch)):
+        sys.exit(f"{a.cmd} は 2.4 GHz，10 MS/s，送信の利得 0 の設定だけで実行します")
     # 前の実行で上げた利得や周波数が残っていても，設定の値から始める
+    tol = {"freq": 1e3, "gain": 1.5 if a.cmd == "tx" else 0.01}
     for is_tx, chs in ((True, txch), (False, rxch)):
         for name, ch, _, keys in chs:
             for key in keys:
-                if b.set(name, ch, key, cfg[is_tx, key])[0].status != ezsdr.OK:
-                    sys.exit(f"{name} ch{ch} {key} を設定の値にできないので，中止します")
-    confirm(a, "次の設定で送信します（この手順の中の開始の繰り返しも含む）\n" + describe_tx(b))
+                r, actual = b.set(name, ch, key, cfg[is_tx, key])
+                if r.status != ezsdr.OK or abs(actual - cfg[is_tx, key]) > tol[key]:
+                    sys.exit(f"{name} ch{ch} {key} を設定の値 {cfg[is_tx, key]:g} にできない（読み返し {actual}）ので，中止します")
+    confirm(a, what + "\n" + describe_tx(b))
     b.records()
+    return cfg, txch, rxch, rate
+
+
+def cmd_tx(a, b):
+    cfg, txch, rxch, rate = tx_setup(a, b, "次の設定で送信します（この手順の中の開始の繰り返しも含む）")
     n = 4096
     k = 0
     for t in b.tx:
@@ -597,7 +757,7 @@ def cmd_tx(a, b):
 
     if b.base:  # 時刻のある装置：受信の d サンプル後に送信が始まる
         b.drain(rx)     # 残った要求があると，立ち上がりの位置がずれる
-        b.stop_all(b.rx)
+        b.stop_or_abort(b.rx)
         b.sync_time()
         print("-- stopped -> RX_REQUEST -> timed START (RX at T, TX at T + 2 ms)")
         req = b.request(rx, 2 * d)
@@ -676,6 +836,307 @@ def cmd_tx(a, b):
     verdict(not b.records(), "no record left in the ledger")
 
 
+# ---- S4・S5（送信しない） ----
+
+def names_payload(*lists):
+    return b"".join(struct.pack("<Q", len(x)) + b"".join(s(n) for n in x) for x in lists)
+
+
+def do_sync(b, tx, rx):
+    """SYNC を実行して判定する．成功なら ({コントローラ: ストリーマごとの startAtNs}, cmdSeq)，失敗なら None"""
+    ctrls = tx + rx
+    r = b.call(SYNC, payload=names_payload([d["name"] for d in b.devices], [x["name"] for x in tx], [x["name"] for x in rx])
+               + struct.pack("<Q", MARGIN_NS))
+    res = parse_sync(r.body)
+    bases = {d["timeBase"] for d in b.devices} - {0}
+    ok = (r.status == ezsdr.OK and res is not None and res[0] == 0 and devices_ok(b, res[1])
+          and list(res[2]) == [x["name"] for x in ctrls]
+          and all(len(res[2][x["name"]]) == len(x["streamers"]) > 0 for x in ctrls)
+          and all(running == 1 and use in bases for v in res[2].values() for running, use, _ in v)
+          # 装置が 1 台なら，送受信の全ストリーマが同じ開始時刻
+          and (len(b.devices) > 1 or len({at for v in res[2].values() for _, _, at in v}) == 1))
+    verdict(ok, f"SYNC: status {r.status}, failedStage {res and res[0]}, devices {res and res[1]}, "
+                f"controllers (running, timeUse, startAtNs) {res and res[2]}, records {brief(r.records)}")
+    return ({k: [e[2] for e in v] for k, v in res[2].items()}, r.cmdSeq) if ok else None
+
+
+def judge_parts(b, parts, ats, rx, n, seq, what, late=False):
+    nch = [len(x["channels"]) for x in rx["streamers"]]
+    rate = [x["channels"][0]["rate"] for x in rx["streamers"]]
+    if not len(parts) == len(ats) == len(nch):
+        return verdict(False, f"{what}: {len(parts)} parts, {len(ats)} start times, {len(nch)} streamers")
+    bad = [f"streamer {i}: {x}" for i, p in enumerate(parts)
+           for x in check_part(p, ats[i], rx["alignSize"], nch[i], n, rate[i], seq, late)]
+    info = [(p["flags"], p["startTick"], p["firstTick"], p["originTick"], p["gaps"][:4]) for p in parts]
+    return verdict(not bad, f"{what}: (flags, startTick, firstTick, originTick, gaps) {info} {'; '.join(bad)}")
+
+
+def timed_start(b, rx, at_ns):
+    seq, e = b.start(rx["name"], at_ns / 1e9)
+    verdict(all(x[1] == 1 and x[2] == (b.base or 3) for x in e) and len(e) == len(rx["streamers"]), f"timed START: entries {e}")
+    return seq
+
+
+def cmd_sync(a, b):
+    if not b.rx or not b.base:
+        sys.exit("受信コントローラと，時刻のある装置が要ります（cfg_x310_replay.json，cfg_x310_multi.json）")
+    rx = b.rx[0]
+    ns = len(rx["streamers"])
+    b.stop_or_abort(b.tx)
+    b.drain(rx)     # 受信を一度動かしておく（#46 の条件）
+    b.records()
+
+    for i in range(REPEAT):
+        b.stop_or_abort(b.rx)
+        print(f"-- TIME_SYNC + timed START {i + 1}/{REPEAT}")
+        if not b.sync_time():
+            continue
+        req = b.request(rx, NREQ)
+        at = int(np.ceil((b.now() + 1.0) * 1e3)) * 1_000_000
+        seq = timed_start(b, rx, at)
+        judge_parts(b, b.parts(b.fetch_for(rx, req)), [at] * ns, rx, NREQ, seq, f"timed START {i + 1}")
+        expect_records(f"timed START {i + 1}", b.records())
+
+    for i in range(REPEAT):
+        b.stop_or_abort(b.rx)
+        print(f"-- SYNC (rx only) {i + 1}/{REPEAT}")
+        req = b.request(rx, NREQ)
+        done = do_sync(b, [], [rx])
+        if done is None:
+            b.drain(rx)
+            continue
+        ats, seq = done
+        judge_parts(b, b.parts(b.fetch_for(rx, req)), ats[rx["name"]], rx, NREQ, seq, f"SYNC {i + 1}")
+        expect_records(f"SYNC {i + 1}", b.records())
+
+    for i in range(REPEAT):
+        b.stop_or_abort(b.rx)
+        print(f"-- late timed START {i + 1}/{REPEAT}")
+        time.sleep(max(0.0, 1.0 - b.now()))
+        req = b.request(rx, NREQ)
+        at = int((b.now() - 0.5) * 1e3) * 1_000_000
+        seq = timed_start(b, rx, at)
+        judge_parts(b, b.parts(b.fetch_for(rx, req)), [at] * ns, rx, NREQ, seq, f"late START {i + 1}", late=True)
+        time.sleep(0.2)
+        recs = b.records()
+        verdict([x.type for x in recs] == ["RX_LATE_COMMAND"] and "could not start" in recs[0].message,
+                f"one RX_LATE_COMMAND record: {brief(recs)}")
+
+
+# ---- S4（送受信） ----
+
+def capture_amps(b):
+    time.sleep(0.5)
+    return [amplitude(x) for x in b.capture(b.rx[0], NREQ)[1]]
+
+
+def fmt(amps):
+    return "[" + ", ".join(f"{x:.2e}" for x in amps) + "]"
+
+
+def verify_silent(b, what):
+    b.stop_or_abort(b.tx)
+    amps = capture_amps(b)
+    verdict(gone(amps, AMP_OFF), f"{what}: transmission stopped, RX amplitude {fmt(amps)} (noise {fmt(AMP_OFF)}, pass if < 2x)")
+
+
+def prepare_burst(a, b, what):
+    """送信の準備をして，送信していないときの振幅を測る"""
+    global AMP_OFF
+    if not b.rx or not b.tx or not b.base:
+        sys.exit("送信と受信のコントローラと，時刻のある装置が要ります（cfg_x310_replay.json，cfg_x310_multi.json）")
+    tx_setup(a, b, what)
+    for t in b.tx:
+        b.set_signal(t, [burst()] * sum(len(x["channels"]) for x in t["streamers"]))
+    b.drain(b.rx[0])
+    AMP_OFF = capture_amps(b)
+    print(f"RX amplitude without transmission: {fmt(AMP_OFF)}")
+
+
+def cmd_synctx(a, b):
+    prepare_burst(a, b, f"SYNC で送受信を {REPEAT} 回始め直して送信します（周期 {BURST_N} サンプルのバースト，振幅 0.3）")
+    rx = b.rx[0]
+    onsets = []
+    for i in range(REPEAT):
+        b.stop_or_abort(b.rx)
+        print(f"-- SYNC (tx + rx) {i + 1}/{REPEAT}")
+        req = b.request(rx, 2 * BURST_N)
+        done = do_sync(b, b.tx, [rx])
+        if done is None:
+            b.stop_or_abort(b.tx)
+            b.drain(rx)
+            continue
+        ats, seq = done
+        parts = b.parts(b.fetch_for(rx, req))
+        judge_parts(b, parts, ats[rx["name"]], rx, 2 * BURST_N, seq, f"SYNC {i + 1}")
+        k = [burst_onset(x) for p in parts for x in p["channels"]]
+        onsets.append(k)
+        amps = [amplitude(x) for p in parts for x in p["channels"]]
+        verdict(present(amps, AMP_OFF), f"SYNC {i + 1}: signal on every channel, RX amplitude {fmt(amps)} (noise {fmt(AMP_OFF)})")
+        verdict(len(k) == len(AMP_OFF) and all(x is not None and abs(x - BURST_AT) <= ONSET_TOL for x in k),
+                f"SYNC {i + 1}: onset per channel {k} (expected {BURST_AT} +- {ONSET_TOL})")
+        time.sleep(0.2)     # 送信の遅れた記録（underflow など）を，この回のうちに拾う
+        expect_records(f"SYNC {i + 1}", b.records())
+    flat = [x for k in onsets for x in k if x is not None]
+    complete = len(onsets) == REPEAT and len(flat) == sum(map(len, onsets)) > 0
+    spread = [max(c) - min(c) for c in zip(*onsets)] if complete else None
+    verdict(complete and max(spread) <= 1, f"onset over {REPEAT} SYNCs: spread per channel {spread} samples (pass if <= 1), values {onsets}")
+    verdict(complete and max(flat) - min(flat) <= 1, f"onset across channels: {sorted(set(flat))} (pass if within 1 sample)")
+    verify_silent(b, "after synctx")
+
+
+# ---- S6 ----
+
+def say(**kw):
+    print("@@" + json.dumps(kw), flush=True)
+
+
+def cmd_child(a):
+    """disconnect の子．送信を始めて接続を持ったまま待つ（親が kill する）"""
+    if a.mode is None or sys.stdin.isatty():
+        sys.exit("child は disconnect が起動するものです")
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+
+    def parent_gone():      # 親は stdin に書かないので，読めるのは EOF だけ
+        return bool(select.select([sys.stdin], [], [], 0)[0])
+    with ezsdr.EzSDRClient(a.host, a.port, stopOnDisconnect=a.flag) as c:
+        b = Bench(c, a, quiet=True)
+        try:
+            if parent_gone():
+                return
+            if a.mode == "sync":
+                if do_sync(b, b.tx, b.rx[:1]) is None:
+                    return
+                say(ready=True)
+            else:
+                for t in b.tx:
+                    if parent_gone():
+                        return
+                    b.start(t["name"])
+                say(ready=True, amps=capture_amps(b))
+                if a.mode == "fetch":
+                    req = b.request(b.rx[0], WAITING_N)
+                    say(fetching=True)
+                    b.fetch_for(b.rx[0], req)
+                    say(fetched=True)
+            select.select([sys.stdin], [], [], 60)     # 親が死ぬ（EOF）か 60 秒で，下で止めて終わる
+        finally:
+            warn_stop(stop_tx(c, TX_NAMES))
+
+
+def kill_child():
+    global CHILD
+    if CHILD is not None:
+        CHILD.kill()        # この子の PID だけ（SIGKILL）
+        CHILD.wait()
+        CHILD = None
+
+
+def child_messages(proc, timeout=60):
+    """子の出力を流しながら，@@ の行を順に返す"""
+    buf, end = b"", time.monotonic() + timeout
+    while True:
+        while b"\n" not in buf:
+            if not select.select([proc.stdout], [], [], max(0.0, end - time.monotonic()))[0]:
+                raise RuntimeError("the child did not answer in time")
+            got = os.read(proc.stdout.fileno(), 65536)
+            if not got:
+                raise RuntimeError("the child exited unexpectedly")
+            buf += got
+        line, buf = buf.split(b"\n", 1)
+        text = line.decode(errors="replace")
+        if text.startswith("@@"):
+            yield json.loads(text[2:])
+        else:
+            global failures
+            failures += text.startswith("FAIL:")
+            print("  child| " + text)
+
+
+def cmd_disconnect(a):
+    global CHILD
+
+    @contextlib.contextmanager
+    def session(since=None):    # サーバは一度に一つの接続しか扱わないので，子が生きている間，親はつながない
+        with ezsdr.EzSDRClient(a.host, a.port) as c:
+            b = Bench(c, a, quiet=True)
+            if since is not None:
+                b.since = since
+            yield b
+
+    with ezsdr.EzSDRClient(a.host, a.port) as c:
+        prepare_burst(a, Bench(c, a), "送信を始めるクライアントを kill する試験です（周期バースト，振幅 0.3．止まらなければ台本が STOP します）")
+
+    for what, flag, mode in (("stopOnDisconnect", True, "start"), ("no flag", False, "start"),
+                             ("kill during a waiting RX_FETCH", True, "fetch"), ("kill right after SYNC", True, "sync")):
+        print(f"-- {what}")
+        with session() as b:
+            b.stop_or_abort(b.tx)
+            b.drain(b.rx[0])
+            b.records()
+            since = b.since
+        cmd = [sys.executable, "-u", os.path.abspath(__file__), "--host", a.host, "--port", str(a.port), "--mode", mode]
+        # 起動して CHILD に入れるまで合図を保留する（kill する相手を失わないように）
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+        try:
+            CHILD = subprocess.Popen(cmd + (["--flag"] if flag else []) + ["child"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)
+        try:
+            messages = child_messages(CHILD)
+            m = next(messages)
+            if mode != "sync":
+                verdict(present(m["amps"], AMP_OFF), f"{what}: signal present before the kill, RX amplitude {fmt(m['amps'])} (pass if > 5x noise)")
+            if mode == "fetch":
+                next(messages)
+                time.sleep(0.5)
+        finally:
+            kill_child()
+        with session(since) as b:
+            time.sleep(0.5)
+            recs = b.records()
+            stopped = sorted({x.source for x in recs if x.type == "TX_STOPPED_ON_DISCONNECT"})
+            want = sorted(t["name"] for t in b.tx) if flag else []
+            verdict(stopped == want, f"{what}: TX_STOPPED_ON_DISCONNECT (type 13) from {stopped} (expected {want})")
+            def closed_fetch(x):
+                return mode == "fetch" and x.type == "COMMAND_REJECTED" and "closed the connection while waiting" in x.message
+
+            if mode == "fetch":
+                verdict(any(map(closed_fetch, recs)), f"{what}: the server was waiting in RX_FETCH when the client died: {brief(recs)}")
+            expect_records(what, recs, lambda x: closed_fetch(x) or (flag and x.type == "TX_STOPPED_ON_DISCONNECT"))
+            b.drain(b.rx[0])
+            amps = capture_amps(b)
+            ok = gone(amps, AMP_OFF) if flag else present(amps, AMP_OFF)
+            verdict(ok, f"{what}: signal {'gone' if flag else 'still present'} after the kill, RX amplitude {fmt(amps)} (noise {fmt(AMP_OFF)})")
+            verify_silent(b, what)
+            expect_records(f"{what} (after the kill)", b.records())
+
+
+def cleanup_tx(a):
+    """送信する手順の後始末．子を kill してから，新しい接続で止める．STOP を送り終えるまで何も出力しない"""
+    global failures
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    kill_child()
+    bad = stop_tx(ezsdr.EzSDRClient(a.host, a.port), TX_NAMES)
+    warn_stop(bad)
+    failures += len(bad)
+    if AMP_OFF is not None and not bad:     # 途中で終わったときも，受信で確かめる
+        try:
+            with ezsdr.EzSDRClient(a.host, a.port) as c:
+                b = Bench(c, a, quiet=True)
+                b.drain(b.rx[0])
+                amps = capture_amps(b)
+            if not verdict(gone(amps, AMP_OFF), f"final check: no signal on RX, amplitude {fmt(amps)} (noise {fmt(AMP_OFF)})"):
+                print("WARNING: STOP was acknowledged but RX still sees a signal; it may still be transmitting. "
+                      "Stop the server (and power-cycle an X310)", flush=True)
+        except BaseException as ex:  # noqa: BLE001
+            verdict(False, f"final check could not receive ({ex!r}); STOP was acknowledged by every TX controller")
+            print("WARNING: could not confirm by receiving that the transmission stopped. "
+                  "If in doubt, stop the server (and power-cycle an X310)", flush=True)
+
+
 # ---- 自己確認 ----
 
 def selftest():
@@ -718,6 +1179,41 @@ def selftest():
     assert onset(y[:20000].repeat(2), 20000) is None
     assert abs(peak(y[20000:], rate)[0] - 1e6) < 1e3
 
+    body = struct.pack("<IIqQ", 0, 0, 5_000_000, 1) + s("A") + struct.pack("<II", 1, 0) + struct.pack("<Q", 1) + s("R") + struct.pack("<QIIq", 1, 1, 1, 7)
+    assert parse_sync(body) == (0, [("A", 1, 0)], {"R": [(1, 1, 7)]}) and parse_sync(b"") is None
+    data = np.ones(1000, np.complex64)
+    good = dict(flags=1, ticksPerSample=20, tickRate=2e8, startSeq=1, startTick=200000, firstTick=200000, originTick=200000,
+                dropped=0, gaps=[], channels=[data, data])
+    def cp(p, at, align, late=False):
+        return check_part(p, at, align, 2, 1000, 1e7, 1, late)
+
+    assert cp(good, 1_000_000, 16) == []
+    assert cp(dict(good, channels=[]), 1_000_000, 16) and cp(dict(good, channels=[data, data[:0]]), 1_000_000, 16)
+    assert cp(dict(good, startSeq=2), 1_000_000, 16) and cp(dict(good, ticksPerSample=40), 1_000_000, 16)
+    for gaps in ([(900, 200, 0)], [(0, 100, 0), (50, 100, 0)], [(0, 0, 0)]):
+        assert check_gaps(dict(good, gaps=gaps, dropped=sum(g[1] for g in gaps)))
+    assert not present([1.0, 0.05], [1e-4, 1e-4]) and present([1.0, 0.5], [1e-4, 1e-4])    # 回り込みだけの ch1
+    b = type("B", (), {"devices": [{"name": "A", "timeBase": 2}]})
+    assert devices_ok(b, [("A", 2, 0)]) and not devices_ok(b, [("A", 2, 1)]) and not devices_ok(b, [])
+    hole = data.copy()
+    hole[:200] = 0
+    listed = [(0, 200, 0)]
+    assert cp(dict(good, channels=[data, hole]), 1_000_000, 16)     # 一覧に無い 0
+    assert cp(dict(good, channels=[hole, hole], gaps=listed, dropped=200), 1_000_000, 16)    # 遅刻していないのに抜け
+    assert check_gaps(dict(good, channels=[hole, hole], gaps=listed, dropped=200)) == []
+    assert check_gaps(dict(good, gaps=listed, dropped=200))      # 一覧の区間が 0 でない
+    assert cp(dict(good, startTick=200000 + 39920, firstTick=200000 + 39920), 1_000_000, 16)
+    late = dict(good, flags=3, startTick=200000 + 320 * 7, firstTick=200000 + 320 * 7)
+    assert cp(late, 1_000_000, 16, late=True) == []
+    assert cp(dict(late, firstTick=late["firstTick"] + 20), 1_000_000, 16, late=True)
+    assert cp(good, 1_000_000, 16, late=True)
+    noise = (np.random.default_rng(2).standard_normal(2 * BURST_N) * 1e-4).astype(np.complex64)
+    sig = noise + np.tile(burst(), 2)
+    assert burst_onset(sig) == BURST_AT and burst_onset(noise) is None
+    off = [amplitude(noise)]
+    assert present([amplitude(sig)], off) and gone([amplitude(noise + 0.1)], off)
+    assert not gone([amplitude(sig)], off) and not present([], []) and not gone([], [])
+
     # 偽のサーバ：挨拶と一つの応答（source/dispatcher.d の writeFrame の形）
     srv = socket.create_server(("127.0.0.1", 0))
 
@@ -750,7 +1246,9 @@ if __name__ == "__main__":
     p.add_argument("--config", help="tx：サーバに渡した設定ファイル")
     p.add_argument("--fresh", action="store_true", help="tx：サーバを起動してから送信を一度も開始していない（HackRF Pro の開始前の周波数変更を確かめる）")
     p.add_argument("--yes", action="store_true", help="送信の前の確認を省く（オーナーに配線とアッテネータを確認したあとだけ）")
-    p.add_argument("cmd", choices=("selftest", "notx", "nowait", "tx", "stop"))
+    p.add_argument("--mode", choices=("start", "fetch", "sync"), help=argparse.SUPPRESS)     # child
+    p.add_argument("--flag", action="store_true", help=argparse.SUPPRESS)                    # child
+    p.add_argument("cmd", choices=("selftest", "notx", "nowait", "tx", "sync", "synctx", "disconnect", "stop", "child"))
     a = p.parse_args()
     if a.cmd == "selftest":
         selftest()
@@ -769,14 +1267,18 @@ if __name__ == "__main__":
         bad = stop_tx(c, [x["name"] for x in json.loads(body)["controllers"] if x["type"].startswith("CyclicTX")])
         warn_stop(bad)
         sys.exit(bool(bad))
+    if a.cmd == "child":
+        cmd_child(a)
+        sys.exit()
     try:
-        with ezsdr.EzSDRClient(a.host, a.port) as c:
-            {"notx": cmd_notx, "nowait": cmd_nowait, "tx": cmd_tx}[a.cmd](a, Bench(c, a))
+        if a.cmd == "disconnect":
+            cmd_disconnect(a)
+        else:
+            with ezsdr.EzSDRClient(a.host, a.port) as c:
+                {"notx": cmd_notx, "nowait": cmd_nowait, "tx": cmd_tx, "sync": cmd_sync, "synctx": cmd_synctx}[a.cmd](a, Bench(c, a))
     finally:
-        # 途中で壊れた接続を引きずらないように，新しい接続で送信を止める．STOP を送り終えるまで何も出力しない
-        if a.cmd == "tx":
-            bad = stop_tx(ezsdr.EzSDRClient(a.host, a.port), TX_NAMES)
-            warn_stop(bad)
-            failures += len(bad)
+        # 途中で壊れた接続を引きずらないように，新しい接続で送信を止める
+        if a.cmd in TX_CMDS:
+            cleanup_tx(a)
     print(f"{failures} FAIL")
     sys.exit(failures != 0)

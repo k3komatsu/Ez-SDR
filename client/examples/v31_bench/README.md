@@ -1,8 +1,8 @@
-# v3.1 の S1〜S3 の実機試験（#45）
+# v3.1 の S1〜S6 の実機試験（#45）
 
-`docs/design/v3.1-phase1.md` の §6 の S1・S1b・S2・S3 を，`call()` を使う台本 `v31_bench.py` で確かめる手順です．実機では一度も動いていません．時刻合わせは `TIME_SYNC` で行います（台本が，先にコントローラを止めて送ります）．`SYNC` の確認は，この台本にはありません．
+`docs/design/v3.1-phase1.md` の §6 の S1・S1b・S2・S3 を，`call()` を使う台本 `v31_bench.py` で確かめる手順です．実機では一度も動いていません．時刻合わせは `TIME_SYNC` で行います（台本が，先にコントローラを止めて送ります）．`SYNC` と S4〜S6 の確認は，下の「S4〜S6」です．
 
-**`tx` は送信します．実行の前に，毎回，配線とアッテネータをオーナーに確認します．** 台本は，装置・周波数・利得を示して確認を求め，利得を上げる前にも聞きます（`--yes` はオーナーに確認したあとだけ）．`selftest`・`notx`・`nowait`・`stop` は送信しません．台本が途中で止まったら `python3 v31_bench.py stop` を実行し，止められなければサーバを止めて，X310 は電源を入れ直します．
+**`tx`・`synctx`・`disconnect` は送信します．実行の前に，毎回，配線とアッテネータをオーナーに確認します．** 台本は，装置・周波数・利得を示して確認を求め，利得を上げる前にも聞きます（`--yes` はオーナーに確認したあとだけ）．`selftest`・`notx`・`nowait`・`sync`・`stop` は送信しません．台本が途中で止まったら `python3 v31_bench.py stop` を実行し，止められなければサーバを止めて，X310 は電源を入れ直します．
 
 ## 準備
 
@@ -50,7 +50,7 @@ sed '0,/"internal"/s//"external"/' cfg_x310_replay.json > cfg_tr_ext.json  # --t
 | S1b | `NOWAIT` が `ACCEPTED`，`WAIT` の Entry が `cmdSeq` 順に `OK`．2 本の書き込み（各 `--n` サンプル）が，順に送る場合の 0.8 倍より短い |
 | `DESCRIBE` | 全チャネルのレートが null でなく `--rate` に等しい．`timeBase` が `--timebase` のとおり（bladeRF は local，HackRF は none） |
 | `START`・`STOP` | 応答の欄がストリーマの数だけある．`wasRunning`・`action`・`timeUse` が表（§1.5）のとおり |
-| 2 チャネルの受信ストリーマ（USRP） | 時刻なしでは開始できない（UHD の制約）．起動直後は止まっていて，時刻なしの `START` は `ERROR`（`action` 3）．下の受信の試験は時刻つきの `START` で行う（ログの `DEVICE_EXCEPTION ... fail to time align` は期待どおり） |
+| 2 チャネルの受信ストリーマ（USRP） | 時刻なしでは開始できない（UHD の制約．X310 の RFNoC では `Invalid recv stream command`）．台本は時刻なしで開始しない．起動直後は止まっていて，受信は時刻つきの `START` で始める |
 | `RX_FETCH` | 止まっている受信では `ERROR` で結果 0 件．`START` のあと，残った要求が録れて，`startSeq` がその `START` の `cmdSeq` |
 | `DEV_TIME_GET` | 時刻合わせのあと 0〜3 秒で，1 秒で 1 秒ぶん（±50 ms）進む．bladeRF は時刻つきの開始の前は無効．HackRF は基準 0 で無効 |
 | 時刻つきの受信の開始 | 止まった受信（`action` 1）と動いている受信（`action` 2）で，遅刻の記録が無い．USRP は `startTick ÷ tickRate` が頼んだ時刻（±1 µs） |
@@ -61,6 +61,39 @@ sed '0,/"internal"/s//"external"/' cfg_x310_replay.json > cfg_tr_ext.json  # --t
 | HackRF Pro の開始前の周波数（`--fresh`） | 最初の開始の前に経由の周波数（+1 MHz）へ変えて送信すると，受信のピークがトーン + 1 MHz（±100 kHz） |
 
 立ち上がりの許容（±500 サンプル），`nowait` の 0.8 倍，利得の幅は，実機の値を見ていない仮の値です．`nowait` は TCP の転送が支配的だと並行でも縮まないので，`FAIL` のときは二つの時間とサーバのログを見て判断します．立ち上がりが `None` なら，信号が雑音の 5 倍に届いていません（配線かアッテネータを確かめる）．
+
+## S4〜S6（X310 #1）
+
+配線は上と同じです（slot A，B とも `TX/RX` → 30 dB → 同じ slot の `RX2`）．`cfg_x310_replay.json` と `cfg_x310_multi.json` のそれぞれでサーバを起動し，順に実行します．
+
+```sh
+python3 v31_bench.py sync                                             # 送信しない
+python3 v31_bench.py --config cfg_x310_replay.json synctx             # 送信する
+python3 v31_bench.py --config cfg_x310_replay.json disconnect         # 送信する
+# cfg_x310_multi.json のサーバでは --config cfg_x310_multi.json
+```
+
+`synctx` と `disconnect` が送信するのは，2.4 GHz，10 MS/s，利得 0，振幅 0.3 の周期バースト（周期 16384 サンプルのうち 4096 サンプルが 1 MHz のトーン）で，両方の slot から出ます．設定がこの周波数・レート・利得でなければ実行しません．確認の問いは最初の 1 回だけで，その中の開始の繰り返しを含みます．
+
+どの失敗や Ctrl-C でも，台本は子プロセスを kill してから新しい接続で `STOP` を送り，受信で信号が無いことを確かめて終わります（`final check`）．`WARNING` が出たら，サーバを止めて X310 の電源を入れ直します．台本自体が `kill -9` されたときは，子が自分で `STOP` して終わりますが，`python3 v31_bench.py stop` も実行してください．
+
+| 項目 | 合格の基準 |
+|---|---|
+| `TIME_SYNC`（10 回） | `OK`，全装置の `result` が 0 か 1．続く時刻つきの開始で，下の「開始」の基準を満たす（#46 の手順） |
+| `SYNC`（受信だけ，10 回） | `OK`，`failedStage` 0，全装置が `result` 0，全ストリーマが running で時刻つき，開始時刻が全ストリーマで同じ |
+| 開始（`SYNC`・時刻つきの `START`） | 開始より前に出した要求の結果で，`flags` が `HAS_TIME` だけ，`originTick`・`startTick`・`firstTick` が頼んだ（`SYNC` は応答の）時刻の刻みに一致，抜けが 0 件，チャネル数・サンプル数・レート・`startSeq` が合う，64 サンプルより長い「ちょうど 0」の並びが無い，記録が無い |
+| 遅刻する開始（0.5 秒前の時刻，10 回） | `flags` が `HAS_TIME` と `LATE_START`，`originTick` が頼んだ時刻，`firstTick` = `startTick` = 頼んだ時刻 + k × `alignSize` サンプル（k > 0）．抜けがあれば，その区間が全チャネルで 0 で，合計が `droppedTotal`，一覧の外に長い 0 が無い．`RX_LATE_COMMAND` の記録が 1 件 |
+| `SYNC`（送受信，10 回） | 上の「開始」の基準に加え，バーストの立ち上がりが 4096 ± 500 で，10 回の幅が各チャネル 1 サンプル以内，チャネル間も 1 サンプル以内．最後に止めて無音 |
+| `stopOnDisconnect` で開始して kill | 全送信コントローラの `TX_STOPPED_ON_DISCONNECT`（13）の記録があり，信号が消える |
+| 指定なしで開始して kill | 13 の記録が無く，信号が残る．そのあと `STOP` して消える |
+| `RX_FETCH` の待ちの最中に kill | 13 の記録と「closed the connection while waiting」の記録があり，信号が消える |
+| `SYNC` の直後に kill | 13 の記録があり，信号が消える（kill の前に信号は測らない） |
+
+`synctx`・`disconnect` では，表にある記録のほかに記録があれば FAIL です．
+
+「信号がある」は各チャネルの振幅（99 パーセンタイル）が無送信時の 5 倍より大きく，かつ最大のチャネルの 1/10 より大きいこと（回り込みを通さないため），「消える」は 2 倍より小さいことです．この倍率と立ち上がりの 1 サンプルは，実機の値を見ていない仮の値です．
+
+対象外：overflow の誘発（10 MS/s の設定ではクライアントから安全に起こせないので，overflow の前後の抜けと位相は確かめない），外部 PPS と 2 台・複数マザーボード，`SYNC` の失敗（PPS を抜くなど），`NOWAIT` の直後の kill，後始末の最中の `docker stop`，LoopDRAM，HackRF，bladeRF，送信の通知の装置の時刻．
 
 ## 自動で判定できないもの
 
